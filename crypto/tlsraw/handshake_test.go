@@ -2,6 +2,7 @@ package tlsraw
 
 import (
 	"bytes"
+	"cmp"
 	"crypto"
 	"crypto/ecdh"
 	"crypto/rsa"
@@ -268,6 +269,53 @@ func TestVerifyFinishedRFC8448(t *testing.T) {
 	}
 }
 
+// TestEncoderFinishedRFC8448 encodes the RFC 8448 Finished messages over their own transcript and secret.
+func TestEncoderFinishedRFC8448(t *testing.T) {
+	clientFinished := append([]byte{byte(HandshakeTypeFinished), 0, 0, byte(len(rfc8448.ClientVerify))}, rfc8448.ClientVerify...)
+	// Transcript after the hellos, up to and including the server Finished.
+	msgs := [][]byte{rfc8448.EncryptedExtensions, rfc8448.Certificate, rfc8448.CertificateVerify, rfc8448.ServerFinished}
+	tests := []struct {
+		name    string
+		nmsgs   int  // Messages of msgs in the transcript.
+		client  bool // Keyed by the client handshake traffic secret, else the server's.
+		bufLen  int  // 0 for plenty.
+		want    []byte
+		wantErr error
+	}{
+		{name: "server", nmsgs: 3, want: rfc8448.ServerFinished},
+		{name: "client", nmsgs: 4, client: true, want: clientFinished},
+		{name: "short", nmsgs: 3, bufLen: len(rfc8448.ServerFinished) - 1, wantErr: lneto.ErrShortBuffer},
+	}
+	var ks KeySchedule
+	var cHS, sHS [32]byte
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if err := ks.Configure(rfc8448.NewSHA256(), rfc8448.NewSHA256(), true); err != nil {
+				t.Fatal(err)
+			}
+			ks.AddMessage(rfc8448.ClientHello)
+			ks.AddMessage(rfc8448.ServerHello)
+			ks.Handshake(cHS[:], sHS[:], rfc8448.WantShared)
+			for _, msg := range msgs[:test.nmsgs] {
+				ks.AddMessage(msg)
+			}
+			secret := sHS[:]
+			if test.client {
+				secret = cHS[:]
+			}
+			buf := make([]byte, cmp.Or(test.bufLen, 64))
+			var e Encoder
+			e.Reset(buf, 0)
+			msg := e.Finished(&ks, secret)
+			if err := e.Err(); err != test.wantErr {
+				t.Fatalf("want error %v, got %v", test.wantErr, err)
+			} else if !bytes.Equal(msg, test.want) {
+				t.Errorf("want %x, got %x", test.want, msg)
+			}
+		})
+	}
+}
+
 // TestCertificateVerifyContentRFC8448 checks the RFC 8448 server's RSA-PSS
 // CertificateVerify signature over the content built for its role and transcript only.
 func TestCertificateVerifyContentRFC8448(t *testing.T) {
@@ -283,11 +331,12 @@ func TestCertificateVerifyContentRFC8448(t *testing.T) {
 	if !ok {
 		t.Fatalf("leaf key is %T, want RSA", leaf.PublicKey)
 	}
-	body := rfc8448.CertificateVerify[SizeHeaderHandshake:]
-	if SignatureScheme(binary.BigEndian.Uint16(body)) != SigRSAPSSRSAESHA256 {
-		t.Fatalf("scheme %#x, want rsa_pss_rsae_sha256", body[:2])
+	scheme, sig, err := DecodeCertificateVerify(rfc8448.CertificateVerify[SizeHeaderHandshake:])
+	if err != nil {
+		t.Fatal(err)
+	} else if SignatureScheme(scheme) != SigRSAPSSRSAESHA256 {
+		t.Fatalf("scheme %#x, want rsa_pss_rsae_sha256", scheme)
 	}
-	sig := body[4:]
 	// Transcript before the CertificateVerify.
 	msgs := [][]byte{rfc8448.ClientHello, rfc8448.ServerHello, rfc8448.EncryptedExtensions, rfc8448.Certificate}
 	tests := []struct {
