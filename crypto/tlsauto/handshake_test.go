@@ -1,0 +1,469 @@
+package tlsauto
+
+import (
+	"bytes"
+	"cmp"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/ecdh"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/sha512"
+	"errors"
+	"io"
+	"slices"
+	"testing"
+
+	"github.com/soypat/lneto"
+	"github.com/soypat/lneto/crypto/tlsraw"
+)
+
+const (
+	suiteAES128    = uint16(tlsraw.SuiteAES128GCMSHA256)
+	suiteAES256    = uint16(tlsraw.SuiteAES256GCMSHA384)
+	groupX25519    = uint16(tlsraw.GroupX25519)
+	schemeEd25519  = uint16(tlsraw.SigEd25519)
+	testServerName = "server.test"
+)
+
+var errBadSig = errors.New("test: bad signature")
+
+// side names the sender of a message.
+type side uint8
+
+const (
+	byClient side = iota + 1
+	byServer
+)
+
+type handshakeTest struct {
+	name         string
+	suite, group uint16               // Negotiated by the server; 0 for the server's first.
+	saySuite     uint16               // Suite ServerHello claims to the client; 0 tells the truth.
+	sayGroup     uint16               // Group ServerHello claims to the client; 0 tells the truth.
+	mutual       bool                 // Server requests client authentication.
+	clientCred   bool                 // Client holds a credential; else it sends an empty Certificate.
+	tamper       tlsraw.HandshakeType // Its sender flips one byte of this message; 0 for none.
+	tamperBy     side
+	tamperAt     int   // Body offset of the flipped byte, from the end when negative.
+	wantErr      error // First error of the handshake, nil for a full handshake.
+}
+
+// TestHandshakeCommon runs handshakeCommon as client and as server against each other,
+// standing in for the hellos, so both roles are checked by one table. Both sides reuse their
+// ConnResources across rows: a row passes only if reset recovers the instances from the row
+// before, however that row ended.
+func TestHandshakeCommon(t *testing.T) {
+	const (
+		ch       = tlsraw.HandshakeTypeClientHello
+		sh       = tlsraw.HandshakeTypeServerHello
+		cert     = tlsraw.HandshakeTypeCertificate
+		cv       = tlsraw.HandshakeTypeCertificateVerify
+		finished = tlsraw.HandshakeTypeFinished
+	)
+	tests := []handshakeTest{
+		{name: "sha256"},
+		{name: "sha384", suite: suiteAES256},
+		{name: "mutual", mutual: true, clientCred: true},
+		{name: "mutual sha384", suite: suiteAES256, mutual: true, clientCred: true},
+		// RFC 8446 4.4.2.4: a server requiring client authentication answers an empty Certificate so.
+		{name: "mutual without credential", mutual: true, wantErr: tlsraw.AlertCertificateRequired},
+		{name: "suite not offered", saySuite: uint16(tlsraw.SuiteChaCha20Poly1305SHA256), wantErr: tlsraw.AlertIllegalParameter},
+		{name: "suite switched", saySuite: suiteAES256, wantErr: tlsraw.AlertBadRecordMAC},
+		{name: "group not offered", sayGroup: uint16(tlsraw.GroupSECP256R1), wantErr: tlsraw.AlertIllegalParameter},
+		{name: "ClientHello", tamper: ch, tamperBy: byClient, tamperAt: -1, wantErr: tlsraw.AlertBadRecordMAC},
+		{name: "ServerHello", tamper: sh, tamperBy: byServer, wantErr: tlsraw.AlertBadRecordMAC},
+		{name: "server Certificate context", tamper: cert, tamperBy: byServer, wantErr: tlsraw.AlertDecodeError},
+		{name: "server leaf", tamper: cert, tamperBy: byServer, tamperAt: -3, wantErr: errBadSig},
+		{name: "server scheme", tamper: cv, tamperBy: byServer, wantErr: tlsraw.AlertIllegalParameter},
+		{name: "server signature", tamper: cv, tamperBy: byServer, tamperAt: -1, wantErr: errBadSig},
+		{name: "server Finished", tamper: finished, tamperBy: byServer, tamperAt: -1, wantErr: tlsraw.AlertDecryptError},
+		{name: "client Finished", tamper: finished, tamperBy: byClient, tamperAt: -1, wantErr: tlsraw.AlertDecryptError},
+		{name: "client leaf", mutual: true, clientCred: true, tamper: cert, tamperBy: byClient, tamperAt: -3, wantErr: errBadSig},
+		{name: "client signature", mutual: true, clientCred: true, tamper: cv, tamperBy: byClient, tamperAt: -1, wantErr: errBadSig},
+	}
+	cres, sres := testResources(), testResources()
+	ccfg, scfg := testConfig(nil), testConfig(newTestCred(t, 's'))
+	clientCred := newTestCred(t, 'c')
+	var client, server handshakeCommon
+	var crk, srk recordKeys
+	buf := make([]byte, 4096)
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			ccfg.Credential = nil
+			if test.clientCred {
+				ccfg.Credential = clientCred
+			}
+			if err := client.configure(&ccfg, cres, true); err != nil {
+				t.Fatal("client configure:", err)
+			} else if err = server.configure(&scfg, sres, false); err != nil {
+				t.Fatal("server configure:", err)
+			}
+			client.reset(&crk)
+			server.reset(&srk)
+			if err := test.run(buf, &client, &server, &crk, &srk, cres, sres); err != test.wantErr {
+				t.Errorf("want error %v, got %v", test.wantErr, err)
+			}
+			client.reset(&crk)
+			server.reset(&srk)
+			for _, hc := range []*tlsraw.HalfConn{&crk.in, &crk.out, &srk.in, &srk.out} {
+				if hc.HasKeys() {
+					t.Error("record keys survived reset")
+				}
+			}
+			if keyed(cres) || keyed(sres) {
+				t.Error("key shares survived reset")
+			}
+		})
+	}
+}
+
+// run has client and server handshake with each other and returns the first error either sees.
+func (test *handshakeTest) run(buf []byte, client, server *handshakeCommon, crk, srk *recordKeys, cres, sres ConnResources) error {
+	suite := cmp.Or(test.suite, sres.Suites[0].ID)
+	group := cmp.Or(test.group, sres.KeyExchanges[0].ID)
+	// ClientHello.
+	if err := sendSignatureAlgorithms(buf, client, server, false); err != nil {
+		return err
+	}
+	cx := &cres.KeyExchanges[0]
+	cshare := make([]byte, cx.ClientShareLen)
+	if _, err := cx.Exchanger.ClientGenerateRekey(cshare, rand.Reader); err != nil {
+		return err
+	}
+	// ServerHello.
+	sshare := make([]byte, 64)
+	if err := server.useSuite(suite); err != nil {
+		return err
+	}
+	n, err := server.serverShared(group, sshare, cshare)
+	if err != nil {
+		return err
+	} else if err = client.useSuite(cmp.Or(test.saySuite, suite)); err != nil {
+		return err
+	} else if err = client.clientShared(cmp.Or(test.sayGroup, group), sshare[:n]); err != nil {
+		return err
+	}
+	clientHello, serverHello := testHello(tlsraw.HandshakeTypeClientHello), testHello(tlsraw.HandshakeTypeServerHello)
+	if err = server.handshakeKeys(srk, test.tampered(byClient, clientHello), serverHello); err != nil {
+		return err
+	} else if err = client.handshakeKeys(crk, clientHello, test.tampered(byServer, serverHello)); err != nil {
+		return err
+	} else if keyed(cres) || keyed(sres) {
+		return errors.New("key shares survived handshakeKeys")
+	}
+	if test.mutual { // CertificateRequest.
+		if err = sendSignatureAlgorithms(buf, server, client, true); err != nil {
+			return err
+		}
+	}
+	if err = test.flight(buf, byServer, server, client, srk, crk, true); err != nil {
+		return err
+	}
+	server.deriveMaster()
+	client.deriveMaster()
+	if err = server.installOwnApp(srk); err != nil {
+		return err
+	} else if err = client.installPeerApp(crk); err != nil {
+		return err
+	} else if err = test.flight(buf, byClient, client, server, crk, srk, test.mutual); err != nil {
+		return err
+	} else if err = client.installOwnApp(crk); err != nil {
+		return err
+	} else if err = server.installPeerApp(srk); err != nil {
+		return err
+	}
+	// Application records flow both ways once the handshake is wiped.
+	client.wipeHandshake()
+	server.wipeHandshake()
+	if err = sealOpen(buf, &srk.out, &crk.in); err != nil {
+		return err
+	}
+	return sealOpen(buf, &crk.out, &srk.in)
+}
+
+// flight has from send Certificate and CertificateVerify when auth, then Finished, in one
+// record sealed with fromRK.out, and to open it with toRK.in and read each message.
+func (test *handshakeTest) flight(buf []byte, by side, from, to *handshakeCommon, fromRK, toRK *recordKeys, auth bool) error {
+	var e tlsraw.Encoder
+	e.Reset(buf, 0)
+	rec := e.StartRecord(tlsraw.ContentTypeApplicationData)
+	start := e.Len()
+	if auth {
+		// Without a usable credential RFC 8446 4.4.2 has the client send an empty Certificate.
+		scheme := from.ownScheme()
+		if err := from.writeCertificate(&e, nil, scheme != 0); err != nil {
+			return err
+		} else if scheme != 0 {
+			if err = from.writeCertificateVerify(&e, scheme); err != nil {
+				return err
+			}
+		}
+	}
+	from.writeFinished(&e)
+	if err := e.Err(); err != nil {
+		return err
+	}
+	for msgs := buf[start:e.Len()]; len(msgs) > 0; {
+		test.flip(by, nextMessage(&msgs))
+	}
+	e.SealRecord(&fromRK.out, rec, tlsraw.ContentTypeHandshake)
+	if err := e.Err(); err != nil {
+		return err
+	}
+	content, ct, err := toRK.in.Open(buf[:e.Len()])
+	if err != nil || ct != tlsraw.ContentTypeHandshake {
+		return tlsraw.AlertBadRecordMAC
+	}
+	for len(content) > 0 {
+		msg := nextMessage(&content)
+		switch tlsraw.HandshakeType(msg[0]) {
+		case tlsraw.HandshakeTypeCertificate:
+			err = to.readCertificate(msg)
+		case tlsraw.HandshakeTypeCertificateVerify:
+			_, err = to.readCertificateVerify(msg)
+		case tlsraw.HandshakeTypeFinished:
+			err = to.readFinished(msg)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// flip inverts byte tamperAt of msg's body when msg is the one its sender tampers with.
+func (test *handshakeTest) flip(by side, msg []byte) {
+	if by != test.tamperBy || tlsraw.HandshakeType(msg[0]) != test.tamper {
+		return
+	}
+	body := msg[tlsraw.SizeHeaderHandshake:]
+	i := test.tamperAt
+	if i < 0 {
+		i += len(body)
+	}
+	body[i] ^= 0xff
+}
+
+// tampered returns a copy of msg as its receiver sees it.
+func (test *handshakeTest) tampered(by side, msg []byte) []byte {
+	msg = bytes.Clone(msg)
+	test.flip(by, msg)
+	return msg
+}
+
+// sendSignatureAlgorithms has from encode signature_algorithms, which to checks and reads.
+func sendSignatureAlgorithms(buf []byte, from, to *handshakeCommon, sentByServer bool) error {
+	var e tlsraw.Encoder
+	e.Reset(buf, 0)
+	from.writeSignatureAlgorithms(&e)
+	if err := e.Err(); err != nil {
+		return err
+	}
+	ef, err := tlsraw.NewExtensionFrame(buf[:e.Len()])
+	if err != nil {
+		return err
+	}
+	var vld lneto.Validator
+	var seen uint64
+	if err = checkExt(ef, &vld, sentByServer, &seen); err != nil {
+		return err
+	}
+	return to.readSignatureAlgorithms(ef.Data())
+}
+
+// sealOpen checks a record sealed with out opens with in.
+func sealOpen(buf []byte, out, in *tlsraw.HalfConn) error {
+	const payload = "ping"
+	var e tlsraw.Encoder
+	e.Reset(buf, 0)
+	rec := e.StartRecord(tlsraw.ContentTypeApplicationData)
+	e.Bytes([]byte(payload))
+	e.SealRecord(out, rec, tlsraw.ContentTypeApplicationData)
+	if err := e.Err(); err != nil {
+		return err
+	}
+	content, ct, err := in.Open(buf[:e.Len()])
+	if err != nil || ct != tlsraw.ContentTypeApplicationData || string(content) != payload {
+		return tlsraw.AlertBadRecordMAC
+	}
+	return nil
+}
+
+// nextMessage pops the handshake message at the start of *msgs.
+func nextMessage(msgs *[]byte) []byte {
+	n := tlsraw.SizeHeaderHandshake + int(uint24((*msgs)[1:]))
+	msg := (*msgs)[:n]
+	*msgs = (*msgs)[n:]
+	return msg
+}
+
+// testHello stands in for a hello: random bytes under a handshake header of typ.
+func testHello(typ tlsraw.HandshakeType) []byte {
+	msg := make([]byte, tlsraw.SizeHeaderHandshake+tlsraw.SizeHelloRandom)
+	msg[0], msg[3] = byte(typ), tlsraw.SizeHelloRandom
+	rand.Read(msg[tlsraw.SizeHeaderHandshake:])
+	return msg
+}
+
+// keyed reports whether an Exchanger of res still holds a private key.
+func keyed(res ConnResources) bool {
+	var shared [maxShared]byte
+	basepoint := [32]byte{9}
+	for _, g := range res.KeyExchanges {
+		if _, err := g.Exchanger.ClientShared(shared[:], basepoint[:]); err != lneto.ErrBadState {
+			return true
+		}
+	}
+	return false
+}
+
+// testResources holds two suites sharing one AEAD pair, as one ConnResources may, and X25519.
+func testResources() ConnResources {
+	aeads := [2]AEADCipher{new(testGCM), new(testGCM)}
+	return ConnResources{
+		Suites: []Suite{
+			{ID: suiteAES128, KeyLen: 16, AEAD: aeads, Transcript: sha256.New(), MAC: sha256.New()},
+			{ID: suiteAES256, KeyLen: 32, AEAD: aeads, Transcript: sha512.New384(), MAC: sha512.New384()},
+		},
+		KeyExchanges: []KeyExchange{
+			{ID: groupX25519, ClientShareLen: 32, ServerShareLen: 32, SharedLen: 32, Exchanger: &testECDH{curve: ecdh.X25519()}},
+		},
+		ReadBuf:      make([]byte, tlsraw.SizeHeaderRecord+tlsraw.MaxPlaintext+recordSlack),
+		WriteBuf:     make([]byte, minWriteBuf),
+		HandshakeBuf: make([]byte, 4096),
+	}
+}
+
+func testConfig(cred Credential) Config {
+	return Config{
+		Entropy:    rand.Read,
+		Schemes:    []uint16{schemeEd25519},
+		Credential: cred,
+		Verifier:   testVerifier{},
+		ServerName: testServerName,
+	}
+}
+
+// testCred is an Ed25519 credential whose certificate is its role byte and public key.
+type testCred struct {
+	cert []byte
+	key  ed25519.PrivateKey
+}
+
+func newTestCred(t *testing.T, role byte) *testCred {
+	pub, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &testCred{cert: append([]byte{role}, pub...), key: key}
+}
+
+func (c *testCred) NumCerts() int                  { return 1 }
+func (c *testCred) CertView(i int) ([]byte, error) { return c.cert, nil }
+
+func (c *testCred) Cert(dst []byte, i int) (int, error) {
+	if len(dst) < len(c.cert) {
+		return len(c.cert), io.ErrShortBuffer
+	}
+	return copy(dst, c.cert), nil
+}
+
+func (c *testCred) Scheme(offered []uint16) uint16 {
+	if slices.Contains(offered, schemeEd25519) {
+		return schemeEd25519
+	}
+	return 0
+}
+
+func (c *testCred) Sign(sig, msg []byte, scheme uint16) (int, error) {
+	if len(sig) < ed25519.SignatureSize {
+		return 0, io.ErrShortBuffer
+	}
+	return copy(sig, ed25519.Sign(c.key, msg)), nil
+}
+
+// testVerifier accepts a one certificate testCred chain of the peer's role, signing
+// the CertificateVerify context of that role, when the client checks the server's name.
+type testVerifier struct{}
+
+func (testVerifier) VerifyPeer(chain CertChain, scheme uint16, peerIsServer bool, expectName, msg, sig []byte) error {
+	role, name := byte('c'), ""
+	if peerIsServer {
+		role, name = 's', testServerName
+	}
+	var prefix [tlsraw.SizeCVContentPrefix]byte
+	leaf, err := chain.CertView(0)
+	if err != nil || chain.NumCerts() != 1 || scheme != schemeEd25519 || string(expectName) != name ||
+		!bytes.HasPrefix(msg, tlsraw.CertificateVerifyContent(prefix[:], peerIsServer, nil)) ||
+		len(leaf) != 1+ed25519.PublicKeySize || leaf[0] != role || !ed25519.Verify(leaf[1:], msg, sig) {
+		return errBadSig
+	}
+	return nil
+}
+
+// testGCM is AES-GCM keyed by Rekey. NonceSize and Overhead answer unkeyed since
+// HalfConn.SetAEAD asks before Rekey.
+type testGCM struct{ aead cipher.AEAD }
+
+func (g *testGCM) NonceSize() int { return 12 }
+func (g *testGCM) Overhead() int  { return 16 }
+func (g *testGCM) Zeroize()       { g.aead = nil }
+
+func (g *testGCM) Seal(dst, nonce, plaintext, additionalData []byte) []byte {
+	return g.aead.Seal(dst, nonce, plaintext, additionalData)
+}
+
+func (g *testGCM) Open(dst, nonce, ciphertext, additionalData []byte) ([]byte, error) {
+	return g.aead.Open(dst, nonce, ciphertext, additionalData)
+}
+
+func (g *testGCM) Rekey(key []byte) error {
+	block, err := aes.NewCipher(key)
+	if err == nil {
+		g.aead, err = cipher.NewGCM(block)
+	}
+	return err
+}
+
+// testECDH is a crypto/ecdh Exchanger. Unkeyed it fails with lneto.ErrBadState.
+type testECDH struct {
+	curve ecdh.Curve
+	key   *ecdh.PrivateKey
+}
+
+func (x *testECDH) Zeroize() { x.key = nil }
+
+func (x *testECDH) ClientGenerateRekey(dst []byte, rand io.Reader) (int, error) {
+	key, err := x.curve.GenerateKey(rand)
+	if err != nil {
+		return 0, err
+	}
+	x.key = key
+	return copy(dst, key.PublicKey().Bytes()), nil
+}
+
+func (x *testECDH) ClientShared(dst, serverShare []byte) (int, error) {
+	if x.key == nil {
+		return 0, lneto.ErrBadState
+	}
+	peer, err := x.curve.NewPublicKey(serverShare)
+	if err != nil {
+		return 0, err
+	}
+	shared, err := x.key.ECDH(peer)
+	if err != nil {
+		return 0, err
+	}
+	return copy(dst, shared), nil
+}
+
+func (x *testECDH) ServerSharedRekey(dstShare, dstShared, clientShare []byte, rand io.Reader) (int, int, error) {
+	n, err := x.ClientGenerateRekey(dstShare, rand)
+	if err != nil {
+		return 0, 0, err
+	}
+	m, err := x.ClientShared(dstShared, clientShare)
+	return n, m, err
+}

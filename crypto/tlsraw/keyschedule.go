@@ -109,6 +109,20 @@ func (ks *KeySchedule) Finished(dst, secret []byte) {
 	ks.shh(ks.sum[:ks.size])
 }
 
+// VerifyFinished reports in constant time whether verifyData is the verify_data of RFC 8446 4.4.4
+// for the transcript so far, computed with the peer's handshake traffic secret. len(secret)==[KeySchedule.Size].
+func (ks *KeySchedule) VerifyFinished(verifyData, secret []byte) bool {
+	ks.mustSize(secret)
+	key := ks.scratch[:ks.size]
+	ks.expandLabel(key, secret, "finished", nil)
+	ks.transcriptSum(ks.sum[:0]) // Key is in ks.scratch.
+	ks.hmacSum(key, ks.sum[:ks.size])
+	ok := lcrypto.ConstantTimeEqual(verifyData, ks.sum[:ks.size]) // Expected value never leaves ks.
+	ks.shh(key)
+	ks.shh(ks.sum[:ks.size])
+	return ok
+}
+
 // AddMessage appends a handshake message, header included, to the transcript.
 func (ks *KeySchedule) AddMessage(msg []byte) { ks.transcript.Write(msg) }
 

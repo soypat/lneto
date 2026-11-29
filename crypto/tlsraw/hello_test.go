@@ -1,12 +1,16 @@
 package tlsraw
 
 import (
+	"bytes"
+	"cmp"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"testing"
 
 	"github.com/soypat/lneto"
+	"github.com/soypat/lneto/crypto/internal/lcrypto"
 	"github.com/soypat/lneto/crypto/internal/rfc8448"
 )
 
@@ -295,6 +299,222 @@ func TestValidateTypeRFC8448(t *testing.T) {
 		t.Fatal(err)
 	}
 	walkExtensions(t, sh.Extensions(), true, func(ExtensionFrame) {})
+}
+
+// TestNextCertificateEntry walks certificate_list bodies and checks the entries
+// found before the first error, and that error.
+func TestNextCertificateEntry(t *testing.T) {
+	cert1, cert2 := b(1, 2, 3), b(4, 5)
+	ext := frame(ExtSignedCertificateTimestamp, b(9))
+	type certExts struct{ cert, exts []byte }
+	tests := []struct {
+		name    string
+		list    []byte
+		want    []certExts // Entries walked before wantErr.
+		wantErr error
+	}{
+		{name: "one", list: entry(cert1, nil), want: []certExts{{cert1, nil}}},
+		{name: "two", list: concat([][]byte{entry(cert1, nil), entry(cert2, nil)}), want: []certExts{{cert1, nil}, {cert2, nil}}},
+		{name: "extensions", list: entry(cert1, ext), want: []certExts{{cert1, ext}}},
+		{name: "empty cert", list: entry(nil, nil), wantErr: lneto.ErrInvalidLengthField},
+		{name: "short cert length", list: b(0, 0), wantErr: lneto.ErrTruncatedFrame},
+		{name: "cert past list", list: b(0, 0, 5, 1, 2), wantErr: lneto.ErrTruncatedFrame},
+		{name: "no extensions length", list: vec24(cert1), wantErr: lneto.ErrTruncatedFrame},
+		{name: "extensions past list", list: append(vec24(cert1), 0, 5, 1), wantErr: lneto.ErrTruncatedFrame},
+		{name: "second truncated", list: concat([][]byte{entry(cert1, nil), b(0, 0)}), want: []certExts{{cert1, nil}}, wantErr: lneto.ErrTruncatedFrame},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var got []certExts
+			var err error
+			for list := test.list; len(list) > 0 && err == nil; {
+				var e certExts
+				var n int
+				e.cert, e.exts, n, err = NextCertificateEntry(list)
+				if err == nil {
+					got = append(got, e)
+					list = list[n:]
+				}
+			}
+			if err != test.wantErr {
+				t.Errorf("want error %v, got %v", test.wantErr, err)
+			}
+			if len(got) != len(test.want) {
+				t.Fatalf("want %d entries, got %d", len(test.want), len(got))
+			}
+			for i := range got {
+				if string(got[i].cert) != string(test.want[i].cert) || string(got[i].exts) != string(test.want[i].exts) {
+					t.Errorf("entry %d: want %x/%x, got %x/%x", i, test.want[i].cert, test.want[i].exts, got[i].cert, got[i].exts)
+				}
+			}
+		})
+	}
+}
+
+// TestNextCertificateEntryTruncation cuts a two entry list at every length: only
+// cuts at an entry boundary walk without error.
+func TestNextCertificateEntryTruncation(t *testing.T) {
+	first := entry(b(1, 2, 3), frame(ExtSignedCertificateTimestamp, b(9)))
+	full := append(first, entry(b(4, 5), nil)...)
+	for n := range len(full) + 1 {
+		var err error
+		for list := full[:n]; len(list) > 0 && err == nil; {
+			var k int
+			_, _, k, err = NextCertificateEntry(list)
+			list = list[k:]
+		}
+		boundary := n == 0 || n == len(first) || n == len(full)
+		if (err == nil) != boundary {
+			t.Errorf("cut at %d: boundary=%v, got error %v", n, boundary, err)
+		}
+	}
+}
+
+// TestNextCertificateEntryRFC8448 walks the one certificate of the RFC 8448 server.
+func TestNextCertificateEntryRFC8448(t *testing.T) {
+	list := rfc8448CertificateList(t)
+	cert, exts, n, err := NextCertificateEntry(list)
+	if err != nil {
+		t.Fatal(err)
+	} else if n != len(list) {
+		t.Errorf("entry is %d bytes, want the whole %d byte list", n, len(list))
+	} else if len(exts) != 0 || len(cert) != 0x1b0 || cert[0] != 0x30 {
+		t.Errorf("got %d byte cert starting %#x and %d bytes of extensions", len(cert), cert[0], len(exts))
+	}
+}
+
+// FuzzNextCertificateEntry walks arbitrary lists: every entry returned must be a
+// view of exactly the bytes its length fields frame.
+func FuzzNextCertificateEntry(f *testing.F) {
+	f.Add(entry(b(1, 2, 3), frame(ExtSignedCertificateTimestamp, b(9))))
+	f.Add(b(0, 0, 5, 1, 2))
+	f.Add(rfc8448.Certificate[SizeHeaderHandshake+4:])
+	f.Fuzz(func(t *testing.T, list []byte) {
+		for len(list) > 0 {
+			cert, exts, n, err := NextCertificateEntry(list)
+			if err != nil {
+				return
+			} else if n != 3+len(cert)+2+len(exts) || n > len(list) {
+				t.Fatalf("n=%d does not frame %d byte cert and %d byte extensions in %d bytes", n, len(cert), len(exts), len(list))
+			} else if len(cert) == 0 || &cert[0] != &list[3] {
+				t.Fatal("cert is not a view of cert_data")
+			} else if len(exts) > 0 && &exts[0] != &list[3+len(cert)+2] {
+				t.Fatal("exts is not a view of extensions")
+			}
+			list = list[n:]
+		}
+	})
+}
+
+// TestEncoderCertificate encodes Certificate messages and walks them back with NextCertificateEntry.
+func TestEncoderCertificate(t *testing.T) {
+	errCert := errors.New("cert unavailable")
+	two := &testChain{certs: [][]byte{b(1, 2, 3), b(4, 5)}}
+	tests := []struct {
+		name    string
+		reqCtx  []byte
+		chain   lcrypto.CertChain
+		bufLen  int // 0 for plenty.
+		wantErr error
+	}{
+		{name: "two", chain: two},
+		{name: "request context", reqCtx: b(7, 7), chain: two},
+		{name: "nil chain"},
+		{name: "short buffer", chain: two, bufLen: 12},
+		{name: "short for header", chain: two, bufLen: 3},
+		{name: "cert error", chain: &testChain{certs: [][]byte{b(1)}, err: errCert}, wantErr: errCert},
+		{name: "empty cert", chain: &testChain{certs: [][]byte{{}}}, wantErr: lneto.ErrInvalidLengthField},
+		{name: "context too long", reqCtx: make([]byte, 256), wantErr: lneto.ErrInvalidLengthField},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			wantErr := test.wantErr
+			if test.bufLen > 0 {
+				wantErr = lneto.ErrShortBuffer
+			}
+			buf := make([]byte, cmp.Or(test.bufLen, 512))
+			var e Encoder
+			e.Reset(buf, 0)
+			msg := e.Certificate(test.reqCtx, test.chain)
+			if err := e.Err(); err != wantErr {
+				t.Fatalf("want error %v, got %v", wantErr, err)
+			} else if err != nil {
+				return
+			}
+			if len(msg) < SizeHeaderHandshake+4 || !bytes.Equal(msg, buf[:e.Len()]) {
+				t.Fatalf("returned message %x is not the encoded %x", msg, buf[:e.Len()])
+			} else if HandshakeType(msg[0]) != HandshakeTypeCertificate || int(msg[1])<<16|int(msg[2])<<8|int(msg[3]) != len(msg)-SizeHeaderHandshake {
+				t.Fatalf("bad handshake header %x", msg[:SizeHeaderHandshake])
+			}
+			body := msg[SizeHeaderHandshake:]
+			if !bytes.Equal(body[1:1+body[0]], test.reqCtx) {
+				t.Errorf("request context %x, want %x", body[1:1+body[0]], test.reqCtx)
+			}
+			list := body[1+body[0]:]
+			if n := int(list[0])<<16 | int(list[1])<<8 | int(list[2]); n != len(list)-3 {
+				t.Fatalf("certificate_list length %d, want %d", n, len(list)-3)
+			}
+			var want [][]byte
+			if test.chain != nil {
+				want = test.chain.(*testChain).certs
+			}
+			var got [][]byte
+			for list = list[3:]; len(list) > 0; {
+				cert, exts, n, err := NextCertificateEntry(list)
+				if err != nil {
+					t.Fatal(err)
+				} else if len(exts) != 0 {
+					t.Errorf("extensions %x, want none", exts)
+				}
+				got = append(got, cert)
+				list = list[n:]
+			}
+			if len(got) != len(want) {
+				t.Fatalf("got %d certs, want %d", len(got), len(want))
+			}
+			for i := range got {
+				if !bytes.Equal(got[i], want[i]) {
+					t.Errorf("cert %d: got %x, want %x", i, got[i], want[i])
+				}
+			}
+		})
+	}
+}
+
+// testChain is an in-memory CertChain. Cert fails with err when set.
+type testChain struct {
+	certs [][]byte
+	err   error
+}
+
+func (c *testChain) NumCerts() int                  { return len(c.certs) }
+func (c *testChain) CertView(i int) ([]byte, error) { return c.certs[i], nil }
+
+func (c *testChain) Cert(dst []byte, i int) (int, error) {
+	if c.err != nil {
+		return 0, c.err
+	} else if len(dst) < len(c.certs[i]) {
+		return len(c.certs[i]), io.ErrShortBuffer
+	}
+	return copy(dst, c.certs[i]), nil
+}
+
+// rfc8448CertificateList returns the certificate_list body of the RFC 8448 server Certificate.
+func rfc8448CertificateList(t *testing.T) []byte {
+	body := rfc8448.Certificate[SizeHeaderHandshake:]
+	if body[0] != 0 {
+		t.Fatal("RFC 8448 Certificate has a request context")
+	}
+	return body[4:]
+}
+
+// entry builds a CertificateEntry.
+func entry(cert, exts []byte) []byte { return append(vec24(cert), vec16(exts)...) }
+
+// vec24 concatenates body behind the 3-byte length prefix of a TLS vector.
+func vec24(body ...[]byte) []byte {
+	v := concat(body)
+	return append([]byte{byte(len(v) >> 16), byte(len(v) >> 8), byte(len(v))}, v...)
 }
 
 // frame prepends the extension header to data, so no case can accidentally

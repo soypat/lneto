@@ -2,8 +2,10 @@ package tlsraw
 
 import (
 	"encoding/binary"
+	"io"
 
 	"github.com/soypat/lneto"
+	"github.com/soypat/lneto/crypto/internal/lcrypto"
 	"github.com/soypat/lneto/crypto/internal/wire"
 )
 
@@ -164,6 +166,58 @@ func NextKeyShare(body []byte, sentByServer bool) (group NamedGroup, key []byte,
 		return 0, nil, 0, lneto.ErrInvalidLengthField
 	}
 	return group, body[4 : 4+n], 4 + n, nil
+}
+
+// NextCertificateEntry returns the cert_data and extensions of the CertificateEntry at the start of
+// list, the certificate_list of a Certificate message, and its length n, RFC 8446 4.4.2.
+// exts is the extension list without its length prefix.
+func NextCertificateEntry(list []byte) (cert, exts []byte, n int, err error) {
+	if len(list) < 3 {
+		return nil, nil, 0, lneto.ErrTruncatedFrame
+	}
+	certLen := int(list[0])<<16 | int(list[1])<<8 | int(list[2])
+	if certLen == 0 {
+		return nil, nil, 0, lneto.ErrInvalidLengthField // cert_data<1..2^24-1>.
+	} else if certLen > len(list)-3-2 {
+		return nil, nil, 0, lneto.ErrTruncatedFrame // cert_data and the extensions length.
+	}
+	n = 3 + certLen
+	extLen := int(binary.BigEndian.Uint16(list[n:]))
+	if extLen > len(list)-n-2 {
+		return nil, nil, 0, lneto.ErrTruncatedFrame
+	}
+	return list[3:n], list[n+2 : n+2+extLen], n + 2 + extLen, nil
+}
+
+const (
+	cvContextServer = "TLS 1.3, server CertificateVerify"
+	cvContextClient = "TLS 1.3, client CertificateVerify"
+	// SizeCVContentPrefix is the length of the CertificateVerify signed content before the transcript hash, RFC 8446 4.4.3.
+	SizeCVContentPrefix = 64 + len(cvContextServer) + 1
+)
+
+func _() {
+	// SizeCVContentPrefix fits both contexts only if they are the same length.
+	var x [1]struct{}
+	_ = x[len(cvContextServer)-len(cvContextClient)]
+}
+
+// CertificateVerifyContent writes to dst the content a CertificateVerify signs, RFC 8446 4.4.3:
+// 64 spaces, the context of the signer's role, a zero byte and transcriptHash. It panics if dst
+// cannot fit SizeCVContentPrefix+len(transcriptHash).
+func CertificateVerifyContent(dst []byte, sentByServer bool, transcriptHash []byte) []byte {
+	context := cvContextClient
+	if sentByServer {
+		context = cvContextServer
+	}
+	content := dst[:SizeCVContentPrefix+len(transcriptHash)]
+	for i := range 64 {
+		content[i] = 0x20
+	}
+	copy(content[64:], context)
+	content[SizeCVContentPrefix-1] = 0
+	copy(content[SizeCVContentPrefix:], transcriptHash)
+	return content
 }
 
 type ExtensionFrame struct {
@@ -378,6 +432,40 @@ func (e *Encoder) StartRecord(ct ContentType) (start int) {
 }
 
 func (e *Encoder) EndRecord(start int) { e.Close(start+SizeHeaderRecord, 2) }
+
+// Certificate writes a Certificate message, RFC 8446 4.4.2, holding chain's certificates
+// written in place without extensions, and returns it for the transcript. A nil chain
+// writes an empty certificate_list. Errors of chain fail the encoder.
+func (e *Encoder) Certificate(reqCtx []byte, chain lcrypto.CertChain) []byte {
+	msg := e.StartMessage(HandshakeTypeCertificate)
+	if len(reqCtx) > 255 {
+		e.Fail(lneto.ErrInvalidLengthField)
+		return nil
+	}
+	e.Uint8(uint8(len(reqCtx)))
+	e.Bytes(reqCtx)
+	list := e.Open(3)
+	if chain != nil {
+		for i := range chain.NumCerts() {
+			data := e.Open(3)
+			n, err := chain.Cert(e.Rest(), i)
+			if err == io.ErrShortBuffer {
+				err = lneto.ErrShortBuffer // Same error as any write that does not fit.
+			} else if err == nil && n == 0 {
+				err = lneto.ErrInvalidLengthField // cert_data<1..2^24-1>.
+			}
+			if err != nil {
+				e.Fail(err)
+				return nil
+			}
+			e.Advance(n)
+			e.Close(data, 3)
+			e.Uint16(0) // No extensions.
+		}
+	}
+	e.Close(list, 3)
+	return e.EndMessage(msg)
+}
 
 // SealRecord protects with hc the content written since StartRecord returned start.
 func (e *Encoder) SealRecord(hc *HalfConn, start int, ct ContentType) {
