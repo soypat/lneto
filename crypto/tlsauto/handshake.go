@@ -15,7 +15,7 @@ const (
 	minHashSize      = 32 // Smallest digest tlsraw.KeySchedule takes.
 	maxKeyLen        = 32
 	maxOfferedScheme = 32
-	maxRequestCtx    = 255
+	maxSignatureLen  = 512 // RSA-4096, the largest CertificateVerify signature a client flight is sized for.
 	maxSuites        = 8
 	maxKeyExchanges  = 4
 	// maxHighExt bounds extension types from 64 in one block. Browsers send 5: two GREASE, ALPS, ECH, renegotiation_info.
@@ -73,6 +73,7 @@ func (common *handshakeCommon) configure(cfg *Config, res ConnResources, peerIsS
 	if peerIsServer {
 		common.peerName = []byte(cfg.ServerName)
 	}
+	common.res.zeroize() // res is ours now: start from no key material, whatever its previous owner left.
 	return nil
 }
 
@@ -187,6 +188,9 @@ func (common *handshakeCommon) handshakeKeys(rk *recordKeys, clientHello, server
 	return common.installOut(rk, own)
 }
 
+// addMessage adds a message the role handles itself, such as EncryptedExtensions, to the transcript.
+func (common *handshakeCommon) addMessage(msg []byte) { common.ks.AddMessage(msg) }
+
 // deriveMaster writes the application traffic secrets. The transcript must end at the server Finished.
 func (common *handshakeCommon) deriveMaster() {
 	size := common.ks.Size()
@@ -236,6 +240,15 @@ func (common *handshakeCommon) clientServer(own, peer []byte) (client, server []
 	return peer, own
 }
 
+// expect rejects a message of the wrong type, or one with handshake bytes pending behind it
+// at a key change, RFC 8446 5.1.
+func expect(got, want tlsraw.HandshakeType, pendingAtKeyChange bool) error {
+	if got != want || pendingAtKeyChange {
+		return tlsraw.AlertUnexpectedMessage
+	}
+	return nil
+}
+
 // checkExt validates the shape of an extension and rejects duplicates.
 func checkExt(ef tlsraw.ExtensionFrame, vld *lneto.Validator, sentByServer bool, seen *extSeen) error {
 	ef.ValidateType(vld, sentByServer)
@@ -267,6 +280,14 @@ func (seen *extSeen) add(typ uint16) error {
 	}
 	seen.high[n] = typ
 	return nil
+}
+
+// has reports whether the block holds typ.
+func (seen *extSeen) has(typ tlsraw.ExtensionType) bool {
+	if typ < 64 {
+		return seen.low&(1<<typ) != 0
+	}
+	return slices.Contains(seen.high[:], uint16(typ)) // Free slots are 0, never a type from 64.
 }
 
 // readCertificate copies the peer's Certificate message, RFC 8446 4.4.2, into

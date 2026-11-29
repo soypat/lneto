@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"slices"
 	"testing"
 
 	"github.com/soypat/lneto"
@@ -584,26 +583,81 @@ func TestEncoderCertificateVerify(t *testing.T) {
 	}
 }
 
-// TestEncoderSignatureAlgorithms encodes signature_algorithms and checks the extension ValidateType accepts lists the schemes.
-func TestEncoderSignatureAlgorithms(t *testing.T) {
-	two := []uint16{uint16(SigEd25519), uint16(SigECDSAP256SHA256)}
+// TestEncoderExtensions writes one extension per row. ValidateType must accept it in its
+// direction and its extension_data must equal the one built with the test's vector helpers.
+func TestEncoderExtensions(t *testing.T) {
+	schemes := []uint16{uint16(SigEd25519), uint16(SigECDSAP256SHA256)}
+	groups := []uint16{uint16(GroupX25519), uint16(GroupSECP256R1)}
+	key1, key2 := bytes.Repeat(b(1), 32), bytes.Repeat(b(2), 65)
+	fill := func(share []byte, key []byte) { copy(share, key) }
 	tests := []struct {
-		name    string
-		schemes []uint16
-		bufLen  int // 0 for plenty.
-		wantErr error
+		name         string
+		write        func(e *Encoder)
+		bufLen       int  // 0 for plenty.
+		sentByServer bool // Direction ValidateType checks.
+		typ          ExtensionType
+		data         []byte // Expected extension_data.
+		wantErr      error
 	}{
-		{name: "one", schemes: two[:1]},
-		{name: "two", schemes: two},
-		{name: "none", wantErr: lneto.ErrInvalidLengthField}, // supported_signature_algorithms<2..2^16-2>.
-		{name: "short buffer", schemes: two, bufLen: 9, wantErr: lneto.ErrShortBuffer},
+		{name: "signature_algorithms", write: func(e *Encoder) { e.SignatureAlgorithms(schemes) },
+			typ: ExtSignatureAlgorithms, data: vec16(u16s(schemes...))},
+		{name: "signature_algorithms one", write: func(e *Encoder) { e.SignatureAlgorithms(schemes[:1]) },
+			typ: ExtSignatureAlgorithms, data: vec16(u16s(schemes[0]))},
+		{name: "signature_algorithms none", write: func(e *Encoder) { e.SignatureAlgorithms(nil) },
+			wantErr: lneto.ErrInvalidLengthField}, // supported_signature_algorithms<2..2^16-2>.
+		{name: "supported_groups", write: func(e *Encoder) { e.SupportedGroups(groups) },
+			typ: ExtSupportedGroups, data: vec16(u16s(groups...))},
+		{name: "supported_groups none", write: func(e *Encoder) { e.SupportedGroups(nil) },
+			wantErr: lneto.ErrInvalidLengthField}, // named_group_list<2..2^16-1>.
+		{name: "supported_versions client", write: func(e *Encoder) { e.SupportedVersions(false) },
+			typ: ExtSupportedVersions, data: vec8(u16(VersionTLS13))},
+		{name: "supported_versions server", write: func(e *Encoder) { e.SupportedVersions(true) }, sentByServer: true,
+			typ: ExtSupportedVersions, data: u16(VersionTLS13)},
+		{name: "server_name", write: func(e *Encoder) { e.ServerName("example.com") },
+			typ: ExtServerName, data: sni("example.com")},
+		{name: "server_name empty", write: func(e *Encoder) { e.ServerName("") },
+			wantErr: lneto.ErrInvalidLengthField}, // HostName<1..2^16-1>.
+		{name: "server_name acknowledged", write: func(e *Encoder) { e.EndExtension(e.StartExtension(ExtServerName)) }, sentByServer: true,
+			typ: ExtServerName},
+		{name: "ALPN client", write: func(e *Encoder) { e.ALPN("h2") },
+			typ: ExtALPN, data: vec16(name("h2"))},
+		{name: "ALPN server", write: func(e *Encoder) { e.ALPN("http/1.1") }, sentByServer: true,
+			typ: ExtALPN, data: vec16(name("http/1.1"))},
+		{name: "ALPN empty", write: func(e *Encoder) { e.ALPN("") },
+			wantErr: lneto.ErrInvalidLengthField}, // ProtocolName<1..2^8-1>.
+		{name: "ALPN too long", write: func(e *Encoder) { e.ALPN(string(make([]byte, 256))) },
+			wantErr: lneto.ErrInvalidLengthField},
+		{name: "key_share client", write: func(e *Encoder) {
+			ext := e.StartExtension(ExtKeyShare)
+			list := e.Open(2)
+			fill(e.KeyShareEntry(groups[0], len(key1)), key1)
+			fill(e.KeyShareEntry(groups[1], len(key2)), key2)
+			e.Close(list, 2)
+			e.EndExtension(ext)
+		}, typ: ExtKeyShare, data: vec16(share(GroupX25519, key1), share(GroupSECP256R1, key2))},
+		{name: "key_share server", write: func(e *Encoder) {
+			ext := e.StartExtension(ExtKeyShare)
+			fill(e.KeyShareEntry(groups[0], len(key1)), key1)
+			e.EndExtension(ext)
+		}, sentByServer: true, typ: ExtKeyShare, data: share(GroupX25519, key1)},
+		{name: "key share empty", write: func(e *Encoder) { e.KeyShareEntry(groups[0], 0) },
+			wantErr: lneto.ErrInvalidLengthField}, // key_exchange<1..2^16-1>.
+		{name: "unchecked extension", write: func(e *Encoder) {
+			ext := e.StartExtension(ExtCookie)
+			e.Bytes(b(1, 2, 3))
+			e.EndExtension(ext)
+		}, typ: ExtCookie, data: b(1, 2, 3)},
+		{name: "short for list", write: func(e *Encoder) { e.SupportedGroups(groups) }, bufLen: 9,
+			wantErr: lneto.ErrShortBuffer},
+		{name: "short for key share", write: func(e *Encoder) { e.KeyShareEntry(groups[0], len(key1)) }, bufLen: 35,
+			wantErr: lneto.ErrShortBuffer},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			buf := make([]byte, cmp.Or(test.bufLen, 64))
+			buf := make([]byte, cmp.Or(test.bufLen, 256))
 			var e Encoder
 			e.Reset(buf, 0)
-			e.SignatureAlgorithms(test.schemes)
+			test.write(&e)
 			if err := e.Err(); err != test.wantErr {
 				t.Fatalf("want error %v, got %v", test.wantErr, err)
 			} else if err != nil {
@@ -612,23 +666,27 @@ func TestEncoderSignatureAlgorithms(t *testing.T) {
 			ef, err := NewExtensionFrame(buf[:e.Len()])
 			if err != nil {
 				t.Fatal(err)
-			} else if ef.Type() != ExtSignatureAlgorithms || len(ef.RawData()) != e.Len() {
-				t.Fatalf("extension %d of %d bytes, want signature_algorithms of %d", ef.Type(), len(ef.RawData()), e.Len())
+			} else if ef.Type() != test.typ || len(ef.RawData()) != e.Len() {
+				t.Fatalf("extension %d of %d bytes, want %d of %d", ef.Type(), len(ef.RawData()), test.typ, e.Len())
 			}
 			var vld lneto.Validator
-			ef.ValidateType(&vld, false)
+			ef.ValidateType(&vld, test.sentByServer)
 			if err := vld.ErrPop(); err != nil {
-				t.Fatal(err)
-			}
-			var got []uint16
-			for list := ef.Data()[2:]; len(list) > 0; list = list[2:] {
-				got = append(got, binary.BigEndian.Uint16(list))
-			}
-			if !slices.Equal(got, test.schemes) {
-				t.Errorf("want %#x, got %#x", test.schemes, got)
+				t.Fatal("ValidateType:", err)
+			} else if !bytes.Equal(ef.Data(), test.data) {
+				t.Errorf("want extension_data %x, got %x", test.data, ef.Data())
 			}
 		})
 	}
+}
+
+// u16s concatenates big endian values.
+func u16s(vals ...uint16) []byte {
+	var v []byte
+	for _, val := range vals {
+		v = append(v, u16(val)...)
+	}
+	return v
 }
 
 // testSigner is a Credential signing with sig, or failing with err. It counts Sign calls and keeps the content signed.
