@@ -21,6 +21,7 @@
 package lcrypto
 
 import (
+	"crypto/subtle"
 	"io"
 )
 
@@ -142,18 +143,7 @@ type CertChain interface {
 }
 
 // ConstantTimeEqual returns true if a and b are equal in constant time.
+// crypto/subtle carries no init functions, unlike crypto/cipher.
 func ConstantTimeEqual(a, b []byte) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	var v byte
-	for i := range a {
-		v |= a[i] ^ b[i]
-	}
-	return ConstantTimeByteEqual(v, 0)
-}
-
-// ConstantTimeEqual returns true if a and b are equal in constant time.
-func ConstantTimeByteEqual(a, b byte) bool {
-	return int(a)^int(b) == 0 // TODO: switch for compiler intrinsic in future which works on tinygo.
+	return subtle.ConstantTimeCompare(a, b) == 1
 }

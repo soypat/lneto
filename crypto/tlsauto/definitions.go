@@ -8,6 +8,7 @@ import (
 	"github.com/soypat/lneto"
 	"github.com/soypat/lneto/crypto/internal/lcrypto"
 	"github.com/soypat/lneto/crypto/tlsraw"
+	"github.com/soypat/lneto/internal"
 )
 
 // Aliases so users outside lneto can name the interfaces of the internal lcrypto package.
@@ -35,7 +36,8 @@ type Config struct {
 	ServerName string
 	// ALPN is the one protocol offered. The server must select it.
 	ALPN string
-	// MaxRecord bounds received record plaintext, [tlsraw.MaxPlaintext] if zero.
+	// MaxRecord bounds received record plaintext, [tlsraw.MaxPlaintext] if zero. RFC 8449 record_size_limit
+	// is not sent yet: below MaxPlaintext the server must be configured to send no larger, or records fail with record_overflow.
 	MaxRecord int
 }
 
@@ -64,12 +66,13 @@ func (cfg *Config) maxRecord() int {
 // A single ConnResources struct must not be shared when configuring different active connections.
 // Instances may be shared between entries of the same ConnResources since only one Suite and one
 // KeyExchange are selected per connection, i.e: two SHA-256 Suites may share Hash instances.
-// Implementations should be pointer types: ConnResources checks instances are distinct with ==.
+// Instances need not be comparable: a Suite's pairs are checked distinct by use, Exchangers are trusted.
 type ConnResources struct {
 	// Suites in preference order. Required [1..8].
 	Suites []Suite
 	// KeyExchanges get one key share each in the ClientHello, so the server never needs a HelloRetryRequest.
 	// Required [1..4] with distinct IDs and Exchanger instances, since all are keyed at once.
+	// Each share is a key generation per handshake, slow for P-256 on MCUs: offer one group when the server's is known.
 	KeyExchanges []KeyExchange
 	// ReadBuf is the ring received records are framed and decrypted in.
 	// Required [>= tlsraw.SizeHeaderRecord+MaxRecord+256], the largest record a server may send.
@@ -79,8 +82,8 @@ type ConnResources struct {
 	WriteBuf []byte
 	// HandshakeBuf is split in two halves: one reassembles handshake messages,
 	// the other keeps the peer Certificate until CertificateVerify. It is
-	// wiped after the handshake. Required [>= 1024]; 8192 fits P-256 device
-	// chains of a few certificates.
+	// wiped after the handshake. Required [>= 1024]; each half must fit the whole
+	// Certificate message, so public server chains of 2.5-4 KB need 8192-10240.
 	HandshakeBuf []byte
 
 	// suite and kex are 1+index of the negotiated Suite and KeyExchange, 0 before negotiation.
@@ -103,6 +106,39 @@ func (s *Suite) aeadSeal() AEADCipher      { return s.AEAD[1] }
 func (s *Suite) hashTranscript() hash.Hash { return s.Hash[0] }
 func (s *Suite) hashMAC() hash.Hash        { return s.Hash[1] }
 
+// distinct reports whether Hash pairs and AEAD pairs are distinct instances.
+func (s *Suite) distinct(scratch []byte) bool {
+	h0, h1 := s.Hash[0], s.Hash[1]
+	h0.Reset()
+	h1.Reset()
+	before := h1.Sum(scratch[:0])
+	h0.Write(before[:1])
+	after := h1.Sum(scratch[len(before):len(before)])
+	h0.Reset()
+	if !internal.BytesEqual(before, after) {
+		return false
+	}
+	a0, a1 := s.AEAD[0], s.AEAD[1]
+	if a0.NonceSize() != 12 {
+		return false // RFC 8446 5.3: every TLS 1.3 AEAD takes 12 byte nonces.
+	}
+	key, nonce := scratch[:s.KeyLen], scratch[s.KeyLen:s.KeyLen+12]
+	clear(scratch[:s.KeyLen+12])
+	tags := scratch[s.KeyLen+12 : s.KeyLen+12]
+	if a0.Rekey(key) != nil {
+		return false // KeyLen disagrees with the AEAD.
+	}
+	before = a0.Seal(tags, nonce, nil, nil)
+	key[0] = 1
+	err := a1.Rekey(key)
+	if err == nil {
+		after = a0.Seal(tags[len(before):len(before)], nonce, nil, nil)
+	}
+	a0.Zeroize()
+	a1.Zeroize()
+	return err == nil && slices.Equal(before, after)
+}
+
 // KeyExchange is a key share group, RFC 8446 4.2.8.
 type KeyExchange struct {
 	ID             uint16
@@ -123,14 +159,15 @@ func (res *ConnResources) validate(maxRecord int) error {
 	}
 	for i := range res.Suites {
 		s := &res.Suites[i]
-		if s.ID == 0 || s.AEAD[0] == nil || s.AEAD[1] == nil || s.AEAD[0] == s.AEAD[1] ||
-			s.Hash[0] == nil || s.Hash[1] == nil || s.Hash[0] == s.Hash[1] {
+		if s.ID == 0 || s.AEAD[0] == nil || s.AEAD[1] == nil || s.Hash[0] == nil || s.Hash[1] == nil {
 			return lneto.ErrInvalidConfig
 		}
 		size := s.Hash[0].Size()
 		if size != s.Hash[1].Size() || size < minHashSize || size > maxHashSize ||
 			s.KeyLen <= 0 || s.KeyLen > maxKeyLen || s.KeyLen > size {
 			return lneto.ErrInvalidConfig // Secrets are sized maxHashSize, keys maxKeyLen.
+		} else if !s.distinct(res.HandshakeBuf) {
+			return lneto.ErrInvalidConfig
 		}
 		for j := range i {
 			if res.Suites[j].ID == s.ID {
@@ -145,7 +182,7 @@ func (res *ConnResources) validate(maxRecord int) error {
 			return lneto.ErrInvalidConfig
 		}
 		for j := range i {
-			if res.KeyExchanges[j].ID == g.ID || res.KeyExchanges[j].Exchanger == g.Exchanger {
+			if res.KeyExchanges[j].ID == g.ID {
 				return lneto.ErrInvalidConfig // RFC 8446 4.2.8: one share per group.
 			}
 		}

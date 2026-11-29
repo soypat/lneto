@@ -124,6 +124,54 @@ func TestHandshakeCommon(t *testing.T) {
 // TestHandshakeCommonConfigure breaks one thing of a valid Config and ConnResources per row:
 // configure must refuse what a handshake could not run on safely, so the baseline passing
 // pins each row's error on its own mutation.
+// TestCheckExtDuplicates feeds one extension block to checkExt: every extension but the
+// last must pass, the last fails with wantErr. RFC 8446 4.2 forbids repeated types.
+func TestCheckExtDuplicates(t *testing.T) {
+	const (
+		rsl   = uint16(tlsraw.ExtRecordSizeLimit)
+		alps  = uint16(tlsraw.ExtApplicationSettings)
+		ech   = uint16(tlsraw.ExtEncryptedClientHello)
+		reneg = uint16(tlsraw.ExtRenegotiationInfo)
+	)
+	grease := func(i int) uint16 { return uint16(i<<12 | 0x0a0a) }
+	greases := func(n int) (types []uint16) {
+		for i := range n {
+			types = append(types, grease(i))
+		}
+		return types
+	}
+	tests := []struct {
+		name    string
+		types   []uint16 // Extension block, empty extension_data each.
+		wantErr error
+	}{
+		{name: "distinct", types: []uint16{grease(0), rsl, alps, ech, reneg, grease(1)}},
+		{name: "maxHighExt high types", types: greases(maxHighExt)},
+		{name: "repeated low", types: []uint16{rsl, grease(0), rsl}, wantErr: tlsraw.AlertIllegalParameter},
+		{name: "repeated GREASE", types: []uint16{grease(0), rsl, grease(0)}, wantErr: tlsraw.AlertIllegalParameter},
+		{name: "repeated renegotiation_info", types: []uint16{reneg, ech, reneg}, wantErr: tlsraw.AlertIllegalParameter},
+		{name: "past maxHighExt high types", types: greases(maxHighExt + 1), wantErr: tlsraw.AlertIllegalParameter},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var vld lneto.Validator
+			var seen extSeen
+			for i, typ := range tc.types {
+				ef, err := tlsraw.NewExtensionFrame([]byte{byte(typ >> 8), byte(typ), 0, 0})
+				if err != nil {
+					t.Fatal(err)
+				}
+				err = checkExt(ef, &vld, false, &seen)
+				if i < len(tc.types)-1 && err != nil {
+					t.Fatalf("extension %d (%d): %v", i, typ, err)
+				} else if i == len(tc.types)-1 && err != tc.wantErr {
+					t.Fatalf("last extension (%d): got %v want %v", typ, err, tc.wantErr)
+				}
+			}
+		})
+	}
+}
+
 func TestHandshakeCommonConfigure(t *testing.T) {
 	type res = ConnResources
 	tests := []struct {
@@ -139,12 +187,32 @@ func TestHandshakeCommonConfigure(t *testing.T) {
 		// Suites.
 		{name: "AEAD aliased", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) { r.Suites[0].AEAD[1] = r.Suites[0].AEAD[0] }},
 		{name: "Hash aliased", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) { r.Suites[0].Hash[1] = r.Suites[0].Hash[0] }},
+		{name: "uncomparable instances", mutate: func(_ *Config, r *res) {
+			s := &r.Suites[0]
+			s.AEAD = [2]AEADCipher{uncomparableAEAD{AEADCipher: s.AEAD[0]}, uncomparableAEAD{AEADCipher: s.AEAD[1]}}
+			s.Hash = [2]hash.Hash{uncomparableHash{Hash: s.Hash[0]}, uncomparableHash{Hash: s.Hash[1]}}
+			x25519 := r.KeyExchanges[0]
+			x25519.Exchanger = uncomparableExchanger{Exchanger: x25519.Exchanger}
+			x448 := x25519
+			x448.ID = uint16(tlsraw.GroupX448)
+			x448.Exchanger = uncomparableExchanger{Exchanger: &testECDH{curve: ecdh.X25519()}}
+			r.KeyExchanges = []KeyExchange{x25519, x448}
+		}},
+		{name: "uncomparable AEAD aliased", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) {
+			s := &r.Suites[0]
+			s.AEAD = [2]AEADCipher{uncomparableAEAD{AEADCipher: s.AEAD[0]}, uncomparableAEAD{AEADCipher: s.AEAD[0]}}
+		}},
+		{name: "uncomparable Hash aliased", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) {
+			s := &r.Suites[0]
+			s.Hash = [2]hash.Hash{uncomparableHash{Hash: s.Hash[0]}, uncomparableHash{Hash: s.Hash[0]}}
+		}},
 		{name: "nil AEAD", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) { r.Suites[0].AEAD[1] = nil }},
 		{name: "nil Hash", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) { r.Suites[0].Hash[0] = nil }},
 		{name: "Hash too large", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) { r.Suites[0].Hash = [2]hash.Hash{sha512.New(), sha512.New()} }},
 		{name: "Hash sizes differ", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) { r.Suites[0].Hash[1] = sha512.New384() }},
 		{name: "KeyLen zero", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) { r.Suites[0].KeyLen = 0 }},
 		{name: "KeyLen too long", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) { r.Suites[1].KeyLen = maxKeyLen + 1 }},
+		{name: "KeyLen rejected by AEAD", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) { r.Suites[0].KeyLen = 20 }},
 		// The key schedule takes no hash under 32 bytes: refused here rather than mid-handshake.
 		{name: "Hash too small", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) { r.Suites[0].Hash = [2]hash.Hash{sha1.New(), sha1.New()} }},
 		{name: "zero suite ID", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) { r.Suites[0].ID = 0 }},
@@ -162,11 +230,6 @@ func TestHandshakeCommonConfigure(t *testing.T) {
 		{name: "duplicate group ID", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) {
 			g := r.KeyExchanges[0]
 			g.Exchanger = &testECDH{curve: ecdh.X25519()}
-			r.KeyExchanges = append(r.KeyExchanges, g)
-		}},
-		{name: "Exchanger shared", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) {
-			g := r.KeyExchanges[0] // Same instance under another group: both are keyed by one ClientHello.
-			g.ID = uint16(tlsraw.GroupX448)
 			r.KeyExchanges = append(r.KeyExchanges, g)
 		}},
 		{name: "nil Exchanger", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) { r.KeyExchanges[0].Exchanger = nil }},
@@ -354,7 +417,7 @@ func sendSignatureAlgorithms(buf []byte, from, to *handshakeCommon, sentByServer
 		return err
 	}
 	var vld lneto.Validator
-	var seen uint64
+	var seen extSeen
 	if err = checkExt(ef, &vld, sentByServer, &seen); err != nil {
 		return err
 	}
@@ -491,6 +554,22 @@ func (testVerifier) VerifyPeer(chain CertChain, scheme uint16, peerIsServer bool
 	}
 	return nil
 }
+
+// Value types holding a slice, which == panics on: instances need not be comparable.
+type (
+	uncomparableAEAD struct {
+		AEADCipher
+		_ []byte
+	}
+	uncomparableHash struct {
+		hash.Hash
+		_ []byte
+	}
+	uncomparableExchanger struct {
+		Exchanger
+		_ []byte
+	}
+)
 
 // testGCM is AES-GCM keyed by Rekey. NonceSize and Overhead answer unkeyed since
 // HalfConn.SetAEAD asks before Rekey.
