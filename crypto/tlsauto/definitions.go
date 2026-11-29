@@ -7,6 +7,7 @@ import (
 
 	"github.com/soypat/lneto"
 	"github.com/soypat/lneto/crypto/internal/lcrypto"
+	"github.com/soypat/lneto/crypto/tlsraw"
 )
 
 // Aliases so users outside lneto can name the interfaces of the internal lcrypto package.
@@ -21,28 +22,54 @@ type (
 // Config configures a client Conn. Config may be shared when configuring different
 // simultaneously active connections as long as [Config.Credential], [Config.Verifier] and [Config.Entropy] are concurrency-safe.
 type Config struct {
-	// Entropy is a source of randomness.
-	Entropy func([]byte) (int, error)
-	// Schemes offered in signature_algorithms. DefaultSchemes if empty.
+	// Entropy fills dst with randomness, returning n=len(dst) or an error. Required.
+	Entropy func(dst []byte) (n int, err error)
+	// Schemes offered in signature_algorithms and accepted in the peer's CertificateVerify.
+	// Required [1..32] entries.
 	Schemes []uint16
 	// Credential answers a CertificateRequest. Without it the client sends an empty Certificate.
 	Credential Credential
-	// Verifier checks the server chain and CertificateVerify.
+	// Verifier checks the server chain and CertificateVerify. Required.
 	Verifier Verifier
 	// ServerName is sent as SNI when set and is passed to Verifier.
 	ServerName string
 	// ALPN is the one protocol offered. The server must select it.
 	ALPN string
-	// MaxRecord bounds received record plaintext, tlsraw.MaxPlaintext if zero.
+	// MaxRecord bounds received record plaintext, [tlsraw.MaxPlaintext] if zero.
 	MaxRecord int
+}
+
+func (cfg *Config) validate() error {
+	if cfg.Entropy == nil || cfg.Verifier == nil {
+		return lneto.ErrInvalidConfig
+	} else if len(cfg.Schemes) == 0 || len(cfg.Schemes) > maxOfferedScheme {
+		return lneto.ErrInvalidConfig
+	} else if len(cfg.ALPN) > 255 || len(cfg.ServerName) > 255 {
+		return lneto.ErrInvalidConfig
+	} else if cfg.MaxRecord < 0 || cfg.MaxRecord > tlsraw.MaxPlaintext || (cfg.MaxRecord > 0 && cfg.MaxRecord < 512) {
+		return lneto.ErrInvalidConfig
+	}
+	return nil
+}
+
+// maxRecord returns the received record plaintext bound.
+func (cfg *Config) maxRecord() int {
+	if cfg.MaxRecord == 0 {
+		return tlsraw.MaxPlaintext
+	}
+	return cfg.MaxRecord
 }
 
 // ConnResources stores algorithm implementations and memory needed for a single TLS connection to work.
 // A single ConnResources struct must not be shared when configuring different active connections.
+// Instances may be shared between entries of the same ConnResources since only one Suite and one
+// KeyExchange are selected per connection, i.e: two SHA-256 Suites may share a Transcript and MAC.
+// Implementations should be pointer types: ConnResources checks instances are distinct with ==.
 type ConnResources struct {
-	// Suites in preference order.
+	// Suites in preference order. Required [1..8].
 	Suites []Suite
 	// KeyExchanges get one key share each in the ClientHello, so the server never needs a HelloRetryRequest.
+	// Required [1..4] with distinct IDs and Exchanger instances, since all are keyed at once.
 	KeyExchanges []KeyExchange
 	// ReadBuf is the ring received records are framed and decrypted in.
 	// Required [>= tlsraw.SizeHeaderRecord+MaxRecord+256], the largest record a server may send.
@@ -51,19 +78,23 @@ type ConnResources struct {
 	// ClientHello and the client Certificate flight. Required [>= 512].
 	WriteBuf []byte
 	// HandshakeBuf is split in two halves: one reassembles handshake messages,
-	// the other keeps the server Certificate until CertificateVerify. It is
+	// the other keeps the peer Certificate until CertificateVerify. It is
 	// wiped after the handshake. Required [>= 1024]; 8192 fits P-256 device
 	// chains of a few certificates.
 	HandshakeBuf []byte
+
+	// suite and kex are 1+index of the negotiated Suite and KeyExchange, 0 before negotiation.
+	suite, kex uint8
 }
 
-// Suite is a TLS 1.3 cipher suite, RFC 8446 B.4. It stores all necessary memory needed for AEAD,Hash functioning.
+// Suite is a TLS 1.3 cipher suite, RFC 8446 B.4. It stores the AEAD and hash instances the suite needs.
 type Suite struct {
 	ID     uint16
 	KeyLen int
-	AEAD   lcrypto.AEADCipher
-	// NewHash must return a new instance on every call.
-	Hash hash.Hash
+	// AEAD holds two distinct instances: [0] opens received records, [1] seals sent ones.
+	AEAD [2]AEADCipher
+	// Transcript and MAC are distinct instances of the suite's hash.
+	Transcript, MAC hash.Hash
 }
 
 // KeyExchange is a key share group, RFC 8446 4.2.8.
@@ -72,41 +103,145 @@ type KeyExchange struct {
 	ClientShareLen int
 	ServerShareLen int
 	SharedLen      int
-	NewExchanger   lcrypto.Exchanger
+	Exchanger      Exchanger
 }
 
-/*
-we likely do not want to offer defaultSchemes since we require users to pass in crypto impls
-var _defaultSchemes = []uint16{
-	uint16(tlsraw.SigECDSAP256SHA256),
-	uint16(tlsraw.SigEd25519),
-	uint16(tlsraw.SigECDSAP384SHA384),
-	uint16(tlsraw.SigRSAPSSRSAESHA256),
-	uint16(tlsraw.SigRSAPSSRSAESHA384),
-	uint16(tlsraw.SigRSAPSSRSAESHA512),
+// validate checks res can hold a connection receiving records of up to maxRecord plaintext.
+func (res *ConnResources) validate(maxRecord int) error {
+	if len(res.Suites) == 0 || len(res.Suites) > maxSuites ||
+		len(res.KeyExchanges) == 0 || len(res.KeyExchanges) > maxKeyExchanges {
+		return lneto.ErrInvalidConfig
+	} else if len(res.ReadBuf) < tlsraw.SizeHeaderRecord+maxRecord+recordSlack ||
+		len(res.WriteBuf) < minWriteBuf || len(res.HandshakeBuf) < minHandshakeBuf {
+		return lneto.ErrInvalidConfig
+	}
+	for i := range res.Suites {
+		s := &res.Suites[i]
+		if s.ID == 0 || s.AEAD[0] == nil || s.AEAD[1] == nil || s.AEAD[0] == s.AEAD[1] ||
+			s.Transcript == nil || s.MAC == nil || s.Transcript == s.MAC {
+			return lneto.ErrInvalidConfig
+		}
+		size := s.Transcript.Size()
+		if size != s.MAC.Size() || size > maxHashSize || s.KeyLen <= 0 || s.KeyLen > maxKeyLen || s.KeyLen > size {
+			return lneto.ErrInvalidConfig // Secrets are sized maxHashSize, keys maxKeyLen.
+		}
+		for j := range i {
+			if res.Suites[j].ID == s.ID {
+				return lneto.ErrInvalidConfig
+			}
+		}
+	}
+	for i := range res.KeyExchanges {
+		g := &res.KeyExchanges[i]
+		if g.ID == 0 || g.Exchanger == nil || g.ClientShareLen <= 0 || g.ServerShareLen <= 0 ||
+			g.SharedLen <= 0 || g.SharedLen > maxShared {
+			return lneto.ErrInvalidConfig
+		}
+		for j := range i {
+			if res.KeyExchanges[j].ID == g.ID || res.KeyExchanges[j].Exchanger == g.Exchanger {
+				return lneto.ErrInvalidConfig // RFC 8446 4.2.8: one share per group.
+			}
+		}
+	}
+	return nil
 }
 
-
-func defaultSchemes() []uint16 {
-	return slices.Clone(_defaultSchemes)
+// selectSuite negotiates the Suite with id. It fails if one was already negotiated.
+func (res *ConnResources) selectSuite(id uint16) (*Suite, error) {
+	if res.suite != 0 {
+		return nil, lneto.ErrBadState
+	}
+	for i := range res.Suites {
+		if res.Suites[i].ID == id {
+			res.suite = uint8(i + 1)
+			return &res.Suites[i], nil
+		}
+	}
+	return nil, tlsraw.AlertIllegalParameter
 }
-*/
+
+// selectKeyExchange negotiates the KeyExchange with id. It fails if one was already negotiated.
+func (res *ConnResources) selectKeyExchange(id uint16) (*KeyExchange, error) {
+	if res.kex != 0 {
+		return nil, lneto.ErrBadState
+	}
+	for i := range res.KeyExchanges {
+		if res.KeyExchanges[i].ID == id {
+			res.kex = uint8(i + 1)
+			return &res.KeyExchanges[i], nil
+		}
+	}
+	return nil, tlsraw.AlertIllegalParameter
+}
+
+// selectedSuite returns the negotiated Suite or nil.
+func (res *ConnResources) selectedSuite() *Suite {
+	if res.suite == 0 {
+		return nil
+	}
+	return &res.Suites[res.suite-1]
+}
+
+// selectedKeyExchange returns the negotiated KeyExchange or nil.
+func (res *ConnResources) selectedKeyExchange() *KeyExchange {
+	if res.kex == 0 {
+		return nil
+	}
+	return &res.KeyExchanges[res.kex-1]
+}
+
+// zeroizeExchangers wipes the private keys of every KeyExchange, all keyed by a ClientHello.
+func (res *ConnResources) zeroizeExchangers() {
+	for i := range res.KeyExchanges {
+		res.KeyExchanges[i].Exchanger.Zeroize()
+	}
+}
+
+// zeroize wipes every instance, not only the negotiated ones, and forgets the negotiation.
+// Buffers are left to the caller: WriteBuf may hold an alert yet to be sent.
+func (res *ConnResources) zeroize() {
+	res.zeroizeExchangers()
+	for i := range res.Suites {
+		s := &res.Suites[i]
+		s.AEAD[0].Zeroize()
+		s.AEAD[1].Zeroize()
+		s.Transcript.Reset()
+		s.MAC.Reset()
+	}
+	res.suite, res.kex = 0, 0
+}
+
+// certBuf is the half of HandshakeBuf that keeps the peer's Certificate until CertificateVerify.
+func (res *ConnResources) certBuf() []byte { return res.HandshakeBuf[len(res.HandshakeBuf)/2:] }
+
+// recordKeys is the record protection of both directions. The AEADs belong to the negotiated Suite.
+type recordKeys struct {
+	in, out tlsraw.HalfConn
+}
+
+func (rk *recordKeys) zeroize() {
+	rk.in.Zeroize()
+	rk.out.Zeroize()
+}
+
+// entropyReader adapts [Config.Entropy] to the io.Reader lcrypto takes.
+// Passed by pointer it allocates neither on gc nor on TinyGo.
+type entropyReader struct {
+	fn func([]byte) (int, error)
+}
+
+func (r *entropyReader) Read(b []byte) (int, error) {
+	n, err := r.fn(b)
+	if err == nil && n != len(b) {
+		err = io.ErrUnexpectedEOF // Entropy must fill b. Also stops a 0,nil source looping io.ReadFull.
+	}
+	return n, err
+}
+
 // RFC 8446 4.1.3: ServerHello.random of a HelloRetryRequest.
 var helloRetryRandom = [32]byte{
 	0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
 	0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
-}
-
-const (
-	serverCVContext = "TLS 1.3, server CertificateVerify"
-	clientCVContext = "TLS 1.3, client CertificateVerify"
-)
-
-func cvContext(peerIsServer bool) (us, peer string) {
-	if peerIsServer {
-		return clientCVContext, serverCVContext
-	}
-	return serverCVContext, clientCVContext
 }
 
 // legacyScheme reports SHA-1 and RSASSA-PKCS1-v1_5 schemes, which RFC 8446 4.2.3 forbids in CertificateVerify.

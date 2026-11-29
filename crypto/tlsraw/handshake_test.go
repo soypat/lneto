@@ -2,7 +2,11 @@ package tlsraw
 
 import (
 	"bytes"
+	"crypto"
 	"crypto/ecdh"
+	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/x509"
 	"encoding/binary"
 	"go/build"
 	"strings"
@@ -211,6 +215,110 @@ func TestHandshakeRFC8448(t *testing.T) {
 	}
 
 	// TODO: application data records with application traffic keys.
+}
+
+// TestVerifyFinishedRFC8448 checks VerifyFinished accepts the RFC 8448 Finished
+// messages only over their own transcript, secret and exact bytes.
+func TestVerifyFinishedRFC8448(t *testing.T) {
+	sFin := rfc8448.ServerFinished[SizeHeaderHandshake:]
+	flipped := bytes.Clone(sFin)
+	flipped[len(flipped)-1] ^= 1
+	// Transcript after the hellos, up to and including the server Finished.
+	msgs := [][]byte{rfc8448.EncryptedExtensions, rfc8448.Certificate, rfc8448.CertificateVerify, rfc8448.ServerFinished}
+	tests := []struct {
+		name   string
+		nmsgs  int // Messages of msgs in the transcript.
+		verify []byte
+		client bool // Keyed by the client handshake traffic secret, else the server's.
+		want   bool
+	}{
+		{name: "server", nmsgs: 3, verify: sFin, want: true},
+		{name: "client", nmsgs: 4, verify: rfc8448.ClientVerify, client: true, want: true},
+		{name: "flipped", nmsgs: 3, verify: flipped},
+		{name: "truncated", nmsgs: 3, verify: sFin[:len(sFin)-1]},
+		{name: "extended", nmsgs: 3, verify: append(bytes.Clone(sFin), 0)},
+		{name: "empty", nmsgs: 3},
+		{name: "other secret", nmsgs: 3, verify: sFin, client: true},
+		{name: "other transcript", nmsgs: 4, verify: sFin},
+	}
+	var ks KeySchedule
+	var cHS, sHS [32]byte
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if err := ks.Configure(rfc8448.NewSHA256(), rfc8448.NewSHA256(), true); err != nil {
+				t.Fatal(err)
+			}
+			ks.AddMessage(rfc8448.ClientHello)
+			ks.AddMessage(rfc8448.ServerHello)
+			ks.Handshake(cHS[:], sHS[:], rfc8448.WantShared)
+			for _, msg := range msgs[:test.nmsgs] {
+				ks.AddMessage(msg)
+			}
+			secret := sHS[:]
+			if test.client {
+				secret = cHS[:]
+			}
+			if got := ks.VerifyFinished(test.verify, secret); got != test.want {
+				t.Errorf("want %v, got %v", test.want, got)
+			}
+			if allocs := testing.AllocsPerRun(10, func() { ks.VerifyFinished(test.verify, secret) }); allocs != 0 {
+				t.Errorf("allocs=%v, want 0", allocs)
+			}
+		})
+	}
+}
+
+// TestCertificateVerifyContentRFC8448 checks the RFC 8448 server's RSA-PSS
+// CertificateVerify signature over the content built for its role and transcript only.
+func TestCertificateVerifyContentRFC8448(t *testing.T) {
+	cert, _, _, err := NextCertificateEntry(rfc8448CertificateList(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, err := x509.ParseCertificate(cert)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, ok := leaf.PublicKey.(*rsa.PublicKey)
+	if !ok {
+		t.Fatalf("leaf key is %T, want RSA", leaf.PublicKey)
+	}
+	body := rfc8448.CertificateVerify[SizeHeaderHandshake:]
+	if SignatureScheme(binary.BigEndian.Uint16(body)) != SigRSAPSSRSAESHA256 {
+		t.Fatalf("scheme %#x, want rsa_pss_rsae_sha256", body[:2])
+	}
+	sig := body[4:]
+	// Transcript before the CertificateVerify.
+	msgs := [][]byte{rfc8448.ClientHello, rfc8448.ServerHello, rfc8448.EncryptedExtensions, rfc8448.Certificate}
+	tests := []struct {
+		name         string
+		nmsgs        int // Messages of msgs hashed.
+		sentByServer bool
+		want         bool
+	}{
+		{name: "server", nmsgs: 4, sentByServer: true, want: true},
+		{name: "client context", nmsgs: 4},
+		{name: "other transcript", nmsgs: 3, sentByServer: true},
+	}
+	dst := make([]byte, SizeCVContentPrefix+sha256.Size+8)
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			h := sha256.New()
+			for _, msg := range msgs[:test.nmsgs] {
+				h.Write(msg)
+			}
+			hash := h.Sum(nil)
+			content := CertificateVerifyContent(dst, test.sentByServer, hash)
+			if len(content) != SizeCVContentPrefix+len(hash) || &content[0] != &dst[0] {
+				t.Fatalf("content is %d bytes, want a %d byte view of dst", len(content), SizeCVContentPrefix+len(hash))
+			}
+			digest := sha256.Sum256(content)
+			err := rsa.VerifyPSS(pub, crypto.SHA256, digest[:], sig, &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash})
+			if got := err == nil; got != test.want {
+				t.Errorf("signature verifies=%v, want %v (%v)", got, test.want, err)
+			}
+		})
+	}
 }
 
 // walkExtensions validates each extension in exts and passes it to fn.

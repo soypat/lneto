@@ -4,7 +4,6 @@ import (
 	"encoding/binary"
 
 	"github.com/soypat/lneto"
-	"github.com/soypat/lneto/crypto/internal/lcrypto"
 	"github.com/soypat/lneto/crypto/tlsraw"
 )
 
@@ -15,17 +14,22 @@ const (
 	maxKeyLen        = 32
 	maxOfferedScheme = 32
 	maxRequestCtx    = 255
-	sizeCVPrefix     = 64 + len(serverCVContext) + 1
+	maxSuites        = 8
+	maxKeyExchanges  = 4
+	minWriteBuf      = 512
+	minHandshakeBuf  = 1024
+	// recordSlack is what a TLSCiphertext adds to MaxRecord plaintext: content type, padding and tag, RFC 8446 5.2.
+	recordSlack = 256
 )
 
+// handshakeCommon is the part of the RFC 8446 handshake both roles share: negotiation of
+// res's instances, the key schedule and the authentication messages of 4.4. Secrets are
+// named own and peer, so only the key schedule calls depend on the role.
 type handshakeCommon struct {
-	cfg   Config
-	exchs []struct {
-		inuse  bool
-		scheme uint16
-		e      Exchanger
-	}
-	suite Suite
+	cfg Config
+	// res holds the connection's instances and buffers, and which Suite and KeyExchange were negotiated.
+	res ConnResources
+	rd  entropyReader // Over cfg.Entropy, for Exchangers.
 	// peerName is the identity Verifier checks the peer's leaf against; cfg.ServerName on the client.
 	peerName []byte
 	// peerIsServer==true for clients. Defines key schedule mapping, CertificateVerify contexts and Verifier's role.
@@ -37,56 +41,207 @@ type handshakeCommon struct {
 	// peerSchemes is the peer's signature_algorithms: what it accepts in our CertificateVerify.
 	peerSchemes [maxOfferedScheme]uint16
 	nPeerScheme uint8
-	// certBuf keeps the peer's Certificate, since the HandshakeReader moves its
-	// bytes before CertificateVerify arrives.
-	certBuf []byte
-	chain   peerChain
+	// chain views the peer's Certificate kept in res.certBuf, since the
+	// HandshakeReader moves its bytes before CertificateVerify arrives.
+	chain peerChain
 
-	cv            [sizeCVPrefix + maxHashSize]byte
+	cv            [tlsraw.SizeCVContentPrefix + maxHashSize]byte
 	shared        [maxShared]byte
 	ownHS, peerHS [maxHashSize]byte // Handshake traffic secrets.
 	ownAP, peerAP [maxHashSize]byte // Application traffic secrets.
-	verify        [maxHashSize]byte
 }
 
-func (common *handshakeCommon) reset(certBuf []byte) {
-	common.zeroize()
-	common.suite = Suite{}
+// configure validates cfg and res and starts over with them. It drops references to the
+// previous instances without calling them: they may belong to another connection by now.
+func (common *handshakeCommon) configure(cfg *Config, res ConnResources, peerIsServer bool) error {
+	if err := cfg.validate(); err != nil {
+		return err
+	} else if err = res.validate(cfg.maxRecord()); err != nil {
+		return err
+	}
+	res.suite, res.kex = 0, 0
+	*common = handshakeCommon{
+		cfg:          *cfg,
+		res:          res,
+		rd:           entropyReader{fn: cfg.Entropy},
+		peerIsServer: peerIsServer,
+	}
+	if peerIsServer {
+		common.peerName = []byte(cfg.ServerName)
+	}
+	return nil
+}
+
+// reset wipes record keys, every instance and the handshake for a new handshake.
+// Record keys and AEADs are wiped together so no HalfConn is left over an unkeyed AEAD.
+func (common *handshakeCommon) reset(rk *recordKeys) {
+	rk.zeroize()
+	common.res.zeroize()
+	common.wipeHandshake()
 	common.alpnOK = false
 	common.nPeerScheme = 0
-	common.certBuf = certBuf
 }
 
-func (common *handshakeCommon) zeroize() {
+// wipeHandshake wipes what only the handshake needs: key schedule, secrets, key shares and
+// the peer chain. Record keys stay live, and so do the negotiated Suite's AEADs.
+func (common *handshakeCommon) wipeHandshake() {
 	common.ks.Zeroize()
+	common.res.zeroizeExchangers()
 	clear(common.cv[:])
 	clear(common.shared[:])
 	clear(common.ownHS[:])
 	clear(common.peerHS[:])
 	clear(common.ownAP[:])
 	clear(common.peerAP[:])
-	clear(common.verify[:])
-	clear(common.certBuf)
+	clear(common.res.certBuf())
 	common.chain = peerChain{}
 }
 
-func (common *handshakeCommon) configure(cfg *Config, peerIsServer bool) {
-	common.cfg = *cfg
-	common.peerIsServer = peerIsServer
-	common.peerName = nil
-
-	// Every configure call discards old Exchangers.
-	// common.exch = common.exch[:0]
-
+// writeSignatureAlgorithms encodes the signature_algorithms extension of cfg.Schemes,
+// sent in a ClientHello or CertificateRequest.
+func (common *handshakeCommon) writeSignatureAlgorithms(e *tlsraw.Encoder) {
+	e.Uint16(uint16(tlsraw.ExtSignatureAlgorithms))
+	ext := e.Open(2)
+	list := e.Open(2)
+	for _, s := range common.cfg.Schemes {
+		e.Uint16(s)
+	}
+	e.Close(list, 2)
+	e.Close(ext, 2)
 }
 
-func (common *handshakeCommon) setKeys(hc *tlsraw.HalfConn, aead AEADCipher, secret []byte) error {
-	return common.ks.InstallKeys(hc, aead, common.suite.KeyLen, secret)
+// readSignatureAlgorithms keeps the schemes of a signature_algorithms extension_data,
+// those the peer accepts in this side's CertificateVerify. Schemes past maxOfferedScheme are dropped.
+func (common *handshakeCommon) readSignatureAlgorithms(data []byte) error {
+	if len(data) < 4 || len(data)%2 != 0 || int(binary.BigEndian.Uint16(data)) != len(data)-2 {
+		return tlsraw.AlertDecodeError
+	}
+	common.nPeerScheme = 0
+	for list := data[2:]; len(list) > 0 && int(common.nPeerScheme) < len(common.peerSchemes); list = list[2:] {
+		common.peerSchemes[common.nPeerScheme] = binary.BigEndian.Uint16(list)
+		common.nPeerScheme++
+	}
+	return nil
 }
 
-// checkExt validates the shape of an extension the peer sent and rejects duplicates.
-func (hs *handshakeCommon) checkExt(ef tlsraw.ExtensionFrame, vld *lneto.Validator, seen *uint64) error {
-	ef.ValidateType(vld, hs.peerIsServer)
+// useSuite negotiates the Suite with id and starts the key schedule on its hash.
+func (common *handshakeCommon) useSuite(id uint16) error {
+	s, err := common.res.selectSuite(id)
+	if err != nil {
+		return err
+	}
+	return common.ks.Configure(s.Transcript, s.MAC, true)
+}
+
+// clientShared negotiates the server's group and makes the shared secret with its share.
+func (common *handshakeCommon) clientShared(group uint16, serverShare []byte) error {
+	g, err := common.res.selectKeyExchange(group)
+	if err != nil {
+		return err
+	} else if len(serverShare) != g.ServerShareLen {
+		return tlsraw.AlertIllegalParameter
+	}
+	n, err := g.Exchanger.ClientShared(common.shared[:g.SharedLen], serverShare)
+	if err != nil || n != g.SharedLen {
+		return tlsraw.AlertIllegalParameter
+	}
+	return nil
+}
+
+// serverShared negotiates group, writes the server's share to dst and makes the shared secret with the client's share.
+func (common *handshakeCommon) serverShared(group uint16, dst, clientShare []byte) (int, error) {
+	g, err := common.res.selectKeyExchange(group)
+	if err != nil {
+		return 0, err
+	} else if len(clientShare) != g.ClientShareLen {
+		return 0, tlsraw.AlertIllegalParameter
+	} else if len(dst) < g.ServerShareLen {
+		return 0, lneto.ErrShortBuffer
+	}
+	// Errors are returned as is: a bad client share and failed entropy can't be told apart.
+	n, nShared, err := g.Exchanger.ServerSharedRekey(dst[:g.ServerShareLen], common.shared[:g.SharedLen], clientShare, &common.rd)
+	if err != nil {
+		return 0, err
+	} else if n != g.ServerShareLen || nShared != g.SharedLen {
+		return 0, lneto.ErrInvalidConfig // Exchanger disagrees with its KeyExchange.
+	}
+	return n, nil
+}
+
+// handshakeKeys adds the hellos to the transcript, advances the key schedule with the
+// shared secret and installs the handshake traffic keys of both directions. The shared
+// secret and every key share are wiped. Both roles add the ClientHello first.
+func (common *handshakeCommon) handshakeKeys(rk *recordKeys, clientHello, serverHello []byte) error {
+	g := common.res.selectedKeyExchange()
+	if g == nil || common.res.selectedSuite() == nil {
+		return lneto.ErrBadState
+	}
+	common.ks.AddMessage(clientHello)
+	common.ks.AddMessage(serverHello)
+	size := common.ks.Size()
+	own, peer := common.ownHS[:size], common.peerHS[:size]
+	client, server := common.clientServer(own, peer)
+	common.ks.Handshake(client, server, common.shared[:g.SharedLen])
+	clear(common.shared[:])
+	common.res.zeroizeExchangers()
+	if err := common.installIn(rk, peer); err != nil {
+		return err
+	}
+	return common.installOut(rk, own)
+}
+
+// deriveMaster writes the application traffic secrets. The transcript must end at the server Finished.
+func (common *handshakeCommon) deriveMaster() {
+	size := common.ks.Size()
+	common.ks.Master(common.clientServer(common.ownAP[:size], common.peerAP[:size]))
+}
+
+// installOwnApp keys rk.out with this side's application traffic secret, then wipes it.
+func (common *handshakeCommon) installOwnApp(rk *recordKeys) error {
+	err := common.installOut(rk, common.ownAP[:common.ks.Size()])
+	clear(common.ownAP[:])
+	return err
+}
+
+// installPeerApp keys rk.in with the peer's application traffic secret, then wipes it.
+func (common *handshakeCommon) installPeerApp(rk *recordKeys) error {
+	err := common.installIn(rk, common.peerAP[:common.ks.Size()])
+	clear(common.peerAP[:])
+	return err
+}
+
+// installIn keys rk.in with secret on the negotiated Suite's opening AEAD.
+// installIn and installOut are the only key installs, so an AEAD serves one direction.
+func (common *handshakeCommon) installIn(rk *recordKeys, secret []byte) error {
+	s := common.res.selectedSuite()
+	if s == nil {
+		return lneto.ErrBadState
+	}
+	rk.in.Zeroize() // HalfConn.SetAEAD: wipe the installed key before replacing it.
+	return common.ks.InstallKeys(&rk.in, s.AEAD[0], s.KeyLen, secret)
+}
+
+// installOut keys rk.out with secret on the negotiated Suite's sealing AEAD.
+func (common *handshakeCommon) installOut(rk *recordKeys, secret []byte) error {
+	s := common.res.selectedSuite()
+	if s == nil {
+		return lneto.ErrBadState
+	}
+	rk.out.Zeroize()
+	return common.ks.InstallKeys(&rk.out, s.AEAD[1], s.KeyLen, secret)
+}
+
+// clientServer orders this side's and the peer's secrets as the key schedule takes them.
+func (common *handshakeCommon) clientServer(own, peer []byte) (client, server []byte) {
+	if common.peerIsServer {
+		return own, peer
+	}
+	return peer, own
+}
+
+// checkExt validates the shape of an extension and rejects duplicates.
+func checkExt(ef tlsraw.ExtensionFrame, vld *lneto.Validator, sentByServer bool, seen *uint64) error {
+	ef.ValidateType(vld, sentByServer)
 	if vld.HasError() {
 		vld.ResetErr()
 		return tlsraw.AlertDecodeError
@@ -105,11 +260,12 @@ func (hs *handshakeCommon) checkExt(ef tlsraw.ExtensionFrame, vld *lneto.Validat
 // as RFC 8446 4.3.2 requires outside post-handshake authentication.
 func (common *handshakeCommon) readCertificate(msg []byte) error {
 	body := msg[tlsraw.SizeHeaderHandshake:]
-	if len(body) > len(common.certBuf) {
+	certBuf := common.res.certBuf()
+	if len(body) > len(certBuf) {
 		return tlsraw.AlertBadCertificate
 	}
 	// Copied out because HandshakeReader.Next moves its buffer before CertificateVerify arrives.
-	body = common.certBuf[:copy(common.certBuf, body)]
+	body = certBuf[:copy(certBuf, body)]
 	if len(body) < 4 || body[0] != 0 {
 		return tlsraw.AlertDecodeError
 	}
@@ -117,31 +273,24 @@ func (common *handshakeCommon) readCertificate(msg []byte) error {
 	if int(uint24(list)) != len(list)-3 {
 		return tlsraw.AlertDecodeError
 	}
-	list = list[3:]
 	common.chain = peerChain{}
-	for len(list) > 0 {
-		if len(list) < 3 {
+	for list = list[3:]; len(list) > 0; {
+		cert, _, n, err := tlsraw.NextCertificateEntry(list)
+		if err != nil {
 			return tlsraw.AlertDecodeError
-		}
-		n := int(uint24(list))
-		list = list[3:]
-		if n == 0 || len(list) < n+2 {
-			return tlsraw.AlertDecodeError
-		}
-		if common.chain.n == maxPeerCerts {
+		} else if common.chain.n == maxPeerCerts {
 			return tlsraw.AlertBadCertificate
 		}
-		common.chain.certs[common.chain.n] = list[:n]
+		common.chain.certs[common.chain.n] = cert
 		common.chain.n++
 		list = list[n:]
-		extLen := int(binary.BigEndian.Uint16(list))
-		if len(list) < 2+extLen {
-			return tlsraw.AlertDecodeError
-		}
-		list = list[2+extLen:]
 	}
 	if common.chain.n == 0 {
-		return tlsraw.AlertDecodeError
+		// RFC 8446 4.4.2.4: a server must send certificates; a client may not, but it was asked to.
+		if common.peerIsServer {
+			return tlsraw.AlertDecodeError
+		}
+		return tlsraw.AlertCertificateRequired
 	}
 	common.ks.AddMessage(msg)
 	return nil
@@ -158,8 +307,7 @@ func (common *handshakeCommon) readCertificateVerify(msg []byte) (verifyFail boo
 	if !hasScheme(common.cfg.Schemes, scheme) || legacyScheme(scheme) {
 		return false, tlsraw.AlertIllegalParameter
 	}
-	_, peerContext := cvContext(common.peerIsServer)
-	signed := common.cvContent(peerContext)
+	signed := common.cvContent(common.peerIsServer)
 	err = common.cfg.Verifier.VerifyPeer(&common.chain, scheme, common.peerIsServer, common.peerName, signed, body[4:])
 	if err != nil {
 		return true, err
@@ -168,15 +316,11 @@ func (common *handshakeCommon) readCertificateVerify(msg []byte) (verifyFail boo
 	return false, nil
 }
 
-// cvContent builds the signed content of RFC 8446 4.4.3 for the transcript so far.
-func (common *handshakeCommon) cvContent(context string) []byte {
-	for i := range 64 {
-		common.cv[i] = 0x20
-	}
-	copy(common.cv[64:], context)
-	common.cv[sizeCVPrefix-1] = 0
-	signed := common.cv[:sizeCVPrefix+common.ks.Size()]
-	common.ks.TranscriptHash(signed[sizeCVPrefix:])
+// cvContent builds the content a CertificateVerify signs, RFC 8446 4.4.3, over the transcript so far.
+func (common *handshakeCommon) cvContent(sentByServer bool) []byte {
+	prefix := len(tlsraw.CertificateVerifyContent(common.cv[:], sentByServer, nil))
+	signed := common.cv[:prefix+common.ks.Size()]
+	common.ks.TranscriptHash(signed[prefix:])
 	return signed
 }
 
@@ -184,11 +328,10 @@ func (common *handshakeCommon) cvContent(context string) []byte {
 // handshake traffic secret, which it then wipes.
 func (common *handshakeCommon) readFinished(msg []byte) error {
 	size := common.ks.Size()
-	common.ks.Finished(common.verify[:size], common.peerHS[:size])
 	got := msg[tlsraw.SizeHeaderHandshake:]
 	if len(got) != size {
-		return tlsraw.AlertDecodeError
-	} else if !lcrypto.ConstantTimeEqual(got, common.verify[:size]) {
+		return tlsraw.AlertDecodeError // Checked here: the alert is tlsauto's to choose.
+	} else if !common.ks.VerifyFinished(got, common.peerHS[:size]) {
 		return tlsraw.AlertDecryptError
 	}
 	common.ks.AddMessage(msg)
@@ -215,33 +358,18 @@ func (common *handshakeCommon) ownScheme() uint16 {
 // cfg.Credential's chain, or no certificates when withChain is false, and adds
 // it to the transcript.
 func (common *handshakeCommon) writeCertificate(e *tlsraw.Encoder, reqCtx []byte, withChain bool) error {
-	msg := e.StartMessage(tlsraw.HandshakeTypeCertificate)
-	e.Uint8(uint8(len(reqCtx)))
-	e.Bytes(reqCtx)
-	list := e.Open(3)
+	var chain CertChain
 	if withChain {
-		cred := common.cfg.Credential
-		for i := range cred.NumCerts() {
-			data := e.Open(3)
-			n, err := cred.Cert(e.Rest(), i)
-			if err != nil {
-				return err
-			}
-			e.Advance(n)
-			e.Close(data, 3)
-			e.Uint16(0) // No certificate extensions.
-		}
+		chain = common.cfg.Credential
 	}
-	e.Close(list, 3)
-	common.ks.AddMessage(e.EndMessage(msg))
-	return nil
+	common.ks.AddMessage(e.Certificate(reqCtx, chain)) // nil on failure, adding nothing.
+	return e.Err()
 }
 
 // writeCertificateVerify signs the transcript so far with cfg.Credential, RFC
 // 8446 4.4.3, and adds the message to the transcript.
 func (common *handshakeCommon) writeCertificateVerify(e *tlsraw.Encoder, scheme uint16) error {
-	ownContext, _ := cvContext(common.peerIsServer)
-	signed := common.cvContent(ownContext)
+	signed := common.cvContent(!common.peerIsServer)
 	msg := e.StartMessage(tlsraw.HandshakeTypeCertificateVerify)
 	e.Uint16(scheme)
 	sig := e.Open(2)
