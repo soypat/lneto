@@ -10,7 +10,7 @@ of more branching.
 
 package tlsraw
 
-//go:generate stringer -type=ContentType,HandshakeType,AlertLevel,NamedGroup,SignatureScheme,CipherSuite -linecomment -output stringers.go .
+//go:generate stringer -type=ContentType,HandshakeType,AlertLevel,NamedGroup,SignatureScheme,CipherSuite,AlertDescription -linecomment -output stringers.go .
 
 // Sizes of fixed length headers and the record size limits of RFC 8446 5.2.
 const (
@@ -144,6 +144,10 @@ const (
 	AlertCertificateRequired          AlertDescription = 116 // certificate_required
 	AlertNoApplicationProtocol        AlertDescription = 120 // no_application_protocol
 )
+
+func (alert AlertDescription) Error() string {
+	return alert.String()
+}
 
 // Protocol versions as they appear on the wire.
 const (
