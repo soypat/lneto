@@ -2,6 +2,7 @@ package tlsauto
 
 import (
 	"encoding/binary"
+	"slices"
 
 	"github.com/soypat/lneto"
 	"github.com/soypat/lneto/crypto/tlsraw"
@@ -17,8 +18,10 @@ const (
 	maxRequestCtx    = 255
 	maxSuites        = 8
 	maxKeyExchanges  = 4
-	minWriteBuf      = 512
-	minHandshakeBuf  = 1024
+	// maxHighExt bounds extension types from 64 in one block. Browsers send 5: two GREASE, ALPS, ECH, renegotiation_info.
+	maxHighExt      = 8
+	minWriteBuf     = 512
+	minHandshakeBuf = 1024
 	// recordSlack is what a TLSCiphertext adds to MaxRecord plaintext: content type, padding and tag, RFC 8446 5.2.
 	recordSlack = 256
 )
@@ -234,18 +237,35 @@ func (common *handshakeCommon) clientServer(own, peer []byte) (client, server []
 }
 
 // checkExt validates the shape of an extension and rejects duplicates.
-func checkExt(ef tlsraw.ExtensionFrame, vld *lneto.Validator, sentByServer bool, seen *uint64) error {
+func checkExt(ef tlsraw.ExtensionFrame, vld *lneto.Validator, sentByServer bool, seen *extSeen) error {
 	ef.ValidateType(vld, sentByServer)
 	if vld.HasError() {
 		vld.ResetErr()
 		return tlsraw.AlertDecodeError
 	}
-	if typ := ef.Type(); typ < 64 {
-		if *seen&(1<<typ) != 0 {
+	return seen.add(uint16(ef.Type()))
+}
+
+// extSeen holds the extension types of one extension block, RFC 8446 4.2 forbids duplicates.
+type extSeen struct {
+	low  uint64             // Bit per type below 64.
+	high [maxHighExt]uint16 // Types from 64 in arrival order, 0 marks a free slot.
+}
+
+// add records typ, failing if the block already holds it or maxHighExt types from 64.
+func (seen *extSeen) add(typ uint16) error {
+	if typ < 64 {
+		if seen.low&(1<<typ) != 0 {
 			return tlsraw.AlertIllegalParameter
 		}
-		*seen |= 1 << typ
+		seen.low |= 1 << typ
+		return nil
 	}
+	n := slices.Index(seen.high[:], 0)
+	if n < 0 || slices.Contains(seen.high[:n], typ) {
+		return tlsraw.AlertIllegalParameter // Past maxHighExt typ can't be told apart from a duplicate.
+	}
+	seen.high[n] = typ
 	return nil
 }
 
