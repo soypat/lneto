@@ -189,6 +189,35 @@ func NextCertificateEntry(list []byte) (cert, exts []byte, n int, err error) {
 	return list[3:n], list[n+2 : n+2+extLen], n + 2 + extLen, nil
 }
 
+// DecodeCertificate splits a Certificate message body, RFC 8446 4.4.2, into its
+// certificate_request_context and the certificate_list walked by [NextCertificateEntry].
+func DecodeCertificate(body []byte) (reqCtx, list []byte, err error) {
+	if len(body) < 1 || len(body) < 1+int(body[0])+3 {
+		return nil, nil, lneto.ErrTruncatedFrame // Context and the certificate_list length.
+	}
+	ctxEnd := 1 + int(body[0])
+	n := int(body[ctxEnd])<<16 | int(body[ctxEnd+1])<<8 | int(body[ctxEnd+2])
+	if rest := len(body) - ctxEnd - 3; n > rest {
+		return nil, nil, lneto.ErrTruncatedFrame
+	} else if n < rest {
+		return nil, nil, lneto.ErrInvalidLengthField
+	}
+	return body[1:ctxEnd], body[ctxEnd+3:], nil
+}
+
+// DecodeCertificateVerify splits a CertificateVerify message body, RFC 8446 4.4.3, into its scheme and signature.
+func DecodeCertificateVerify(body []byte) (scheme uint16, sig []byte, err error) {
+	if len(body) < 4 {
+		return 0, nil, lneto.ErrTruncatedFrame
+	}
+	if n := int(binary.BigEndian.Uint16(body[2:])); n > len(body)-4 {
+		return 0, nil, lneto.ErrTruncatedFrame
+	} else if n < len(body)-4 {
+		return 0, nil, lneto.ErrInvalidLengthField
+	}
+	return binary.BigEndian.Uint16(body), body[4:], nil
+}
+
 const (
 	cvContextServer = "TLS 1.3, server CertificateVerify"
 	cvContextClient = "TLS 1.3, client CertificateVerify"
@@ -465,6 +494,55 @@ func (e *Encoder) Certificate(reqCtx []byte, chain lcrypto.CertChain) []byte {
 	}
 	e.Close(list, 3)
 	return e.EndMessage(msg)
+}
+
+// CertificateVerify writes a CertificateVerify message, RFC 8446 4.4.3, holding signer's
+// signature of content under scheme written in place, and returns it for the transcript.
+// Errors of signer fail the encoder.
+func (e *Encoder) CertificateVerify(scheme uint16, signer lcrypto.Credential, content []byte) []byte {
+	msg := e.StartMessage(HandshakeTypeCertificateVerify)
+	e.Uint16(scheme)
+	sig := e.Open(2)
+	if e.IsFailed() {
+		return nil // Signing is costly: skip it when the message cannot be written anyway.
+	}
+	n, err := signer.Sign(e.Rest(), content, scheme)
+	if err == io.ErrShortBuffer {
+		err = lneto.ErrShortBuffer // Same error as any write that does not fit.
+	}
+	if err != nil {
+		e.Fail(err)
+		return nil
+	}
+	e.Advance(n)
+	e.Close(sig, 2)
+	return e.EndMessage(msg)
+}
+
+// Finished writes a Finished message, RFC 8446 4.4.4, with the verify_data of ks's
+// transcript keyed by secret, and returns it for the transcript. len(secret)==[KeySchedule.Size].
+func (e *Encoder) Finished(ks *KeySchedule, secret []byte) []byte {
+	msg := e.StartMessage(HandshakeTypeFinished)
+	if verify := e.Reserve(ks.Size()); verify != nil {
+		ks.Finished(verify, secret)
+	}
+	return e.EndMessage(msg)
+}
+
+// SignatureAlgorithms writes a signature_algorithms extension, RFC 8446 4.2.3, offering schemes.
+func (e *Encoder) SignatureAlgorithms(schemes []uint16) {
+	if len(schemes) == 0 {
+		e.Fail(lneto.ErrInvalidLengthField) // supported_signature_algorithms<2..2^16-2>.
+		return
+	}
+	e.Uint16(uint16(ExtSignatureAlgorithms))
+	ext := e.Open(2)
+	list := e.Open(2)
+	for _, s := range schemes {
+		e.Uint16(s)
+	}
+	e.Close(list, 2)
+	e.Close(ext, 2)
 }
 
 // SealRecord protects with hc the content written since StartRecord returned start.

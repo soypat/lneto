@@ -11,6 +11,7 @@ const (
 	maxPeerCerts     = 8
 	maxShared        = 32
 	maxHashSize      = 48
+	minHashSize      = 32 // Smallest digest tlsraw.KeySchedule takes.
 	maxKeyLen        = 32
 	maxOfferedScheme = 32
 	maxRequestCtx    = 255
@@ -100,14 +101,7 @@ func (common *handshakeCommon) wipeHandshake() {
 // writeSignatureAlgorithms encodes the signature_algorithms extension of cfg.Schemes,
 // sent in a ClientHello or CertificateRequest.
 func (common *handshakeCommon) writeSignatureAlgorithms(e *tlsraw.Encoder) {
-	e.Uint16(uint16(tlsraw.ExtSignatureAlgorithms))
-	ext := e.Open(2)
-	list := e.Open(2)
-	for _, s := range common.cfg.Schemes {
-		e.Uint16(s)
-	}
-	e.Close(list, 2)
-	e.Close(ext, 2)
+	e.SignatureAlgorithms(common.cfg.Schemes)
 }
 
 // readSignatureAlgorithms keeps the schemes of a signature_algorithms extension_data,
@@ -130,7 +124,7 @@ func (common *handshakeCommon) useSuite(id uint16) error {
 	if err != nil {
 		return err
 	}
-	return common.ks.Configure(s.Transcript, s.MAC, true)
+	return common.ks.Configure(s.hashTranscript(), s.hashMAC(), true)
 }
 
 // clientShared negotiates the server's group and makes the shared secret with its share.
@@ -218,7 +212,7 @@ func (common *handshakeCommon) installIn(rk *recordKeys, secret []byte) error {
 		return lneto.ErrBadState
 	}
 	rk.in.Zeroize() // HalfConn.SetAEAD: wipe the installed key before replacing it.
-	return common.ks.InstallKeys(&rk.in, s.AEAD[0], s.KeyLen, secret)
+	return common.ks.InstallKeys(&rk.in, s.aeadOpen(), s.KeyLen, secret)
 }
 
 // installOut keys rk.out with secret on the negotiated Suite's sealing AEAD.
@@ -228,7 +222,7 @@ func (common *handshakeCommon) installOut(rk *recordKeys, secret []byte) error {
 		return lneto.ErrBadState
 	}
 	rk.out.Zeroize()
-	return common.ks.InstallKeys(&rk.out, s.AEAD[1], s.KeyLen, secret)
+	return common.ks.InstallKeys(&rk.out, s.aeadSeal(), s.KeyLen, secret)
 }
 
 // clientServer orders this side's and the peer's secrets as the key schedule takes them.
@@ -266,15 +260,12 @@ func (common *handshakeCommon) readCertificate(msg []byte) error {
 	}
 	// Copied out because HandshakeReader.Next moves its buffer before CertificateVerify arrives.
 	body = certBuf[:copy(certBuf, body)]
-	if len(body) < 4 || body[0] != 0 {
-		return tlsraw.AlertDecodeError
-	}
-	list := body[1:]
-	if int(uint24(list)) != len(list)-3 {
+	reqCtx, list, err := tlsraw.DecodeCertificate(body)
+	if err != nil || len(reqCtx) != 0 {
 		return tlsraw.AlertDecodeError
 	}
 	common.chain = peerChain{}
-	for list = list[3:]; len(list) > 0; {
+	for len(list) > 0 {
 		cert, _, n, err := tlsraw.NextCertificateEntry(list)
 		if err != nil {
 			return tlsraw.AlertDecodeError
@@ -299,16 +290,14 @@ func (common *handshakeCommon) readCertificate(msg []byte) error {
 // readCertificateVerify has Verifier check the peer's chain and its signature
 // over the transcript so far, RFC 8446 4.4.3, made with a scheme this side offered.
 func (common *handshakeCommon) readCertificateVerify(msg []byte) (verifyFail bool, err error) {
-	body := msg[tlsraw.SizeHeaderHandshake:]
-	if len(body) < 4 || int(binary.BigEndian.Uint16(body[2:])) != len(body)-4 {
+	scheme, sig, err := tlsraw.DecodeCertificateVerify(msg[tlsraw.SizeHeaderHandshake:])
+	if err != nil {
 		return false, tlsraw.AlertDecodeError
-	}
-	scheme := binary.BigEndian.Uint16(body)
-	if !hasScheme(common.cfg.Schemes, scheme) || legacyScheme(scheme) {
+	} else if !hasScheme(common.cfg.Schemes, scheme) || legacyScheme(scheme) {
 		return false, tlsraw.AlertIllegalParameter
 	}
 	signed := common.cvContent(common.peerIsServer)
-	err = common.cfg.Verifier.VerifyPeer(&common.chain, scheme, common.peerIsServer, common.peerName, signed, body[4:])
+	err = common.cfg.Verifier.VerifyPeer(&common.chain, scheme, common.peerIsServer, common.peerName, signed, sig)
 	if err != nil {
 		return true, err
 	}
@@ -369,30 +358,14 @@ func (common *handshakeCommon) writeCertificate(e *tlsraw.Encoder, reqCtx []byte
 // writeCertificateVerify signs the transcript so far with cfg.Credential, RFC
 // 8446 4.4.3, and adds the message to the transcript.
 func (common *handshakeCommon) writeCertificateVerify(e *tlsraw.Encoder, scheme uint16) error {
-	signed := common.cvContent(!common.peerIsServer)
-	msg := e.StartMessage(tlsraw.HandshakeTypeCertificateVerify)
-	e.Uint16(scheme)
-	sig := e.Open(2)
-	n, err := common.cfg.Credential.Sign(e.Rest(), signed, scheme)
-	if err != nil {
-		return err
-	}
-	e.Advance(n)
-	e.Close(sig, 2)
-	common.ks.AddMessage(e.EndMessage(msg))
-	return nil
+	content := common.cvContent(!common.peerIsServer)
+	common.ks.AddMessage(e.CertificateVerify(scheme, common.cfg.Credential, content)) // nil on failure, adding nothing.
+	return e.Err()
 }
 
 // writeFinished encodes this side's Finished, RFC 8446 4.4.4, adds it to the
 // transcript and wipes this side's handshake traffic secret.
 func (common *handshakeCommon) writeFinished(e *tlsraw.Encoder) {
-	size := common.ks.Size()
-	msg := e.StartMessage(tlsraw.HandshakeTypeFinished)
-	if verify := e.Reserve(size); verify != nil {
-		common.ks.Finished(verify, common.ownHS[:size])
-	}
-	common.ks.AddMessage(e.EndMessage(msg))
+	common.ks.AddMessage(e.Finished(&common.ks, common.ownHS[:common.ks.Size()]))
 	clear(common.ownHS[:])
 }
-
-func uint24(b []byte) uint32 { return uint32(b[0])<<16 | uint32(b[1])<<8 | uint32(b[2]) }

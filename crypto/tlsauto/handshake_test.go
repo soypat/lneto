@@ -8,9 +8,11 @@ import (
 	"crypto/ecdh"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha1"
 	"crypto/sha256"
 	"crypto/sha512"
 	"errors"
+	"hash"
 	"io"
 	"slices"
 	"testing"
@@ -114,6 +116,92 @@ func TestHandshakeCommon(t *testing.T) {
 			}
 			if keyed(cres) || keyed(sres) {
 				t.Error("key shares survived reset")
+			}
+		})
+	}
+}
+
+// TestHandshakeCommonConfigure breaks one thing of a valid Config and ConnResources per row:
+// configure must refuse what a handshake could not run on safely, so the baseline passing
+// pins each row's error on its own mutation.
+func TestHandshakeCommonConfigure(t *testing.T) {
+	type res = ConnResources
+	tests := []struct {
+		name    string
+		mutate  func(cfg *Config, res *ConnResources) // nil for the valid baseline.
+		wantErr error
+	}{
+		{name: "baseline"},
+		{name: "MaxRecord fits small ReadBuf", mutate: func(cfg *Config, r *res) {
+			cfg.MaxRecord = 1024
+			r.ReadBuf = r.ReadBuf[:tlsraw.SizeHeaderRecord+1024+recordSlack]
+		}},
+		// Suites.
+		{name: "AEAD aliased", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) { r.Suites[0].AEAD[1] = r.Suites[0].AEAD[0] }},
+		{name: "Hash aliased", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) { r.Suites[0].Hash[1] = r.Suites[0].Hash[0] }},
+		{name: "nil AEAD", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) { r.Suites[0].AEAD[1] = nil }},
+		{name: "nil Hash", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) { r.Suites[0].Hash[0] = nil }},
+		{name: "Hash too large", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) { r.Suites[0].Hash = [2]hash.Hash{sha512.New(), sha512.New()} }},
+		{name: "Hash sizes differ", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) { r.Suites[0].Hash[1] = sha512.New384() }},
+		{name: "KeyLen zero", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) { r.Suites[0].KeyLen = 0 }},
+		{name: "KeyLen too long", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) { r.Suites[1].KeyLen = maxKeyLen + 1 }},
+		// The key schedule takes no hash under 32 bytes: refused here rather than mid-handshake.
+		{name: "Hash too small", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) { r.Suites[0].Hash = [2]hash.Hash{sha1.New(), sha1.New()} }},
+		{name: "zero suite ID", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) { r.Suites[0].ID = 0 }},
+		{name: "duplicate suite ID", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) { r.Suites[1].ID = r.Suites[0].ID }},
+		{name: "no suites", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) { r.Suites = nil }},
+		{name: "too many suites", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) {
+			for len(r.Suites) <= maxSuites {
+				s := r.Suites[0]
+				s.ID = uint16(0x1300 + len(r.Suites) + 1)
+				r.Suites = append(r.Suites, s)
+			}
+		}},
+		// KeyExchanges.
+		{name: "zero group ID", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) { r.KeyExchanges[0].ID = 0 }},
+		{name: "duplicate group ID", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) {
+			g := r.KeyExchanges[0]
+			g.Exchanger = &testECDH{curve: ecdh.X25519()}
+			r.KeyExchanges = append(r.KeyExchanges, g)
+		}},
+		{name: "Exchanger shared", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) {
+			g := r.KeyExchanges[0] // Same instance under another group: both are keyed by one ClientHello.
+			g.ID = uint16(tlsraw.GroupX448)
+			r.KeyExchanges = append(r.KeyExchanges, g)
+		}},
+		{name: "nil Exchanger", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) { r.KeyExchanges[0].Exchanger = nil }},
+		{name: "SharedLen too long", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) { r.KeyExchanges[0].SharedLen = maxShared + 1 }},
+		{name: "ClientShareLen zero", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) { r.KeyExchanges[0].ClientShareLen = 0 }},
+		{name: "ServerShareLen zero", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) { r.KeyExchanges[0].ServerShareLen = 0 }},
+		{name: "no key exchanges", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) { r.KeyExchanges = nil }},
+		// Buffers.
+		{name: "short ReadBuf", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) { r.ReadBuf = r.ReadBuf[:len(r.ReadBuf)-1] }},
+		{name: "short ReadBuf for MaxRecord", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, r *res) {
+			cfg.MaxRecord = 1024
+			r.ReadBuf = r.ReadBuf[:tlsraw.SizeHeaderRecord+1024+recordSlack-1]
+		}},
+		{name: "short WriteBuf", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) { r.WriteBuf = r.WriteBuf[:minWriteBuf-1] }},
+		{name: "short HandshakeBuf", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) { r.HandshakeBuf = r.HandshakeBuf[:minHandshakeBuf-1] }},
+		// Config.
+		{name: "nil Entropy", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, _ *res) { cfg.Entropy = nil }},
+		{name: "nil Verifier", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, _ *res) { cfg.Verifier = nil }},
+		{name: "no Schemes", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, _ *res) { cfg.Schemes = nil }},
+		{name: "too many Schemes", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, _ *res) { cfg.Schemes = make([]uint16, maxOfferedScheme+1) }},
+		{name: "ALPN too long", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, _ *res) { cfg.ALPN = string(make([]byte, 256)) }},
+		{name: "ServerName too long", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, _ *res) { cfg.ServerName = string(make([]byte, 256)) }},
+		{name: "MaxRecord negative", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, _ *res) { cfg.MaxRecord = -1 }},
+		{name: "MaxRecord too small", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, _ *res) { cfg.MaxRecord = 511 }},
+		{name: "MaxRecord too large", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, _ *res) { cfg.MaxRecord = tlsraw.MaxPlaintext + 1 }},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			cfg, res := testConfig(nil), testResources()
+			if test.mutate != nil {
+				test.mutate(&cfg, &res)
+			}
+			var common handshakeCommon
+			if err := common.configure(&cfg, res, true); err != test.wantErr {
+				t.Errorf("want error %v, got %v", test.wantErr, err)
 			}
 		})
 	}
@@ -293,7 +381,8 @@ func sealOpen(buf []byte, out, in *tlsraw.HalfConn) error {
 
 // nextMessage pops the handshake message at the start of *msgs.
 func nextMessage(msgs *[]byte) []byte {
-	n := tlsraw.SizeHeaderHandshake + int(uint24((*msgs)[1:]))
+	hdr := *msgs
+	n := tlsraw.SizeHeaderHandshake + (int(hdr[1])<<16 | int(hdr[2])<<8 | int(hdr[3]))
 	msg := (*msgs)[:n]
 	*msgs = (*msgs)[n:]
 	return msg
@@ -324,8 +413,8 @@ func testResources() ConnResources {
 	aeads := [2]AEADCipher{new(testGCM), new(testGCM)}
 	return ConnResources{
 		Suites: []Suite{
-			{ID: suiteAES128, KeyLen: 16, AEAD: aeads, Transcript: sha256.New(), MAC: sha256.New()},
-			{ID: suiteAES256, KeyLen: 32, AEAD: aeads, Transcript: sha512.New384(), MAC: sha512.New384()},
+			{ID: suiteAES128, KeyLen: 16, AEAD: aeads, Hash: [2]hash.Hash{sha256.New(), sha256.New()}},
+			{ID: suiteAES256, KeyLen: 32, AEAD: aeads, Hash: [2]hash.Hash{sha512.New384(), sha512.New384()}},
 		},
 		KeyExchanges: []KeyExchange{
 			{ID: groupX25519, ClientShareLen: 32, ServerShareLen: 32, SharedLen: 32, Exchanger: &testECDH{curve: ecdh.X25519()}},

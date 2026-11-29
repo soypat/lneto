@@ -63,7 +63,7 @@ func (cfg *Config) maxRecord() int {
 // ConnResources stores algorithm implementations and memory needed for a single TLS connection to work.
 // A single ConnResources struct must not be shared when configuring different active connections.
 // Instances may be shared between entries of the same ConnResources since only one Suite and one
-// KeyExchange are selected per connection, i.e: two SHA-256 Suites may share a Transcript and MAC.
+// KeyExchange are selected per connection, i.e: two SHA-256 Suites may share Hash instances.
 // Implementations should be pointer types: ConnResources checks instances are distinct with ==.
 type ConnResources struct {
 	// Suites in preference order. Required [1..8].
@@ -91,11 +91,17 @@ type ConnResources struct {
 type Suite struct {
 	ID     uint16
 	KeyLen int
-	// AEAD holds two distinct instances: [0] opens received records, [1] seals sent ones.
+	// AEAD and Hash each hold two distinct instances of the suite's algorithm. tlsauto assigns their use.
 	AEAD [2]AEADCipher
-	// Transcript and MAC are distinct instances of the suite's hash.
-	Transcript, MAC hash.Hash
+	Hash [2]hash.Hash
 }
+
+// roles of Suite instances:
+
+func (s *Suite) aeadOpen() AEADCipher      { return s.AEAD[0] }
+func (s *Suite) aeadSeal() AEADCipher      { return s.AEAD[1] }
+func (s *Suite) hashTranscript() hash.Hash { return s.Hash[0] }
+func (s *Suite) hashMAC() hash.Hash        { return s.Hash[1] }
 
 // KeyExchange is a key share group, RFC 8446 4.2.8.
 type KeyExchange struct {
@@ -118,11 +124,12 @@ func (res *ConnResources) validate(maxRecord int) error {
 	for i := range res.Suites {
 		s := &res.Suites[i]
 		if s.ID == 0 || s.AEAD[0] == nil || s.AEAD[1] == nil || s.AEAD[0] == s.AEAD[1] ||
-			s.Transcript == nil || s.MAC == nil || s.Transcript == s.MAC {
+			s.Hash[0] == nil || s.Hash[1] == nil || s.Hash[0] == s.Hash[1] {
 			return lneto.ErrInvalidConfig
 		}
-		size := s.Transcript.Size()
-		if size != s.MAC.Size() || size > maxHashSize || s.KeyLen <= 0 || s.KeyLen > maxKeyLen || s.KeyLen > size {
+		size := s.Hash[0].Size()
+		if size != s.Hash[1].Size() || size < minHashSize || size > maxHashSize ||
+			s.KeyLen <= 0 || s.KeyLen > maxKeyLen || s.KeyLen > size {
 			return lneto.ErrInvalidConfig // Secrets are sized maxHashSize, keys maxKeyLen.
 		}
 		for j := range i {
@@ -203,10 +210,10 @@ func (res *ConnResources) zeroize() {
 	res.zeroizeExchangers()
 	for i := range res.Suites {
 		s := &res.Suites[i]
-		s.AEAD[0].Zeroize()
-		s.AEAD[1].Zeroize()
-		s.Transcript.Reset()
-		s.MAC.Reset()
+		for j := range s.AEAD {
+			s.AEAD[j].Zeroize()
+			s.Hash[j].Reset()
+		}
 	}
 	res.suite, res.kex = 0, 0
 }
