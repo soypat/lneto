@@ -76,12 +76,6 @@ type ConnResources struct {
 	// Required [1..4] with distinct IDs and Exchanger instances, since all are keyed at once.
 	// Each share is a key generation per handshake, slow for P-256 on MCUs: offer one group when the server's is known.
 	KeyExchanges []KeyExchange
-	// ReadBuf is the ring received records are framed and decrypted in.
-	// Required [>= tlsraw.SizeHeaderRecord+MaxRecord+256], the largest record a server may send.
-	ReadBuf []byte
-	// WriteBuf holds sealed records until they are written. It must fit the
-	// ClientHello and the client Certificate flight. Required [>= 512].
-	WriteBuf []byte
 	// HandshakeBuf is split in two halves: one reassembles handshake messages,
 	// the other keeps the peer Certificate until CertificateVerify. It is
 	// wiped after the handshake. Required [>= 1024]; each half must fit the whole
@@ -150,13 +144,12 @@ type KeyExchange struct {
 	Exchanger      Exchanger
 }
 
-// validate checks res can hold a connection receiving records of up to maxRecord plaintext.
-func (res *ConnResources) validate(maxRecord int) error {
+// validate checks res's instances and HandshakeBuf can run a handshake.
+func (res *ConnResources) validate() error {
 	if len(res.Suites) == 0 || len(res.Suites) > maxSuites ||
 		len(res.KeyExchanges) == 0 || len(res.KeyExchanges) > maxKeyExchanges {
 		return lneto.ErrInvalidConfig
-	} else if len(res.ReadBuf) < tlsraw.SizeHeaderRecord+maxRecord+recordSlack ||
-		len(res.WriteBuf) < minWriteBuf || len(res.HandshakeBuf) < minHandshakeBuf {
+	} else if len(res.HandshakeBuf) < minHandshakeBuf {
 		return lneto.ErrInvalidConfig
 	}
 	for i := range res.Suites {
@@ -244,7 +237,7 @@ func (res *ConnResources) zeroizeExchangers() {
 }
 
 // zeroize wipes every instance, not only the negotiated ones, and forgets the negotiation.
-// Buffers are left to the caller: WriteBuf may hold an alert yet to be sent.
+// HandshakeBuf is left to the handshake, which wipes it by halves.
 func (res *ConnResources) zeroize() {
 	res.zeroizeExchangers()
 	for i := range res.Suites {
@@ -256,6 +249,9 @@ func (res *ConnResources) zeroize() {
 	}
 	res.suite, res.kex = 0, 0
 }
+
+// reassemblyBuf is the half of HandshakeBuf handshake messages are reassembled in.
+func (res *ConnResources) reassemblyBuf() []byte { return res.HandshakeBuf[:len(res.HandshakeBuf)/2] }
 
 // certBuf is the half of HandshakeBuf that keeps the peer's Certificate until CertificateVerify.
 func (res *ConnResources) certBuf() []byte { return res.HandshakeBuf[len(res.HandshakeBuf)/2:] }
