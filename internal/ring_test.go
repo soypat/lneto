@@ -708,7 +708,7 @@ func TestRingReaderBuffered(t *testing.T) {
 	const content = "abcdefgh"
 	for off := range size {
 		for nbuf := range size + 1 {
-			for discard := range nbuf + 2 { // 0 is invalid, nbuf+1 discards past the end.
+			for discard := range nbuf + 2 { // 0 is a no-op, nbuf+1 discards past the end.
 				for _, linearize := range []bool{false, true} {
 					name := fmt.Sprintf("off=%d buf=%d discard=%d linearize=%v", off, nbuf, discard, linearize)
 					t.Run(name, func(t *testing.T) {
@@ -720,8 +720,8 @@ func TestRingReaderBuffered(t *testing.T) {
 						}
 
 						n, err := r.ReadDiscard(discard)
-						if wantErr := discard == 0; n != min(discard, nbuf) || (err != nil) != wantErr {
-							t.Fatalf("ReadDiscard(%d)=(%d,%v), want n=%d err=%v", discard, n, err, min(discard, nbuf), wantErr)
+						if n != min(discard, nbuf) || err != nil {
+							t.Fatalf("ReadDiscard(%d)=(%d,%v), want %d,nil", discard, n, err, min(discard, nbuf))
 						}
 						_, d1, _ := r.BufferedData()
 						if linearize && !r.LinearizeInput() && len(d1) > 0 {
@@ -759,6 +759,49 @@ func TestRingReaderBuffered(t *testing.T) {
 					})
 				}
 			}
+		}
+	}
+}
+
+// TestRingZeroLengthOps checks zero-length reads and discards are no-ops
+// returning 0,nil (io.Reader convention) in every ring state; only n<0 errors.
+func TestRingZeroLengthOps(t *testing.T) {
+	ops := []struct {
+		name    string
+		do      func(r *Ring) (int, error)
+		wantErr bool
+	}{
+		{"Read", func(r *Ring) (int, error) { return r.Read(nil) }, false},
+		{"ReadPeek", func(r *Ring) (int, error) { return r.ReadPeek(nil) }, false},
+		{"ReadAt", func(r *Ring) (int, error) { return r.ReadAt(nil, 0) }, false},
+		{"ReadDiscard0", func(r *Ring) (int, error) { return r.ReadDiscard(0) }, false},
+		{"ReadDiscardNeg", func(r *Ring) (int, error) { return r.ReadDiscard(-1) }, true},
+	}
+	states := []struct {
+		off  int
+		data string
+	}{
+		{off: 0, data: ""},
+		{off: 3, data: "abc"},      // Contiguous.
+		{off: 6, data: "abcd"},     // Wrapped.
+		{off: 2, data: "abcdefgh"}, // Full and wrapped.
+	}
+	for _, st := range states {
+		for _, op := range ops {
+			t.Run(fmt.Sprintf("%s/off=%d,buf=%d", op.name, st.off, len(st.data)), func(t *testing.T) {
+				r := &Ring{Buf: make([]byte, 8)}
+				setRingData(t, r, st.off, []byte(st.data))
+				off, end := r.Off, r.End
+				n, err := op.do(r)
+				if n != 0 || (err != nil) != op.wantErr {
+					t.Fatalf("got (%d,%v), want 0 and err=%v", n, err, op.wantErr)
+				}
+				d0, d1, _ := r.BufferedData()
+				if string(d0)+string(d1) != st.data || r.Off != off || r.End != end {
+					t.Errorf("ring changed: got %q+%q off=%d end=%d, want %q off=%d end=%d", d0, d1, r.Off, r.End, st.data, off, end)
+				}
+				testRingSanity(t, r)
+			})
 		}
 	}
 }

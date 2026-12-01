@@ -147,18 +147,16 @@ func (r *Ring) Commit(n int) error {
 
 // ReadDiscard is a performance auxiliary method that performs a dummy read or no-op read
 // for advancing the read pointer n bytes without actually copying data.
-// At most [Ring.Buffered] bytes are discarded; the amount discarded is returned.
+// At most [Ring.Buffered] bytes are discarded; the amount discarded is returned. Errors only if n<0.
 func (r *Ring) ReadDiscard(n int) (int, error) {
-	if n == 0 {
-		return 0, io.ErrNoProgress
-	} else if n < 0 {
+	if n < 0 {
 		return 0, errInvalidDiscard
 	}
 	buffered := r.Buffered()
 	n = min(n, buffered)
 	switch {
 	case n == 0:
-		// Already empty: emptied would move the write position and lose PeekWrite'd bytes.
+		// No-op. When empty, emptied would move the write position and lose PeekWrite'd bytes.
 	case n == buffered:
 		r.emptied()
 	case n+r.Off >= len(r.Buf):
@@ -201,7 +199,7 @@ func (r *Ring) Read(b []byte) (int, error) {
 
 func (r *Ring) read(b []byte) (n int, err error) {
 	if len(b) == 0 {
-		return 0, io.ErrNoProgress
+		return 0, nil // io.Reader convention.
 	}
 	d0, d1, err := r.BufferedData()
 	if err != nil {

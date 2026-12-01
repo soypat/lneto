@@ -2290,6 +2290,9 @@ func TestConn_ReadEOFAfterCleanClose(t *testing.T) {
 				if err != nil || string(d0)+string(d1) != tt.data {
 					t.Fatalf("BufferedData: got %q+%q, %v; want %q, nil", d0, d1, err, tt.data)
 				}
+				if n, err := server.ReadDiscard(0); n != 0 || err != nil {
+					t.Fatalf("ReadDiscard(0): got n=%d err=%v; want 0, nil", n, err)
+				}
 				n, err := conn.Read(got)
 				if err != nil || string(got[:n]) != tt.data {
 					t.Fatalf("first read: got %q, %v; want %q, nil", got[:n], err, tt.data)

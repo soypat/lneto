@@ -42,7 +42,8 @@ type StackNode interface {
 // ReaderBuffered is the in-memory equivalent to an [io.Reader] which can provide the benefit of zero-copy parsing of held data.
 // Implementers of ReaderBuffered are synchronous and never block.
 type ReaderBuffered interface {
-	// ReadDiscard tries to discard n bytes and returns the amount actually discarded.
+	// ReadDiscard discards up to n bytes and returns the amount discarded. Discarding fewer than n
+	// because less is buffered is not an error; n<0 is.
 	ReadDiscard(n int) (int, error)
 	// SizeInput returns the maximum number of bytes BufferedData can store.
 	SizeInput() int

@@ -118,7 +118,7 @@ func (h *Handler) ReadDiscard(n int) (int, error) {
 	if err := h.readCheck(); err != nil {
 		return 0, err
 	}
-	n, err := h.bufRx.ReadDiscard(n) // Errs only on n<=0.
+	n, err := h.bufRx.ReadDiscard(n) // Errs only on n<0.
 	if n > 0 {
 		h.inputConsumed()
 	}
