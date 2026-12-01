@@ -180,8 +180,8 @@ func (h *Handler) ReadNext(b []byte) (int, error) {
 	}
 	discard := int(dgram.length) - len(b)
 	if discard > 0 {
-		_, err = h.rxRing.ReadDiscard(discard)
-		if err != nil {
+		discarded, _ := h.rxRing.ReadDiscard(discard)
+		if discarded != discard {
 			panic("udp readnext discard failure")
 		}
 	}

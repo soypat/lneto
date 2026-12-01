@@ -1,8 +1,6 @@
 package lneto
 
-import (
-	"sync/atomic"
-)
+import "sync/atomic"
 
 // StackNode is an abstraction of a packet exchanging protocol controller. This is the building block for all protocols,
 // from Ethernet to IP to TCP, practically any protocol can be expressed as a StackNode and function completely.
@@ -41,7 +39,7 @@ type StackNode interface {
 	// SetFlagPending(flagPending func(numPendingEncapsulations int))
 }
 
-// BufferReader is the in-memory equivalent to an [io.Reader] which can provide the benefit of zero-copy parsing of held data.
+// ReaderBuffered is the in-memory equivalent to an [io.Reader] which can provide the benefit of zero-copy parsing of held data.
 // Implementers of ReaderBuffered are synchronous and never block.
 type ReaderBuffered interface {
 	// ReadDiscard tries to discard n bytes and returns the amount actually discarded.

@@ -16,7 +16,6 @@ var (
 	errRingNoData     = errors.New("lneto/ring: empty write")
 	errInvalidCommit  = errors.New("lneto/ring: invalid commit amount")
 	errInvalidDiscard = errors.New("lneto/ring: invalid discard amount")
-	errDiscardExceeds = errors.New("lneto/ring: discard exceeds length")
 	errOffsetOverflow = errors.New("lneto/ring: offset too large (32 bit overflow)")
 )
 
@@ -150,7 +149,9 @@ func (r *Ring) Commit(n int) error {
 // for advancing the read pointer n bytes without actually copying data.
 // At most [Ring.Buffered] bytes are discarded; the amount discarded is returned.
 func (r *Ring) ReadDiscard(n int) (int, error) {
-	if n <= 0 {
+	if n == 0 {
+		return 0, io.ErrNoProgress
+	} else if n < 0 {
 		return 0, errInvalidDiscard
 	}
 	buffered := r.Buffered()
@@ -200,23 +201,14 @@ func (r *Ring) Read(b []byte) (int, error) {
 
 func (r *Ring) read(b []byte) (n int, err error) {
 	if len(b) == 0 {
-		return 0, nil
-	} else if r.IsEmpty() {
-		return 0, io.EOF
+		return 0, io.ErrNoProgress
 	}
-	if r.End > r.Off {
-		// start       off       end      len(buf)
-		//   |  sfree   |  used   |  efree   |
-		n = copy(b, r.Buf[r.Off:r.End])
-		return n, nil
+	d0, d1, err := r.BufferedData()
+	if err != nil {
+		return 0, err
 	}
-	// start     end       off     len(buf)
-	//   |  used  |  mfree  |  used  |
-	n = copy(b, r.Buf[r.Off:])
-	if n < len(b) {
-		n2 := copy(b[n:], r.Buf[:r.End])
-		n += n2
-	}
+	n = copy(b, d0)
+	n += copy(b[n:], d1)
 	return n, nil
 }
 
@@ -266,7 +258,8 @@ func (r *Ring) BufferedData() (data0, data1 []byte, err error) {
 
 // LinearizeInput implements [lneto.ReaderBuffered.LinearizeInput].
 func (r *Ring) LinearizeInput() bool {
-	if r.Off == 0 {
+	_, d1, _ := r.BufferedData()
+	if len(d1) == 0 {
 		return false
 	}
 	n := r.Buffered()
