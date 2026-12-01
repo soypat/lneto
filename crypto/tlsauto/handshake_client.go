@@ -424,17 +424,14 @@ func (hs *clientHandshake) failElse(alert tlsraw.AlertDescription, err error) er
 	return err
 }
 
-// checkClientBounds checks res fits the ClientHello cfg makes, as a record in WriteBuf and as a
-// transcript copy in certBuf, and the largest client flight, sealed as one record in WriteBuf.
+// checkClientBounds checks the ClientHello cfg and res make fits one record and certBuf, where it
+// is kept for the transcript, and the largest client flight fits one record.
 func checkClientBounds(cfg *Config, res *ConnResources) error {
 	hello := clientHelloLen(cfg, res)
 	flight, err := clientFlightLen(cfg)
 	if err != nil {
 		return err
-	}
-	sealedFlight := tlsraw.SizeHeaderRecord + flight + 1 + tlsraw.SizeAEADTag // Inner content type and tag.
-	if hello > tlsraw.MaxPlaintext || tlsraw.SizeHeaderRecord+hello > len(res.WriteBuf) || hello > len(res.certBuf()) ||
-		flight > tlsraw.MaxPlaintext || sealedFlight > len(res.WriteBuf) {
+	} else if hello > tlsraw.MaxPlaintext || hello > len(res.certBuf()) || flight > tlsraw.MaxPlaintext {
 		return lneto.ErrInvalidConfig
 	}
 	return nil

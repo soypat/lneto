@@ -21,7 +21,6 @@ const (
 	maxKeyExchanges  = 4
 	// maxHighExt bounds extension types from 64 in one block. Browsers send 5: two GREASE, ALPS, ECH, renegotiation_info.
 	maxHighExt      = 8
-	minWriteBuf     = 512
 	minHandshakeBuf = 1024
 	// recordSlack is what a TLSCiphertext adds to MaxRecord plaintext: content type, padding and tag, RFC 8446 5.2.
 	recordSlack = 256
@@ -67,7 +66,7 @@ type handshakeCommon struct {
 func (common *handshakeCommon) configure(cfg *Config, res ConnResources, peerIsServer bool) error {
 	if err := cfg.validate(); err != nil {
 		return err
-	} else if err = res.validate(cfg.maxRecord()); err != nil {
+	} else if err = res.validate(); err != nil {
 		return err
 	} else if peerIsServer && cfg.ServerName == "" {
 		return lneto.ErrInvalidConfig // Verifier checks the server against it: without one any trusted chain would pass.

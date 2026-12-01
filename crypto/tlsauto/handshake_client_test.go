@@ -55,10 +55,7 @@ func TestClientHandshake(t *testing.T) {
 	scred, ccred := newTestCred(t, 's'), newTestCred(t, 'c')
 	p256 := KeyExchange{ID: uint16(tlsraw.GroupSECP256R1), ClientShareLen: 65, ServerShareLen: 65, SharedLen: 32}
 	withALPN := func(cfg *Config, _ *ConnResources) { cfg.ALPN = "h2" }
-	withCred := func(cfg *Config, res *ConnResources) {
-		cfg.Credential = ccred
-		res.WriteBuf = make([]byte, 1024) // Fits a flight with a CertificateVerify of maxSignatureLen.
-	}
+	withCred := func(cfg *Config, _ *ConnResources) { cfg.Credential = ccred }
 	verifier := func(alert tlsraw.AlertDescription) func(*Config, *ConnResources) {
 		return func(cfg *Config, _ *ConnResources) { cfg.Verifier = alertVerifier(alert) }
 	}
@@ -194,13 +191,14 @@ func (test *clientTest) run(scfg *Config) error {
 		return fmt.Errorf("server configure: %w", err)
 	}
 	var e tlsraw.Encoder
-	e.Reset(cres.WriteBuf, 0)
+	out := make([]byte, tlsraw.MaxRecord) // The client's records.
+	e.Reset(out, 0)
 	if err := client.writeHello(&e); err != nil {
 		return fmt.Errorf("client hello: %w", err)
 	}
 	buf, flightBuf := make([]byte, 4096), make([]byte, 4096)
 	const sh = tlsraw.HandshakeTypeServerHello
-	serverHello, err := server.hello(cres.WriteBuf[tlsraw.SizeHeaderRecord:e.Len()], buf)
+	serverHello, err := server.hello(out[tlsraw.SizeHeaderRecord:e.Len()], buf)
 	if err != nil {
 		return fmt.Errorf("server hello: %w", err)
 	} else if err = client.handle(&crk, test.tampered(sh, serverHello), test.pending == sh); err != nil {
@@ -221,12 +219,12 @@ func (test *clientTest) run(scfg *Config) error {
 	} else if err = server.common.installOwnApp(&server.rk); err != nil { // Once its flight is sealed.
 		return err
 	}
-	e.Reset(cres.WriteBuf, 0)
+	e.Reset(out, 0)
 	if err = client.writeFlight(&crk, &e); err == lneto.ErrBadState {
 		return err // Still waiting on the server.
 	} else if err != nil {
 		return test.clientFailed(&client, cres, err)
-	} else if err = server.read(cres.WriteBuf[:e.Len()]); err != nil {
+	} else if err = server.read(out[:e.Len()]); err != nil {
 		return err
 	} else if !client.done() || client.writeFlight(&crk, &e) != lneto.ErrBadState {
 		return errors.New("client not done after its flight")
@@ -522,10 +520,10 @@ func rawExt(typ tlsraw.ExtensionType, data ...byte) []byte {
 
 // TestClientHello configures a client from a mutated valid baseline and checks the ClientHello
 // it writes offers exactly what its Config and ConnResources describe, or that configure refuses
-// resources a hello or the client's last flight could not fit.
+// a hello certBuf or a record could not fit, or a client flight a record could not fit.
 func TestClientHello(t *testing.T) {
 	errEntropy := errors.New("test: no entropy")
-	// big makes a hello of about 700 bytes, larger than minWriteBuf.
+	// big makes a hello of about 700 bytes.
 	big := func(cfg *Config) {
 		cfg.ServerName = strings.Repeat("a", 255)
 		cfg.ALPN = strings.Repeat("b", 255)
@@ -554,34 +552,18 @@ func TestClientHello(t *testing.T) {
 			big(cfg)
 			cfg.ServerName, cfg.ALPN = "10.0.0.1", ""
 		}},
-		// Buffer bounds: the hello is written into WriteBuf as a record and kept in certBuf.
-		{name: "hello fills buffers", mutate: func(cfg *Config, res *ConnResources) {
+		// The hello is kept in certBuf for the transcript until ServerHello.
+		{name: "hello fills certBuf", mutate: func(cfg *Config, res *ConnResources) {
 			big(cfg)
-			n := clientHelloLen(cfg, res)
-			res.WriteBuf = make([]byte, tlsraw.SizeHeaderRecord+n)
-			res.HandshakeBuf = make([]byte, 2*n)
-		}},
-		{name: "hello past WriteBuf", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, res *ConnResources) {
-			big(cfg)
-			res.WriteBuf = make([]byte, tlsraw.SizeHeaderRecord+clientHelloLen(cfg, res)-1)
+			res.HandshakeBuf = make([]byte, 2*clientHelloLen(cfg, res))
 		}},
 		{name: "hello past certBuf", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, res *ConnResources) {
 			big(cfg)
-			n := clientHelloLen(cfg, res)
-			res.WriteBuf = make([]byte, 2*n)
-			res.HandshakeBuf = make([]byte, 2*n-2)
+			res.HandshakeBuf = make([]byte, 2*clientHelloLen(cfg, res)-2)
 		}},
-		// Client flight bounds: Certificate with the chain, a CertificateVerify and Finished in one record.
-		{name: "flight fits", mutate: func(cfg *Config, res *ConnResources) {
-			cfg.Credential = &testCred{cert: make([]byte, 100)}
-			res.WriteBuf = make([]byte, 1024)
-		}},
-		{name: "flight past WriteBuf", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, _ *ConnResources) {
-			cfg.Credential = &testCred{cert: make([]byte, 100)}
-		}},
-		{name: "flight past record", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, res *ConnResources) {
+		// The client flight is one record: Certificate with the chain, a CertificateVerify and Finished.
+		{name: "flight past record", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, _ *ConnResources) {
 			cfg.Credential = &testCred{cert: make([]byte, tlsraw.MaxPlaintext)}
-			res.WriteBuf = make([]byte, 2*tlsraw.MaxPlaintext)
 		}},
 		// Entropy.
 		{name: "entropy fails", wantErr: errEntropy, mutate: func(cfg *Config, _ *ConnResources) {
@@ -604,16 +586,17 @@ func TestClientHello(t *testing.T) {
 	}
 }
 
-// runClientHello configures a client with cfg and res, writes its ClientHello and checks it
-// offers exactly what cfg and res describe. It returns the first error of configure or
-// writeHello, or what the hello gets wrong.
+// runClientHello configures a client with cfg and res, writes its ClientHello into a buffer of
+// exactly the length clientHelloLen gives and checks it offers exactly what cfg and res
+// describe. It returns the first error of configure or writeHello, or what the hello gets wrong.
 func runClientHello(cfg *Config, res ConnResources) error {
 	var hs clientHandshake
 	if err := hs.configure(cfg, res); err != nil {
 		return err
 	}
 	var e tlsraw.Encoder
-	e.Reset(res.WriteBuf, 0)
+	out := make([]byte, tlsraw.SizeHeaderRecord+clientHelloLen(cfg, &res))
+	e.Reset(out, 0)
 	if err := hs.writeHello(&e); err != nil {
 		if keyed(res) {
 			return errors.New("key shares survived a failed hello")
@@ -626,7 +609,7 @@ func runClientHello(cfg *Config, res ConnResources) error {
 	} else if !keyed(res) {
 		return errors.New("hello sent key shares it does not hold")
 	}
-	rec := res.WriteBuf[:e.Len()]
+	rec := out[:e.Len()]
 	if len(rec) < tlsraw.SizeHeaderRecord || tlsraw.ContentType(rec[0]) != tlsraw.ContentTypeHandshake ||
 		int(binary.BigEndian.Uint16(rec[3:])) != len(rec)-tlsraw.SizeHeaderRecord {
 		return fmt.Errorf("bad record header % x", rec[:min(len(rec), tlsraw.SizeHeaderRecord)])
@@ -773,7 +756,7 @@ func TestClientHandshakeLifecycle(t *testing.T) {
 	}
 	cfg := testConfig(nil)
 	finished := []byte{byte(tlsraw.HandshakeTypeFinished), 0, 0, 0}
-	buf := make([]byte, minWriteBuf)
+	buf := make([]byte, tlsraw.MaxRecord)
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			var hs clientHandshake

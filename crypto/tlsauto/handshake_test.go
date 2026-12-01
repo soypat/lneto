@@ -180,10 +180,6 @@ func TestHandshakeCommonConfigure(t *testing.T) {
 		wantErr error
 	}{
 		{name: "baseline"},
-		{name: "MaxRecord fits small ReadBuf", mutate: func(cfg *Config, r *res) {
-			cfg.MaxRecord = 1024
-			r.ReadBuf = r.ReadBuf[:tlsraw.SizeHeaderRecord+1024+recordSlack]
-		}},
 		// Suites.
 		{name: "AEAD aliased", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) { r.Suites[0].AEAD[1] = r.Suites[0].AEAD[0] }},
 		{name: "Hash aliased", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) { r.Suites[0].Hash[1] = r.Suites[0].Hash[0] }},
@@ -238,12 +234,6 @@ func TestHandshakeCommonConfigure(t *testing.T) {
 		{name: "ServerShareLen zero", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) { r.KeyExchanges[0].ServerShareLen = 0 }},
 		{name: "no key exchanges", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) { r.KeyExchanges = nil }},
 		// Buffers.
-		{name: "short ReadBuf", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) { r.ReadBuf = r.ReadBuf[:len(r.ReadBuf)-1] }},
-		{name: "short ReadBuf for MaxRecord", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, r *res) {
-			cfg.MaxRecord = 1024
-			r.ReadBuf = r.ReadBuf[:tlsraw.SizeHeaderRecord+1024+recordSlack-1]
-		}},
-		{name: "short WriteBuf", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) { r.WriteBuf = r.WriteBuf[:minWriteBuf-1] }},
 		{name: "short HandshakeBuf", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) { r.HandshakeBuf = r.HandshakeBuf[:minHandshakeBuf-1] }},
 		// Config.
 		{name: "nil Entropy", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, _ *res) { cfg.Entropy = nil }},
@@ -484,8 +474,6 @@ func testResources() ConnResources {
 		KeyExchanges: []KeyExchange{
 			{ID: groupX25519, ClientShareLen: 32, ServerShareLen: 32, SharedLen: 32, Exchanger: &testECDH{curve: ecdh.X25519()}},
 		},
-		ReadBuf:      make([]byte, tlsraw.SizeHeaderRecord+tlsraw.MaxPlaintext+recordSlack),
-		WriteBuf:     make([]byte, minWriteBuf),
 		HandshakeBuf: make([]byte, 4096),
 	}
 }

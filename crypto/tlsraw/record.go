@@ -8,6 +8,111 @@ import (
 	"github.com/soypat/lneto/crypto/internal/lcrypto"
 )
 
+// NextRecord frames the record at the start of b, RFC 8446 5.1. n is the record's length, header
+// included, as soon as its header is in b; err is [lneto.ErrTruncatedFrame] until all n bytes are,
+// and [lneto.ErrInvalidLengthField] for a length past [MaxCiphertext]. content is capacity capped.
+func NextRecord(b []byte) (ct ContentType, content []byte, n int, err error) {
+	if len(b) < SizeHeaderRecord {
+		return 0, nil, 0, lneto.ErrTruncatedFrame
+	}
+	length := int(binary.BigEndian.Uint16(b[3:5]))
+	n = SizeHeaderRecord + length
+	if length > MaxCiphertext {
+		return 0, nil, n, lneto.ErrInvalidLengthField
+	} else if len(b) < n {
+		return 0, nil, n, lneto.ErrTruncatedFrame
+	}
+	return ContentType(b[0]), b[SizeHeaderRecord:n:n], n, nil
+}
+
+// HandshakeReader reassembles handshake messages from record content, RFC 8446 5.1: a message
+// may span records and a record may carry several. With a buffer, Fill and Next return whole
+// messages; only a message, not a record's content, must fit the buffer. Without one, Discard
+// drops messages of one type, as a client does with NewSessionTicket after the handshake.
+type HandshakeReader struct {
+	buf      []byte
+	off, end int // buf[off:end] is filled and not yet released.
+	held     int // Length of the message the last Next returned, still valid; 0 if none.
+	// Discard state.
+	hdr  [SizeHeaderHandshake]byte
+	hdrN uint8
+	skip int // Body bytes of the current message left to drop.
+}
+
+// Reset sets the reassembly buffer and drops all state. A nil buf leaves only Discard usable.
+func (hr *HandshakeReader) Reset(buf []byte) { *hr = HandshakeReader{buf: buf} }
+
+// Fill copies as much of content as fits and returns how much. Drain messages with Next until
+// it returns nil to make room for the rest. Callers reject empty handshake records, RFC 8446 5.1.
+func (hr *HandshakeReader) Fill(content []byte) (n int) {
+	if hr.held == 0 && hr.off > 0 {
+		hr.compact() // Bytes move only while no message is held.
+	}
+	n = copy(hr.buf[hr.end:], content)
+	hr.end += n
+	return n
+}
+
+// Next releases the message it returned last and returns the next whole one, header included,
+// or nil when none is. The message stays valid until the following Next. It returns
+// [lneto.ErrBufferFull] for a message larger than the buffer.
+func (hr *HandshakeReader) Next() (msg []byte, err error) {
+	hr.off += hr.held
+	hr.held = 0
+	filled := hr.buf[hr.off:hr.end]
+	if len(filled) >= SizeHeaderHandshake {
+		n := SizeHeaderHandshake + uint24(filled[1:])
+		if n > len(hr.buf) {
+			return nil, lneto.ErrBufferFull
+		} else if n <= len(filled) {
+			hr.held = n
+			return filled[:n:n], nil
+		}
+	}
+	hr.compact()
+	return nil, nil
+}
+
+// Pending reports bytes filled after the message Next returned last, which RFC 8446 5.1
+// forbids across a key change. Bytes not yet filled are the caller's to account.
+func (hr *HandshakeReader) Pending() bool { return hr.end > hr.off+hr.held }
+
+// Discard drops whole messages of type allow from content, across calls and without a buffer.
+// Any other type returns it with [lneto.ErrMismatch].
+func (hr *HandshakeReader) Discard(content []byte, allow HandshakeType) (mismatch HandshakeType, err error) {
+	for len(content) > 0 {
+		if hr.skip > 0 {
+			n := min(hr.skip, len(content))
+			hr.skip -= n
+			content = content[n:]
+			continue
+		}
+		n := copy(hr.hdr[hr.hdrN:], content)
+		hr.hdrN += uint8(n)
+		content = content[n:]
+		if int(hr.hdrN) < len(hr.hdr) {
+			return 0, nil
+		} else if typ := HandshakeType(hr.hdr[0]); typ != allow {
+			return typ, lneto.ErrMismatch
+		}
+		hr.hdrN, hr.skip = 0, uint24(hr.hdr[1:])
+	}
+	return 0, nil
+}
+
+func (hr *HandshakeReader) compact() {
+	hr.end = copy(hr.buf, hr.buf[hr.off:hr.end])
+	hr.off = 0
+}
+
+func uint24(b []byte) int { return int(b[0])<<16 | int(b[1])<<8 | int(b[2]) }
+
+// Zeroize clears the buffer and drops all state, keeping the buffer.
+func (hr *HandshakeReader) Zeroize() {
+	clear(hr.buf)
+	hr.Reset(hr.buf)
+}
+
 // HalfConn protects the records of one direction, RFC 8446 5.2. It works with any
 // AEAD of the TLS 1.3 suites: 12 byte nonce and 8 (CCM_8) or 16 byte tag, checked
 // by SetAEAD. Seal and Open do not allocate and work in place. Buffers passed to
