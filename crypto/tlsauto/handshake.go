@@ -2,6 +2,7 @@ package tlsauto
 
 import (
 	"encoding/binary"
+	"errors"
 	"slices"
 
 	"github.com/soypat/lneto"
@@ -24,6 +25,12 @@ const (
 	minHandshakeBuf = 1024
 	// recordSlack is what a TLSCiphertext adds to MaxRecord plaintext: content type, padding and tag, RFC 8446 5.2.
 	recordSlack = 256
+)
+
+// Local limits a peer's handshake can exceed. They send internal_error, RFC 8446 6.2.
+var (
+	errMessageTooLarge = errors.New("tlsauto: handshake message larger than half of HandshakeBuf")
+	errChainTooLong    = errors.New("tlsauto: peer chain longer than 8 certificates")
 )
 
 // handshakeCommon is the part of the RFC 8446 handshake both roles share: negotiation of
@@ -62,6 +69,8 @@ func (common *handshakeCommon) configure(cfg *Config, res ConnResources, peerIsS
 		return err
 	} else if err = res.validate(cfg.maxRecord()); err != nil {
 		return err
+	} else if peerIsServer && cfg.ServerName == "" {
+		return lneto.ErrInvalidConfig // Verifier checks the server against it: without one any trusted chain would pass.
 	}
 	res.suite, res.kex = 0, 0
 	*common = handshakeCommon{
@@ -73,7 +82,10 @@ func (common *handshakeCommon) configure(cfg *Config, res ConnResources, peerIsS
 	if peerIsServer {
 		common.peerName = []byte(cfg.ServerName)
 	}
-	common.res.zeroize() // res is ours now: start from no key material, whatever its previous owner left.
+	// res is ours now: start from no key material or handshake data, whatever its previous
+	// owner or validate's scratch left.
+	common.res.zeroize()
+	clear(common.res.HandshakeBuf)
 	return nil
 }
 
@@ -290,14 +302,28 @@ func (seen *extSeen) has(typ tlsraw.ExtensionType) bool {
 	return slices.Contains(seen.high[:], uint16(typ)) // Free slots are 0, never a type from 64.
 }
 
+// alertFor returns the alert a handshake failing with err sends: err itself when a fatal alert,
+// handshake_failure for a HelloRetryRequest, else otherwise. close_notify and user_canceled
+// would read as an orderly end, so no failure sends them, whoever chose them.
+func alertFor(err error, otherwise tlsraw.AlertDescription) tlsraw.AlertDescription {
+	alert, ok := err.(tlsraw.AlertDescription)
+	if ok && alert != tlsraw.AlertCloseNotify && alert != tlsraw.AlertUserCanceled {
+		return alert
+	} else if err == errHelloRetry {
+		return tlsraw.AlertHandshakeFailure
+	}
+	return otherwise
+}
+
 // readCertificate copies the peer's Certificate message, RFC 8446 4.4.2, into
 // certBuf and views its chain. Its certificate_request_context must be empty,
-// as RFC 8446 4.3.2 requires outside post-handshake authentication.
+// as RFC 8446 4.3.2 requires outside post-handshake authentication, and its
+// entries carry no extensions: they answer requests this side never makes, RFC 8446 4.2.
 func (common *handshakeCommon) readCertificate(msg []byte) error {
 	body := msg[tlsraw.SizeHeaderHandshake:]
 	certBuf := common.res.certBuf()
 	if len(body) > len(certBuf) {
-		return tlsraw.AlertBadCertificate
+		return errMessageTooLarge
 	}
 	// Copied out because HandshakeReader.Next moves its buffer before CertificateVerify arrives.
 	body = certBuf[:copy(certBuf, body)]
@@ -307,11 +333,13 @@ func (common *handshakeCommon) readCertificate(msg []byte) error {
 	}
 	common.chain = peerChain{}
 	for len(list) > 0 {
-		cert, _, n, err := tlsraw.NextCertificateEntry(list)
+		cert, exts, n, err := tlsraw.NextCertificateEntry(list)
 		if err != nil {
 			return tlsraw.AlertDecodeError
+		} else if len(exts) != 0 {
+			return tlsraw.AlertUnsupportedExtension
 		} else if common.chain.n == maxPeerCerts {
-			return tlsraw.AlertBadCertificate
+			return errChainTooLong
 		}
 		common.chain.certs[common.chain.n] = cert
 		common.chain.n++

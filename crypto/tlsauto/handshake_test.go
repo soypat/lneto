@@ -252,6 +252,8 @@ func TestHandshakeCommonConfigure(t *testing.T) {
 		{name: "too many Schemes", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, _ *res) { cfg.Schemes = make([]uint16, maxOfferedScheme+1) }},
 		{name: "ALPN too long", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, _ *res) { cfg.ALPN = string(make([]byte, 256)) }},
 		{name: "ServerName too long", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, _ *res) { cfg.ServerName = string(make([]byte, 256)) }},
+		// The client's Verifier checks the server against it: without one any trusted chain would pass.
+		{name: "no ServerName", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, _ *res) { cfg.ServerName = "" }},
 		{name: "MaxRecord negative", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, _ *res) { cfg.MaxRecord = -1 }},
 		{name: "MaxRecord too small", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, _ *res) { cfg.MaxRecord = 511 }},
 		{name: "MaxRecord too large", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, _ *res) { cfg.MaxRecord = tlsraw.MaxPlaintext + 1 }},
@@ -498,10 +500,12 @@ func testConfig(cred Credential) Config {
 	}
 }
 
-// testCred is an Ed25519 credential whose certificate is its role byte and public key.
+// testCred is an Ed25519 credential whose certificate is its role byte and public key, then any
+// padding. Its chain repeats the certificate n times.
 type testCred struct {
 	cert []byte
 	key  ed25519.PrivateKey
+	n    int // Certificates in the chain; 0 for one.
 }
 
 func newTestCred(t *testing.T, role byte) *testCred {
@@ -512,7 +516,7 @@ func newTestCred(t *testing.T, role byte) *testCred {
 	return &testCred{cert: append([]byte{role}, pub...), key: key}
 }
 
-func (c *testCred) NumCerts() int                  { return 1 }
+func (c *testCred) NumCerts() int                  { return max(1, c.n) }
 func (c *testCred) CertView(i int) ([]byte, error) { return c.cert, nil }
 
 func (c *testCred) Cert(dst []byte, i int) (int, error) {
@@ -536,8 +540,8 @@ func (c *testCred) Sign(sig, msg []byte, scheme uint16) (int, error) {
 	return copy(sig, ed25519.Sign(c.key, msg)), nil
 }
 
-// testVerifier accepts a one certificate testCred chain of the peer's role, signing
-// the CertificateVerify context of that role, when the client checks the server's name.
+// testVerifier accepts a testCred chain of the peer's role, signing the CertificateVerify
+// context of that role, when the client checks the server's name.
 type testVerifier struct{}
 
 func (testVerifier) VerifyPeer(chain CertChain, scheme uint16, peerIsServer bool, expectName, msg, sig []byte) error {
@@ -547,12 +551,24 @@ func (testVerifier) VerifyPeer(chain CertChain, scheme uint16, peerIsServer bool
 	}
 	var prefix [tlsraw.SizeCVContentPrefix]byte
 	leaf, err := chain.CertView(0)
-	if err != nil || chain.NumCerts() != 1 || scheme != schemeEd25519 || string(expectName) != name ||
+	if err != nil || scheme != schemeEd25519 || string(expectName) != name ||
 		!bytes.HasPrefix(msg, tlsraw.CertificateVerifyContent(prefix[:], peerIsServer, nil)) ||
-		len(leaf) != 1+ed25519.PublicKeySize || leaf[0] != role || !ed25519.Verify(leaf[1:], msg, sig) {
+		len(leaf) < 1+ed25519.PublicKeySize || leaf[0] != role || !ed25519.Verify(leaf[1:1+ed25519.PublicKeySize], msg, sig) {
 		return errBadSig
 	}
+	for i := 1; i < chain.NumCerts(); i++ { // testCred chains repeat the leaf.
+		if cert, err := chain.CertView(i); err != nil || !bytes.Equal(cert, leaf) {
+			return errBadSig
+		}
+	}
 	return nil
+}
+
+// alertVerifier rejects every peer with its alert, the one the rejecting side sends.
+type alertVerifier tlsraw.AlertDescription
+
+func (v alertVerifier) VerifyPeer(CertChain, uint16, bool, []byte, []byte, []byte) error {
+	return tlsraw.AlertDescription(v)
 }
 
 // Value types holding a slice, which == panics on: instances need not be comparable.

@@ -30,9 +30,11 @@ type Config struct {
 	Schemes []uint16
 	// Credential answers a CertificateRequest. Without it the client sends an empty Certificate.
 	Credential Credential
-	// Verifier checks the server chain and CertificateVerify. Required.
+	// Verifier checks the server chain and CertificateVerify. Required. A rejection that is a
+	// [tlsraw.AlertDescription] is the alert sent, e.g. decrypt_error for a bad signature; any other sends bad_certificate.
 	Verifier Verifier
-	// ServerName is sent as SNI when set and is passed to Verifier.
+	// ServerName is the DNS name or IP address Verifier checks the server's leaf against. Required.
+	// Sent as SNI unless an IP address, RFC 6066 3.
 	ServerName string
 	// ALPN is the one protocol offered. The server must select it.
 	ALPN string

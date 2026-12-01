@@ -38,6 +38,8 @@ const (
 type clientHandshake struct {
 	common handshakeCommon // Named, not embedded: common steps are reachable only through the state machine.
 	state  hsState
+	// failAlert is the alert a failed handshake sends: the handler seals it with the record keys left.
+	failAlert tlsraw.AlertDescription
 	// helloLen is the length of the ClientHello copied to the start of common.res.certBuf()
 	// until ServerHello picks the transcript hash. The server Certificate later overwrites it.
 	helloLen uint16
@@ -64,6 +66,7 @@ func (hs *clientHandshake) configure(cfg *Config, res ConnResources) error {
 func (hs *clientHandshake) reset(rk *recordKeys) {
 	hs.common.reset(rk)
 	hs.helloLen = 0
+	hs.failAlert = 0
 	if hs.state != hsUnconfigured {
 		hs.state = hsZeroed
 	}
@@ -93,6 +96,7 @@ func (hs *clientHandshake) handle(rk *recordKeys, msg []byte, pending bool) erro
 	typ := tlsraw.HandshakeType(msg[0])
 	var next hsState
 	var err error
+	var verifyFail bool
 	switch hs.state {
 	case hsWaitServerHello:
 		if err = expect(typ, tlsraw.HandshakeTypeServerHello, pending); err == nil {
@@ -118,7 +122,7 @@ func (hs *clientHandshake) handle(rk *recordKeys, msg []byte, pending bool) erro
 		next = hsWaitCertVerify
 	case hsWaitCertVerify:
 		if err = expect(typ, tlsraw.HandshakeTypeCertificateVerify, false); err == nil {
-			_, err = hs.common.readCertificateVerify(msg) // Which alert a failed verification sends is B3c's.
+			verifyFail, err = hs.common.readCertificateVerify(msg)
 		}
 		next = hsWaitFinished
 	case hsWaitFinished:
@@ -127,7 +131,10 @@ func (hs *clientHandshake) handle(rk *recordKeys, msg []byte, pending bool) erro
 		}
 		next = hsWantFlight
 	}
-	if err != nil {
+	if verifyFail {
+		// Verifier checks chain and signature at once: bad_certificate covers both, unless it chose.
+		return hs.failElse(tlsraw.AlertBadCertificate, err)
+	} else if err != nil {
 		return hs.fail(err)
 	}
 	hs.state = next
@@ -141,11 +148,36 @@ func (hs *clientHandshake) writeFlight(rk *recordKeys, e *tlsraw.Encoder) error 
 	if hs.state != hsWantFlight {
 		return lneto.ErrBadState
 	}
-	return hs.fail(lneto.ErrUnsupported)
+	c := &hs.common
+	rec := e.StartRecord(tlsraw.ContentTypeApplicationData)
+	if hs.certRequested() {
+		// RFC 8446 4.4.2: without a usable credential the client sends an empty Certificate.
+		scheme := c.ownScheme()
+		if err := c.writeCertificate(e, nil, scheme != 0); err != nil {
+			return hs.fail(err)
+		} else if scheme != 0 {
+			if err = c.writeCertificateVerify(e, scheme); err != nil {
+				return hs.fail(err)
+			}
+		}
+	}
+	c.writeFinished(e)
+	e.SealRecord(&rk.out, rec, tlsraw.ContentTypeHandshake)
+	if err := e.Err(); err != nil {
+		return hs.fail(err)
+	} else if err = c.installOwnApp(rk); err != nil { // Only once the flight is sealed with the handshake key.
+		return hs.fail(err)
+	}
+	c.wipeHandshake()
+	hs.state = hsDone
+	return nil
 }
 
 func (hs *clientHandshake) wantFlight() bool { return hs.state == hsWantFlight }
 func (hs *clientHandshake) done() bool       { return hs.state == hsDone }
+
+// alert returns the alert the failure of hs calls for. Meaningful only once failed.
+func (hs *clientHandshake) alert() tlsraw.AlertDescription { return hs.failAlert }
 
 // alpn reports cfg.ALPN was negotiated.
 func (hs *clientHandshake) alpn() bool { return hs.common.alpnOK }
@@ -366,16 +398,29 @@ func (hs *clientHandshake) readCertificateRequest(msg []byte) error {
 	return nil
 }
 
-// readServerFinished checks the server Finished, then installs the server application key.
+// readServerFinished checks the server Finished, then derives the application secrets from the
+// transcript it ends and installs the server's: the server may send application data next.
 func (hs *clientHandshake) readServerFinished(rk *recordKeys, msg []byte) error {
-	return lneto.ErrUnsupported
+	c := &hs.common
+	if err := c.readFinished(msg); err != nil {
+		return err
+	}
+	c.deriveMaster()
+	return c.installPeerApp(rk)
 }
 
-// fail wipes the handshake and leaves hs failed until reset. Record keys stay to seal the alert.
+// fail wipes the handshake and leaves hs failed until reset, sending the alert err calls for:
+// internal_error when err is a local failure. Record keys stay to seal the alert. It returns err.
 func (hs *clientHandshake) fail(err error) error {
+	return hs.failElse(tlsraw.AlertInternalError, err)
+}
+
+// failElse is fail sending alert when err is not an alert itself.
+func (hs *clientHandshake) failElse(alert tlsraw.AlertDescription, err error) error {
 	hs.common.wipeHandshake()
 	hs.helloLen = 0
 	hs.state = hsFailed
+	hs.failAlert = alertFor(err, alert)
 	return err
 }
 
