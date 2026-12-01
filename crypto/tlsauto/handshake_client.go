@@ -175,6 +175,37 @@ func (hs *clientHandshake) writeFlight(rk *recordKeys, e *tlsraw.Encoder) error 
 
 func (hs *clientHandshake) wantFlight() bool { return hs.state == hsWantFlight }
 func (hs *clientHandshake) done() bool       { return hs.state == hsDone }
+func (hs *clientHandshake) configured() bool { return hs.state != hsUnconfigured }
+
+// ready reports hs is configured and zeroed: writeHello is next.
+func (hs *clientHandshake) ready() bool { return hs.state == hsZeroed }
+
+// running reports the hello is written and the handshake not over: hs waits on the server or owes its flight.
+func (hs *clientHandshake) running() bool {
+	return hs.state >= hsWaitServerHello && hs.state <= hsWantFlight
+}
+
+// reassemblyBuf is the half of HandshakeBuf the record layer reassembles messages in.
+func (hs *clientHandshake) reassemblyBuf() []byte { return hs.common.res.reassemblyBuf() }
+
+// maxRecord is the plaintext bound of received records.
+func (hs *clientHandshake) maxRecord() int { return hs.common.cfg.maxRecord() }
+
+// sendBound is the longest record hs writes: the ClientHello, or its last flight sealed with
+// the largest tag. configure checked both fit a record.
+func (hs *clientHandshake) sendBound() int {
+	c := &hs.common
+	flight, _ := clientFlightLen(&c.cfg)
+	return max(tlsraw.SizeHeaderRecord+clientHelloLen(&c.cfg, &c.res), tlsraw.SizeHeaderRecord+flight+1+tlsraw.SizeAEADTag)
+}
+
+// alpnProtocol returns cfg.ALPN once negotiated, else "".
+func (hs *clientHandshake) alpnProtocol() string {
+	if hs.common.alpnOK {
+		return hs.common.cfg.ALPN
+	}
+	return ""
+}
 
 // alert returns the alert the failure of hs calls for. Meaningful only once failed.
 func (hs *clientHandshake) alert() tlsraw.AlertDescription { return hs.failAlert }

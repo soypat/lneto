@@ -11,6 +11,17 @@ import (
 	"github.com/soypat/lneto/internal"
 )
 
+//go:generate stringer -type=AlertSide -linecomment -output stringers.go .
+
+// AlertSide tells who sent the alert behind a failure, see [HandlerClient.ErrReason].
+type AlertSide uint8
+
+const (
+	SideNone     AlertSide = iota // no alert
+	SideSent                      // alert sent
+	SideReceived                  // alert received from peer
+)
+
 // Aliases so users outside lneto can name the interfaces of the internal lcrypto package.
 type (
 	AEADCipher = lcrypto.AEADCipher
