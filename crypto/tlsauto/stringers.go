@@ -8,14 +8,15 @@ func _() {
 	// An "invalid array index" compiler error signifies that the constant values have changed.
 	// Re-run the stringer command to generate them again.
 	var x [1]struct{}
-	_ = x[SideNone-0]
+	_ = x[SideOK-0]
 	_ = x[SideSent-1]
 	_ = x[SideReceived-2]
+	_ = x[SideLocal-3]
 }
 
-const _AlertSide_name = "no alertalert sentalert received from peer"
+const _AlertSide_name = "okalert sentalert received from peerfailed, no alert sent"
 
-var _AlertSide_index = [...]uint8{0, 8, 18, 42}
+var _AlertSide_index = [...]uint8{0, 2, 12, 36, 57}
 
 func (i AlertSide) String() string {
 	idx := int(i) - 0

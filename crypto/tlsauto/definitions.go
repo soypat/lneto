@@ -14,13 +14,29 @@ import (
 //go:generate stringer -type=AlertSide -linecomment -output stringers.go .
 
 // AlertSide tells who sent the alert behind a failure, see [HandlerClient.ErrReason].
+// Any side but SideOK is a failure.
 type AlertSide uint8
 
 const (
-	SideNone     AlertSide = iota // no alert
+	SideOK       AlertSide = iota // ok
 	SideSent                      // alert sent
 	SideReceived                  // alert received from peer
+	SideLocal                     // failed, no alert sent
 )
+
+// failErr is the error a failure reports: its cause, else its alert. nil when side is SideOK.
+// A cause with SideOK is a failure whose side was lost: it panics.
+func failErr(alert tlsraw.AlertDescription, side AlertSide, cause error) error {
+	if side == SideOK {
+		if cause != nil {
+			panic("tlsauto: local error without a failure: " + cause.Error())
+		}
+		return nil
+	} else if cause != nil {
+		return cause
+	}
+	return alert
+}
 
 // Aliases so users outside lneto can name the interfaces of the internal lcrypto package.
 type (
@@ -196,32 +212,32 @@ func (res *ConnResources) validate() error {
 	return nil
 }
 
-// selectSuite negotiates the Suite with id. It fails if one was already negotiated.
-func (res *ConnResources) selectSuite(id uint16) (*Suite, error) {
+// selectSuite negotiates the Suite with id. nil when not offered or one was already negotiated.
+func (res *ConnResources) selectSuite(id uint16) *Suite {
 	if res.suite != 0 {
-		return nil, lneto.ErrBadState
+		return nil
 	}
 	for i := range res.Suites {
 		if res.Suites[i].ID == id {
 			res.suite = uint8(i + 1)
-			return &res.Suites[i], nil
+			return &res.Suites[i]
 		}
 	}
-	return nil, tlsraw.AlertIllegalParameter
+	return nil
 }
 
-// selectKeyExchange negotiates the KeyExchange with id. It fails if one was already negotiated.
-func (res *ConnResources) selectKeyExchange(id uint16) (*KeyExchange, error) {
+// selectKeyExchange negotiates the KeyExchange with id. nil when not offered or one was already negotiated.
+func (res *ConnResources) selectKeyExchange(id uint16) *KeyExchange {
 	if res.kex != 0 {
-		return nil, lneto.ErrBadState
+		return nil
 	}
 	for i := range res.KeyExchanges {
 		if res.KeyExchanges[i].ID == id {
 			res.kex = uint8(i + 1)
-			return &res.KeyExchanges[i], nil
+			return &res.KeyExchanges[i]
 		}
 	}
-	return nil, tlsraw.AlertIllegalParameter
+	return nil
 }
 
 // selectedSuite returns the negotiated Suite or nil.

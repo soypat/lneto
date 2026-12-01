@@ -24,11 +24,13 @@ type HandlerClient struct {
 	hs   clientHandshake        // Handshake, ConnResources' instances and HandshakeBuf.
 	keys recordKeys             // Record protection, both directions.
 	hr   tlsraw.HandshakeReader // Reassembles messages in HandshakeBuf's first half; Discard-only once done.
-	// The first failure, until Reset.
-	err   error
-	alert tlsraw.AlertDescription // Alert behind err, sent or received per side.
+	// The first failure, until Reset: its alert, sent or received per side; failed when side is not SideOK.
+	alert tlsraw.AlertDescription
 	side  AlertSide
 	flags handlerFlags
+	// cause is the local error behind alert: an interface's error or a local limit.
+	// nil when the alert says it all.
+	cause error
 	// alertLen bytes of alertRec are the alert or close_notify owed to the peer. They are sealed
 	// when the failure or Close happens, so every key is wiped then, not after a later Send.
 	alertLen uint8
@@ -39,7 +41,7 @@ type HandlerClient struct {
 // zeroed. Valid in any state.
 func (h *HandlerClient) Reset() {
 	h.wipe()
-	h.err, h.alert, h.side, h.flags = nil, 0, SideNone, 0
+	h.cause, h.alert, h.side, h.flags = nil, 0, SideOK, 0
 	h.alertLen = 0
 	clear(h.alertRec[:])
 }
@@ -65,8 +67,8 @@ func (h *HandlerClient) Open(dst []byte) (n int, err error) {
 	}
 	var e tlsraw.Encoder
 	e.Reset(dst, 0)
-	if err = h.hs.writeHello(&e); err != nil {
-		return 0, h.fail(0, SideNone, err) // Nothing reached the peer: no alert to send.
+	if alert, side := h.hs.writeHello(&e); side != SideOK {
+		return 0, h.fail(alert, SideLocal, h.hs.localErr()) // Nothing reached the peer: no alert to send.
 	}
 	return e.Len(), nil
 }
@@ -82,13 +84,13 @@ func (h *HandlerClient) Recv(b []byte) (n int, app []byte, err error) {
 	}
 	ct, _, n, err := tlsraw.NextRecord(b)
 	if err == lneto.ErrInvalidLengthField || n > h.MinRecvBuffer() {
-		return 0, nil, h.failSend(tlsraw.AlertRecordOverflow) // Refused from the header, before waiting on the body.
+		return 0, nil, h.fail(tlsraw.AlertRecordOverflow, SideSent, nil) // Refused from the header, before waiting on the body.
 	} else if err != nil {
 		return 0, nil, nil // Truncated: b holds no whole record yet.
 	}
 	if !h.keys.in.HasKeys() && ct != tlsraw.ContentTypeHandshake && ct != tlsraw.ContentTypeAlert &&
 		ct != tlsraw.ContentTypeChangeCipherSpec {
-		return 0, nil, h.failSend(tlsraw.AlertUnexpectedMessage)
+		return 0, nil, h.fail(tlsraw.AlertUnexpectedMessage, SideSent, nil)
 	}
 	return 0, nil, lneto.ErrUnsupported // TODO(E2): handshake, ChangeCipherSpec and alert records.
 }
@@ -106,9 +108,9 @@ func (h *HandlerClient) Send(dst []byte) (n int, err error) {
 		n = copy(dst, h.alertRec[:h.alertLen])
 		clear(h.alertRec[:])
 		h.alertLen = 0
-		return n, h.err
+		return n, h.failErr()
 	} else if h.ended() {
-		return 0, h.err
+		return 0, h.failErr()
 	} else if h.hs.wantFlight() {
 		return 0, lneto.ErrUnsupported // TODO(E2): the client's last flight.
 	}
@@ -138,8 +140,9 @@ func (h *HandlerClient) Close() error {
 }
 
 // ErrReason returns the failure that ended h, nil if none, and the alert behind it.
+// err is the local cause when there is one, such as the Verifier's rejection, else the alert.
 func (h *HandlerClient) ErrReason() (alert tlsraw.AlertDescription, side AlertSide, err error) {
-	return h.alert, h.side, h.err
+	return h.alert, h.side, h.failErr()
 }
 
 // HandshakeDone reports the handshake completed and h is neither failed nor closed.
@@ -167,22 +170,26 @@ func (h *HandlerClient) MinSendBuffer() int {
 }
 
 // ended reports a failure or Close: only Send, the queries and Reset remain.
-func (h *HandlerClient) ended() bool { return h.err != nil || h.flags&flagClosed != 0 }
+func (h *HandlerClient) ended() bool { return h.side != SideOK || h.flags&flagClosed != 0 }
 
-// failSend fails h with alert as the error, owing it to the peer.
-func (h *HandlerClient) failSend(alert tlsraw.AlertDescription) error {
-	return h.fail(alert, SideSent, alert)
-}
+// failErr is the error h reports once failed: the cause, else the alert. nil if not failed.
+func (h *HandlerClient) failErr() error { return failErr(h.alert, h.side, h.cause) }
 
 // fail records the failure, seals the alert owed when side is SideSent with the keys left, then
-// wipes every secret. It returns err.
-func (h *HandlerClient) fail(alert tlsraw.AlertDescription, side AlertSide, err error) error {
-	h.err, h.alert, h.side = err, alert, side
-	if side == SideSent {
+// wipes every secret. An alert that cannot be sealed is recorded SideLocal. It returns failErr.
+// side must be a failure's: SideOK panics.
+func (h *HandlerClient) fail(alert tlsraw.AlertDescription, side AlertSide, cause error) error {
+	if side == SideOK {
+		panic("tlsauto: handler failed with SideOK")
+	} else if side == SideSent {
 		h.alertLen = h.sealAlert(alert)
+		if h.alertLen == 0 {
+			side = SideLocal
+		}
 	}
+	h.alert, h.side, h.cause = alert, side, cause
 	h.wipe()
-	return err
+	return h.failErr()
 }
 
 // wipe wipes record keys, every instance and both halves of HandshakeBuf.

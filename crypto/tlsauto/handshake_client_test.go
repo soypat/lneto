@@ -193,7 +193,7 @@ func (test *clientTest) run(scfg *Config) error {
 	var e tlsraw.Encoder
 	out := make([]byte, tlsraw.MaxRecord) // The client's records.
 	e.Reset(out, 0)
-	if err := client.writeHello(&e); err != nil {
+	if err := client.errReason(client.writeHello(&e)); err != nil {
 		return fmt.Errorf("client hello: %w", err)
 	}
 	buf, flightBuf := make([]byte, 4096), make([]byte, 4096)
@@ -201,8 +201,8 @@ func (test *clientTest) run(scfg *Config) error {
 	serverHello, err := server.hello(out[tlsraw.SizeHeaderRecord:e.Len()], buf)
 	if err != nil {
 		return fmt.Errorf("server hello: %w", err)
-	} else if err = client.handle(&crk, test.tampered(sh, serverHello), test.pending == sh); err != nil {
-		return test.clientFailed(&client, cres, err)
+	} else if alert, side := client.handle(&crk, test.tampered(sh, serverHello), test.pending == sh); side != SideOK {
+		return test.clientFailed(&client, cres, alert, side)
 	} else if keyed(cres) {
 		return errors.New("key shares survived the ServerHello")
 	} else if err = sealOpen(buf, &crk.out, &server.rk.in); err != nil {
@@ -216,17 +216,17 @@ func (test *clientTest) run(scfg *Config) error {
 	} else if client.alpn() != (ccfg.ALPN != "") || client.certRequested() != test.certReq {
 		return fmt.Errorf("client negotiated ALPN=%v certRequested=%v, want %v %v",
 			client.alpn(), client.certRequested(), ccfg.ALPN != "", test.certReq)
-	} else if err = server.common.installOwnApp(&server.rk); err != nil { // Once its flight is sealed.
+	} else if err = server.common.errReason(server.common.installOwnApp(&server.rk)); err != nil { // Once its flight is sealed.
 		return err
 	}
 	e.Reset(out, 0)
-	if err = client.writeFlight(&crk, &e); err == lneto.ErrBadState {
-		return err // Still waiting on the server.
-	} else if err != nil {
-		return test.clientFailed(&client, cres, err)
+	if alert, side := client.writeFlight(&crk, &e); client.errReason(alert, side) == lneto.ErrBadState {
+		return lneto.ErrBadState // Still waiting on the server.
+	} else if side != SideOK {
+		return test.clientFailed(&client, cres, alert, side)
 	} else if err = server.read(out[:e.Len()]); err != nil {
 		return err
-	} else if !client.done() || client.writeFlight(&crk, &e) != lneto.ErrBadState {
+	} else if !client.done() || client.errReason(client.writeFlight(&crk, &e)) != lneto.ErrBadState {
 		return errors.New("client not done after its flight")
 	} else if keyed(cres) || !internal.IsZeroed(cres.HandshakeBuf...) {
 		return errors.New("handshake survived the client's flight")
@@ -269,7 +269,7 @@ func (s *testServer) hello(clientHello, buf []byte) (serverHello []byte, err err
 		case tlsraw.ExtServerName:
 			s.sni = true
 		case tlsraw.ExtSignatureAlgorithms:
-			if err := server.readSignatureAlgorithms(ef.Data()); err != nil {
+			if err := server.errReason(server.readSignatureAlgorithms(ef.Data())); err != nil {
 				return nil, err
 			}
 		case tlsraw.ExtKeyShare:
@@ -293,7 +293,7 @@ func (s *testServer) hello(clientHello, buf []byte) (serverHello []byte, err err
 			shareLen = g.ServerShareLen
 		}
 	}
-	if err := server.useSuite(suite); err != nil {
+	if err := server.errReason(server.useSuite(suite)); err != nil {
 		return nil, err
 	}
 	var e tlsraw.Encoder
@@ -320,8 +320,8 @@ func (s *testServer) hello(clientHello, buf []byte) (serverHello []byte, err err
 	} else {
 		share = make([]byte, shareLen) // Keys are still made, for the server's side.
 	}
-	if _, err := server.serverShared(group, share, clientShare); err != nil {
-		return nil, err
+	if _, alert, side := server.serverShared(group, share, clientShare); side != SideOK {
+		return nil, server.errReason(alert, side)
 	}
 	if test.extraIn == tlsraw.HandshakeTypeServerHello {
 		e.Bytes(test.extra)
@@ -331,7 +331,7 @@ func (s *testServer) hello(clientHello, buf []byte) (serverHello []byte, err err
 	if err := e.Err(); err != nil {
 		return nil, err
 	}
-	return serverHello, server.handshakeKeys(&s.rk, clientHello, serverHello)
+	return serverHello, server.errReason(server.handshakeKeys(&s.rk, clientHello, serverHello))
 }
 
 // flight writes the server's messages after the ServerHello into buf and adds them to its
@@ -376,7 +376,7 @@ func (s *testServer) flight(buf []byte) ([]byte, error) {
 		}
 	}
 	if test.skip != tlsraw.HandshakeTypeCertificateVerify {
-		if err := s.common.writeCertificateVerify(&e, s.common.ownScheme()); err != nil {
+		if err := s.common.errReason(s.common.writeCertificateVerify(&e, s.common.ownScheme())); err != nil {
 			return nil, err
 		}
 	}
@@ -391,7 +391,7 @@ func (s *testServer) flight(buf []byte) ([]byte, error) {
 // extensions when test.extraIn names it, which Encoder.Certificate never writes.
 func (s *testServer) certificate(e *tlsraw.Encoder) error {
 	if s.test.extraIn != tlsraw.HandshakeTypeCertificate {
-		return s.common.writeCertificate(e, nil, true)
+		return s.common.errReason(s.common.writeCertificate(e, nil, true))
 	}
 	leaf, err := s.cfg.Credential.CertView(0)
 	if err != nil {
@@ -430,12 +430,11 @@ func (s *testServer) read(rec []byte) error {
 		}
 		switch want {
 		case tlsraw.HandshakeTypeCertificate:
-			err, want = s.common.readCertificate(msg), tlsraw.HandshakeTypeCertificateVerify
+			err, want = s.common.errReason(s.common.readCertificate(msg)), tlsraw.HandshakeTypeCertificateVerify
 		case tlsraw.HandshakeTypeCertificateVerify:
-			_, err = s.common.readCertificateVerify(msg)
-			want = tlsraw.HandshakeTypeFinished
+			err, want = s.common.errReason(s.common.readCertificateVerify(msg)), tlsraw.HandshakeTypeFinished
 		default:
-			err, want = s.common.readFinished(msg), 0
+			err, want = s.common.errReason(s.common.readFinished(msg)), 0
 		}
 	}
 	if err != nil {
@@ -443,7 +442,7 @@ func (s *testServer) read(rec []byte) error {
 	} else if want != 0 {
 		return fmt.Errorf("client flight ends before %v", want)
 	}
-	return s.common.installPeerApp(&s.rk)
+	return s.common.errReason(s.common.installPeerApp(&s.rk))
 }
 
 // deliver seals the server's flight into one record with srk.out after test.tamper, and has
@@ -468,27 +467,34 @@ func (test *clientTest) deliver(client *clientHandshake, cres ConnResources, crk
 	for len(content) > 0 {
 		msg := nextMessage(&content)
 		pending := len(content) > 0 || test.pending == tlsraw.HandshakeType(msg[0])
-		if err := client.handle(crk, msg, pending); err != nil {
-			return test.clientFailed(client, cres, err)
+		if alert, side := client.handle(crk, msg, pending); side != SideOK {
+			return test.clientFailed(client, cres, alert, side)
 		}
 	}
 	return nil
 }
 
-// clientFailed checks a client that failed with err wiped its handshake from res and sends
-// test.wantAlert, or err itself when an alert and wantAlert is unset. It returns err, or
-// what the client got wrong.
-func (test *clientTest) clientFailed(client *clientHandshake, res ConnResources, err error) error {
+// clientFailed checks a client that failed with alert and side wiped its handshake from res and
+// sends test.wantAlert, or its error itself when an alert and wantAlert is unset. It returns the
+// client's error, or what the client got wrong.
+func (test *clientTest) clientFailed(client *clientHandshake, res ConnResources, alert tlsraw.AlertDescription, side AlertSide) error {
+	err := client.errReason(alert, side)
 	want, ok := err.(tlsraw.AlertDescription)
 	if !ok || test.wantAlert != tlsraw.AlertCloseNotify {
 		want = test.wantAlert // Unset is close_notify, which no failure sends.
 	}
-	if got := client.alert(); got != want {
-		return fmt.Errorf("client failed with %v sending alert %v, want %v", err, got, want)
+	if side != SideSent || alert != want {
+		return fmt.Errorf("client failed with %v sending alert %v (%v), want %v", err, alert, side, want)
 	} else if keyed(res) || !internal.IsZeroed(res.HandshakeBuf...) {
 		return errors.New("handshake survived the client's failure")
 	}
 	return err
+}
+
+// errReason is the error a client call failing with alert and side reports: its local error,
+// else the alert. nil when side is SideOK.
+func (hs *clientHandshake) errReason(alert tlsraw.AlertDescription, side AlertSide) error {
+	return failErr(alert, side, hs.localErr())
 }
 
 // flip inverts byte tamperAt of msg's body when msg is the one the server tampers with.
@@ -597,13 +603,14 @@ func runClientHello(cfg *Config, res ConnResources) error {
 	var e tlsraw.Encoder
 	out := make([]byte, tlsraw.SizeHeaderRecord+clientHelloLen(cfg, &res))
 	e.Reset(out, 0)
-	if err := hs.writeHello(&e); err != nil {
+	if alert, side := hs.writeHello(&e); side != SideOK {
+		err := hs.errReason(alert, side)
 		if keyed(res) {
 			return errors.New("key shares survived a failed hello")
-		} else if hs.writeHello(&e) != lneto.ErrBadState {
+		} else if alert != tlsraw.AlertInternalError { // Only local failures stop a hello.
+			return fmt.Errorf("failed hello calls for alert %v, want internal_error", alert)
+		} else if hs.errReason(hs.writeHello(&e)) != lneto.ErrBadState {
 			return errors.New("hello written again after failing")
-		} else if hs.alert() != tlsraw.AlertInternalError { // Only local failures stop a hello.
-			return fmt.Errorf("failed hello sends alert %v, want internal_error", hs.alert())
 		}
 		return err
 	} else if !keyed(res) {
@@ -649,7 +656,7 @@ func runClientHello(cfg *Config, res ConnResources) error {
 			return err
 		}
 		exts = exts[len(ef.RawData()):]
-		if err := checkExt(ef, &vld, false, &seen); err != nil {
+		if err := hs.errReason(checkExt(ef, &vld, false, &seen)); err != nil {
 			return fmt.Errorf("extension %d: %w", ef.Type(), err)
 		}
 		data := ef.Data()
@@ -748,6 +755,10 @@ func TestClientHandshakeLifecycle(t *testing.T) {
 		{name: "reset allows configure", steps: []lifeStep{{opConfigure, nil}, {opHello, nil}, {opReset, nil}, {opConfigure, nil}, {opHello, nil}}},
 		{name: "flight before server", steps: []lifeStep{{opConfigure, nil}, {opHello, nil}, {opFlight, lneto.ErrBadState}}},
 		{name: "handle before hello", steps: []lifeStep{{opConfigure, nil}, {opHandleBad, lneto.ErrBadState}}},
+		// A refused call leaves no local error behind for the next failure to report.
+		{name: "refused then failed", steps: []lifeStep{
+			{opConfigure, nil}, {opHello, nil}, {opFlight, lneto.ErrBadState}, {opHandleBad, tlsraw.AlertUnexpectedMessage},
+		}},
 		{name: "failed until reset", steps: []lifeStep{
 			{opConfigure, nil}, {opHello, nil}, {opHandleBad, tlsraw.AlertUnexpectedMessage},
 			{opHandleBad, lneto.ErrBadState}, {opHello, lneto.ErrBadState}, {opConfigure, lneto.ErrBadState},
@@ -772,11 +783,11 @@ func TestClientHandshakeLifecycle(t *testing.T) {
 				case opReset:
 					hs.reset(&rk)
 				case opHello:
-					err = hs.writeHello(&e)
+					err = hs.errReason(hs.writeHello(&e))
 				case opHandleBad:
-					err = hs.handle(&rk, finished, false)
+					err = hs.errReason(hs.handle(&rk, finished, false))
 				case opFlight:
-					err = hs.writeFlight(&rk, &e)
+					err = hs.errReason(hs.writeFlight(&rk, &e))
 				}
 				if err != step.wantErr {
 					t.Fatalf("step %d %v: want error %v, got %v", i, step.op, step.wantErr, err)

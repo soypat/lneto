@@ -11,11 +11,13 @@ import (
 )
 
 // errHelloRetry is a ServerHello asking for another key share. The client offers one for every
-// group it holds, so none it could send would do: the handler answers handshake_failure.
+// group it holds, so none it could send would do: the cause behind handshake_failure.
 var errHelloRetry = errors.New("tlsauto: HelloRetryRequest not supported")
 
 // hsState is a clientHandshake's place in its lifecycle. Each method is valid in the states
-// its doc names and returns [lneto.ErrBadState], changing nothing, in any other.
+// its doc names. In any other configure returns [lneto.ErrBadState]; the rest return
+// internal_error caused by it. Neither changes the state. writeHello, handle and writeFlight
+// clear localErr on entry: it reports only on the last of them.
 type hsState uint8
 
 const (
@@ -38,8 +40,6 @@ const (
 type clientHandshake struct {
 	common handshakeCommon // Named, not embedded: common steps are reachable only through the state machine.
 	state  hsState
-	// failAlert is the alert a failed handshake sends: the handler seals it with the record keys left.
-	failAlert tlsraw.AlertDescription
 	// helloLen is the length of the ClientHello copied to the start of common.res.certBuf()
 	// until ServerHello picks the transcript hash. The server Certificate later overwrites it.
 	helloLen uint16
@@ -66,7 +66,6 @@ func (hs *clientHandshake) configure(cfg *Config, res ConnResources) error {
 func (hs *clientHandshake) reset(rk *recordKeys) {
 	hs.common.reset(rk)
 	hs.helloLen = 0
-	hs.failAlert = 0
 	if hs.state != hsUnconfigured {
 		hs.state = hsZeroed
 	}
@@ -74,103 +73,103 @@ func (hs *clientHandshake) reset(rk *recordKeys) {
 
 // writeHello appends the ClientHello record to e: one key share per KeyExchange, all keyed now.
 // Valid zeroed.
-func (hs *clientHandshake) writeHello(e *tlsraw.Encoder) error {
+func (hs *clientHandshake) writeHello(e *tlsraw.Encoder) (tlsraw.AlertDescription, AlertSide) {
+	hs.common.clearLocalErr()
 	if hs.state != hsZeroed {
-		return lneto.ErrBadState
-	} else if err := hs.encodeHello(e); err != nil {
-		return hs.fail(err)
+		return hs.common.fault(lneto.ErrBadState, tlsraw.AlertInternalError)
+	} else if alert, side := hs.encodeHello(e); side != SideOK {
+		return hs.fail(alert, side)
 	}
 	hs.state = hsWaitServerHello
-	return nil
+	return 0, SideOK
 }
 
 // handle consumes one whole handshake message, header included. pending reports more handshake
 // bytes buffered behind it, which RFC 8446 5.1 forbids at the ServerHello and Finished key changes.
 // Valid while waiting on the server.
-func (hs *clientHandshake) handle(rk *recordKeys, msg []byte, pending bool) error {
+func (hs *clientHandshake) handle(rk *recordKeys, msg []byte, pending bool) (tlsraw.AlertDescription, AlertSide) {
+	hs.common.clearLocalErr()
 	if hs.state < hsWaitServerHello || hs.state > hsWaitFinished {
-		return lneto.ErrBadState
+		return hs.common.fault(lneto.ErrBadState, tlsraw.AlertInternalError)
 	} else if len(msg) < tlsraw.SizeHeaderHandshake {
-		return hs.fail(tlsraw.AlertDecodeError) // The handler passes whole messages; refuse rather than index past.
+		return hs.fail(tlsraw.AlertDecodeError, SideSent) // The handler passes whole messages; refuse rather than index past.
 	}
 	typ := tlsraw.HandshakeType(msg[0])
 	var next hsState
-	var err error
-	var verifyFail bool
+	var alert tlsraw.AlertDescription
+	var side AlertSide
 	switch hs.state {
 	case hsWaitServerHello:
-		if err = expect(typ, tlsraw.HandshakeTypeServerHello, pending); err == nil {
-			err = hs.readServerHello(rk, msg)
+		if alert, side = expect(typ, tlsraw.HandshakeTypeServerHello, pending); side == SideOK {
+			alert, side = hs.readServerHello(rk, msg)
 		}
 		next = hsWaitEncryptedExtensions
 	case hsWaitEncryptedExtensions:
-		if err = expect(typ, tlsraw.HandshakeTypeEncryptedExtensions, false); err == nil {
-			err = hs.readEncryptedExtensions(msg)
+		if alert, side = expect(typ, tlsraw.HandshakeTypeEncryptedExtensions, false); side == SideOK {
+			alert, side = hs.readEncryptedExtensions(msg)
 		}
 		next = hsWaitCertOrRequest
 	case hsWaitCertOrRequest:
 		if typ == tlsraw.HandshakeTypeCertificateRequest {
-			err = hs.readCertificateRequest(msg)
+			alert, side = hs.readCertificateRequest(msg)
 			next = hsWaitCertificate
 			break
 		}
 		fallthrough
 	case hsWaitCertificate:
-		if err = expect(typ, tlsraw.HandshakeTypeCertificate, false); err == nil {
-			err = hs.common.readCertificate(msg)
+		if alert, side = expect(typ, tlsraw.HandshakeTypeCertificate, false); side == SideOK {
+			alert, side = hs.common.readCertificate(msg)
 		}
 		next = hsWaitCertVerify
 	case hsWaitCertVerify:
-		if err = expect(typ, tlsraw.HandshakeTypeCertificateVerify, false); err == nil {
-			verifyFail, err = hs.common.readCertificateVerify(msg)
+		if alert, side = expect(typ, tlsraw.HandshakeTypeCertificateVerify, false); side == SideOK {
+			alert, side = hs.common.readCertificateVerify(msg)
 		}
 		next = hsWaitFinished
 	case hsWaitFinished:
-		if err = expect(typ, tlsraw.HandshakeTypeFinished, pending); err == nil {
-			err = hs.readServerFinished(rk, msg)
+		if alert, side = expect(typ, tlsraw.HandshakeTypeFinished, pending); side == SideOK {
+			alert, side = hs.readServerFinished(rk, msg)
 		}
 		next = hsWantFlight
 	}
-	if verifyFail {
-		// Verifier checks chain and signature at once: bad_certificate covers both, unless it chose.
-		return hs.failElse(tlsraw.AlertBadCertificate, err)
-	} else if err != nil {
-		return hs.fail(err)
+	if side != SideOK {
+		return hs.fail(alert, side)
 	}
 	hs.state = next
-	return nil
+	return 0, SideOK
 }
 
 // writeFlight appends Certificate, CertificateVerify (when asked to authenticate) and Finished
 // in one record sealed with the client handshake key, then installs the client application key
 // and wipes the handshake. Valid once the server Finished is verified.
-func (hs *clientHandshake) writeFlight(rk *recordKeys, e *tlsraw.Encoder) error {
+func (hs *clientHandshake) writeFlight(rk *recordKeys, e *tlsraw.Encoder) (tlsraw.AlertDescription, AlertSide) {
+	hs.common.clearLocalErr()
 	if hs.state != hsWantFlight {
-		return lneto.ErrBadState
+		return hs.common.fault(lneto.ErrBadState, tlsraw.AlertInternalError)
 	}
 	c := &hs.common
 	rec := e.StartRecord(tlsraw.ContentTypeApplicationData)
 	if hs.certRequested() {
 		// RFC 8446 4.4.2: without a usable credential the client sends an empty Certificate.
 		scheme := c.ownScheme()
-		if err := c.writeCertificate(e, nil, scheme != 0); err != nil {
-			return hs.fail(err)
+		if alert, side := c.writeCertificate(e, nil, scheme != 0); side != SideOK {
+			return hs.fail(alert, side)
 		} else if scheme != 0 {
-			if err = c.writeCertificateVerify(e, scheme); err != nil {
-				return hs.fail(err)
+			if alert, side = c.writeCertificateVerify(e, scheme); side != SideOK {
+				return hs.fail(alert, side)
 			}
 		}
 	}
 	c.writeFinished(e)
 	e.SealRecord(&rk.out, rec, tlsraw.ContentTypeHandshake)
-	if err := e.Err(); err != nil {
-		return hs.fail(err)
-	} else if err = c.installOwnApp(rk); err != nil { // Only once the flight is sealed with the handshake key.
-		return hs.fail(err)
+	if alert, side := c.encoded(e); side != SideOK {
+		return hs.fail(alert, side)
+	} else if alert, side = c.installOwnApp(rk); side != SideOK { // Only once the flight is sealed with the handshake key.
+		return hs.fail(alert, side)
 	}
 	c.wipeHandshake()
 	hs.state = hsDone
-	return nil
+	return 0, SideOK
 }
 
 func (hs *clientHandshake) wantFlight() bool { return hs.state == hsWantFlight }
@@ -207,8 +206,9 @@ func (hs *clientHandshake) alpnProtocol() string {
 	return ""
 }
 
-// alert returns the alert the failure of hs calls for. Meaningful only once failed.
-func (hs *clientHandshake) alert() tlsraw.AlertDescription { return hs.failAlert }
+// localErr returns the local error behind the last failure's alert, nil when the alert says it all.
+// reset clears it: the handler takes it first.
+func (hs *clientHandshake) localErr() error { return hs.common.localErr() }
 
 // alpn reports cfg.ALPN was negotiated.
 func (hs *clientHandshake) alpn() bool { return hs.common.alpnOK }
@@ -219,16 +219,16 @@ func (hs *clientHandshake) certRequested() bool { return hs.common.nPeerScheme >
 
 // encodeHello writes the ClientHello record and keeps a copy of the message in certBuf.
 // Extensions are written in the order clientHelloLen counts them.
-func (hs *clientHandshake) encodeHello(e *tlsraw.Encoder) error {
+func (hs *clientHandshake) encodeHello(e *tlsraw.Encoder) (tlsraw.AlertDescription, AlertSide) {
 	c := &hs.common
 	rec := e.StartRecord(tlsraw.ContentTypeHandshake)
 	msg := e.StartMessage(tlsraw.HandshakeTypeClientHello)
 	e.Uint16(tlsraw.VersionTLS12)
 	random := e.Reserve(tlsraw.SizeHelloRandom)
 	if random == nil {
-		return e.Err()
+		return c.encoded(e)
 	} else if _, err := c.rd.Read(random); err != nil {
-		return err
+		return c.fault(err, tlsraw.AlertInternalError)
 	}
 	e.Uint8(0) // Empty legacy_session_id: no middlebox compatibility mode.
 	list := e.Open(2)
@@ -252,13 +252,14 @@ func (hs *clientHandshake) encodeHello(e *tlsraw.Encoder) error {
 		g := &c.res.KeyExchanges[i]
 		share := e.KeyShareEntry(g.ID, g.ClientShareLen)
 		if share == nil {
-			return e.Err()
+			return c.encoded(e)
 		}
 		n, err := g.Exchanger.ClientGenerateRekey(share, &c.rd)
+		if err == nil && n != g.ClientShareLen {
+			err = lneto.ErrInvalidConfig // Exchanger disagrees with its KeyExchange.
+		}
 		if err != nil {
-			return err
-		} else if n != g.ClientShareLen {
-			return lneto.ErrInvalidConfig // Exchanger disagrees with its KeyExchange.
+			return c.fault(err, tlsraw.AlertInternalError)
 		}
 	}
 	e.Close(list, 2)
@@ -272,31 +273,33 @@ func (hs *clientHandshake) encodeHello(e *tlsraw.Encoder) error {
 	e.Close(exts, 2)
 	hello := e.EndMessage(msg)
 	e.EndRecord(rec)
-	if err := e.Err(); err != nil {
-		return err
+	if alert, side := c.encoded(e); side != SideOK {
+		return alert, side
 	}
 	certBuf := c.res.certBuf()
 	if len(hello) > len(certBuf) {
-		return lneto.ErrInvalidConfig // configure checked this; refuse rather than keep a partial transcript.
+		// configure checked this; refuse rather than keep a partial transcript.
+		return c.fault(lneto.ErrInvalidConfig, tlsraw.AlertInternalError)
 	}
 	hs.helloLen = uint16(copy(certBuf, hello))
-	return nil
+	return 0, SideOK
 }
 
 // readServerHello checks the ServerHello selects TLS 1.3 with a suite and group this client
 // offered, RFC 8446 4.1.3, and installs the handshake traffic keys of both directions.
 // The ClientHello copy in certBuf goes to the transcript first; certBuf is free after.
-func (hs *clientHandshake) readServerHello(rk *recordKeys, msg []byte) error {
+func (hs *clientHandshake) readServerHello(rk *recordKeys, msg []byte) (tlsraw.AlertDescription, AlertSide) {
+	c := &hs.common
 	body := msg[tlsraw.SizeHeaderHandshake:]
 	var sh tlsraw.HelloServerMsg
 	if n, err := sh.Decode(body); err != nil || n != len(body) {
-		return tlsraw.AlertDecodeError
+		return tlsraw.AlertDecodeError, SideSent
 	} else if binary.BigEndian.Uint16(body) != tlsraw.VersionTLS12 {
-		return tlsraw.AlertProtocolVersion // legacy_version.
+		return tlsraw.AlertProtocolVersion, SideSent // legacy_version.
 	} else if *sh.Random() == helloRetryRandom {
-		return errHelloRetry
+		return c.fault(errHelloRetry, tlsraw.AlertHandshakeFailure)
 	} else if len(sh.SessionID()) != 0 || sh.Compression() != 0 {
-		return tlsraw.AlertIllegalParameter // Echo of an empty legacy_session_id; null compression.
+		return tlsraw.AlertIllegalParameter, SideSent // Echo of an empty legacy_session_id; null compression.
 	}
 	var version, group uint16
 	var share []byte
@@ -305,11 +308,11 @@ func (hs *clientHandshake) readServerHello(rk *recordKeys, msg []byte) error {
 	for exts := sh.Extensions(); len(exts) > 0; {
 		ef, err := tlsraw.NewExtensionFrame(exts)
 		if err != nil {
-			return tlsraw.AlertDecodeError
+			return tlsraw.AlertDecodeError, SideSent
 		}
 		exts = exts[len(ef.RawData()):]
-		if err := checkExt(ef, &vld, true, &seen); err != nil {
-			return err
+		if alert, side := checkExt(ef, &vld, true, &seen); side != SideOK {
+			return alert, side
 		}
 		switch ef.Type() {
 		case tlsraw.ExtSupportedVersions:
@@ -317,142 +320,138 @@ func (hs *clientHandshake) readServerHello(rk *recordKeys, msg []byte) error {
 		case tlsraw.ExtKeyShare:
 			g, key, _, err := tlsraw.NextKeyShare(ef.Data(), true)
 			if err != nil || key == nil {
-				return tlsraw.AlertIllegalParameter // Only a HelloRetryRequest names a group without a share.
+				return tlsraw.AlertIllegalParameter, SideSent // Only a HelloRetryRequest names a group without a share.
 			}
 			group, share = uint16(g), key
 		default:
-			return tlsraw.AlertUnsupportedExtension // RFC 8446 4.2: no other extension was offered for a ServerHello.
+			return tlsraw.AlertUnsupportedExtension, SideSent // RFC 8446 4.2: no other extension was offered for a ServerHello.
 		}
 	}
 	if version == 0 {
-		return tlsraw.AlertProtocolVersion // A TLS 1.2 or older ServerHello.
+		return tlsraw.AlertProtocolVersion, SideSent // A TLS 1.2 or older ServerHello.
 	} else if version != tlsraw.VersionTLS13 {
-		return tlsraw.AlertIllegalParameter // RFC 8446 4.2.1: a version not offered.
+		return tlsraw.AlertIllegalParameter, SideSent // RFC 8446 4.2.1: a version not offered.
 	} else if share == nil {
-		return tlsraw.AlertMissingExtension
+		return tlsraw.AlertMissingExtension, SideSent
 	}
-	c := &hs.common
-	if err := c.useSuite(uint16(sh.CipherSuite())); err != nil {
-		return err
-	} else if err = c.clientShared(group, share); err != nil {
-		return err
+	if alert, side := c.useSuite(uint16(sh.CipherSuite())); side != SideOK {
+		return alert, side
+	} else if alert, side = c.clientShared(group, share); side != SideOK {
+		return alert, side
 	}
-	err := c.handshakeKeys(rk, c.res.certBuf()[:hs.helloLen], msg)
+	alert, side := c.handshakeKeys(rk, c.res.certBuf()[:hs.helloLen], msg)
 	hs.helloLen = 0
-	return err
+	return alert, side
 }
 
 // readEncryptedExtensions checks the server answers only what this client offered, RFC 8446 4.2:
 // server_name acknowledged empty, the one ALPN protocol offered, and supported_groups, the
 // server's preference. An offered extension that is never answered here is illegal_parameter.
-func (hs *clientHandshake) readEncryptedExtensions(msg []byte) error {
+func (hs *clientHandshake) readEncryptedExtensions(msg []byte) (tlsraw.AlertDescription, AlertSide) {
 	c := &hs.common
 	body := msg[tlsraw.SizeHeaderHandshake:]
 	if len(body) < 2 || int(binary.BigEndian.Uint16(body)) != len(body)-2 {
-		return tlsraw.AlertDecodeError
+		return tlsraw.AlertDecodeError, SideSent
 	}
 	var seen extSeen
 	var vld lneto.Validator
 	for exts := body[2:]; len(exts) > 0; {
 		ef, err := tlsraw.NewExtensionFrame(exts)
 		if err != nil {
-			return tlsraw.AlertDecodeError
+			return tlsraw.AlertDecodeError, SideSent
 		}
 		exts = exts[len(ef.RawData()):]
-		if err := checkExt(ef, &vld, true, &seen); err != nil {
-			return err // Shape checked too: a server_name acknowledgement is empty, an ALPN names one protocol.
+		if alert, side := checkExt(ef, &vld, true, &seen); side != SideOK {
+			return alert, side // Shape checked too: a server_name acknowledgement is empty, an ALPN names one protocol.
 		}
 		switch ef.Type() {
 		case tlsraw.ExtServerName:
 			if !sendsSNI(&c.cfg) {
-				return tlsraw.AlertUnsupportedExtension
+				return tlsraw.AlertUnsupportedExtension, SideSent
 			}
 		case tlsraw.ExtALPN:
 			if c.cfg.ALPN == "" {
-				return tlsraw.AlertUnsupportedExtension
+				return tlsraw.AlertUnsupportedExtension, SideSent
 			} else if string(ef.Data()[3:]) != c.cfg.ALPN {
-				return tlsraw.AlertIllegalParameter // RFC 7301 3.2: one of the protocols offered.
+				return tlsraw.AlertIllegalParameter, SideSent // RFC 7301 3.2: one of the protocols offered.
 			}
 			c.alpnOK = true
 		case tlsraw.ExtSupportedGroups:
 			// RFC 8446 4.2.7: the server's preference, informational only.
 		case tlsraw.ExtSupportedVersions, tlsraw.ExtKeyShare, tlsraw.ExtSignatureAlgorithms:
-			return tlsraw.AlertIllegalParameter
+			return tlsraw.AlertIllegalParameter, SideSent
 		default:
-			return tlsraw.AlertUnsupportedExtension
+			return tlsraw.AlertUnsupportedExtension, SideSent
 		}
 	}
 	if c.cfg.ALPN != "" && !c.alpnOK {
-		return tlsraw.AlertNoApplicationProtocol // Config.ALPN is the one protocol the client speaks.
+		return tlsraw.AlertNoApplicationProtocol, SideSent // Config.ALPN is the one protocol the client speaks.
 	}
 	c.addMessage(msg)
-	return nil
+	return 0, SideOK
 }
 
 // readCertificateRequest keeps the schemes the server accepts in the client's CertificateVerify,
 // RFC 8446 4.3.2. Its context must be empty: post-handshake authentication is never offered.
 // Extensions a CertificateRequest may carry are ignored, those of other messages are illegal_parameter.
-func (hs *clientHandshake) readCertificateRequest(msg []byte) error {
+func (hs *clientHandshake) readCertificateRequest(msg []byte) (tlsraw.AlertDescription, AlertSide) {
 	c := &hs.common
 	body := msg[tlsraw.SizeHeaderHandshake:]
 	if len(body) < 1+2 {
-		return tlsraw.AlertDecodeError
+		return tlsraw.AlertDecodeError, SideSent
 	} else if body[0] != 0 {
-		return tlsraw.AlertIllegalParameter
+		return tlsraw.AlertIllegalParameter, SideSent
 	} else if int(binary.BigEndian.Uint16(body[1:])) != len(body)-3 {
-		return tlsraw.AlertDecodeError
+		return tlsraw.AlertDecodeError, SideSent
 	}
 	var seen extSeen
 	var vld lneto.Validator
 	for exts := body[3:]; len(exts) > 0; {
 		ef, err := tlsraw.NewExtensionFrame(exts)
 		if err != nil {
-			return tlsraw.AlertDecodeError
+			return tlsraw.AlertDecodeError, SideSent
 		}
 		exts = exts[len(ef.RawData()):]
-		if err := checkExt(ef, &vld, true, &seen); err != nil {
-			return err
+		if alert, side := checkExt(ef, &vld, true, &seen); side != SideOK {
+			return alert, side
 		}
 		switch ef.Type() {
 		case tlsraw.ExtSignatureAlgorithms:
-			if err := c.readSignatureAlgorithms(ef.Data()); err != nil {
-				return err
+			if alert, side := c.readSignatureAlgorithms(ef.Data()); side != SideOK {
+				return alert, side
 			}
 		case tlsraw.ExtSupportedVersions, tlsraw.ExtKeyShare, tlsraw.ExtSupportedGroups, tlsraw.ExtServerName, tlsraw.ExtALPN:
-			return tlsraw.AlertIllegalParameter
+			return tlsraw.AlertIllegalParameter, SideSent
 		}
 	}
 	if !seen.has(tlsraw.ExtSignatureAlgorithms) {
-		return tlsraw.AlertMissingExtension
+		return tlsraw.AlertMissingExtension, SideSent
 	}
 	c.addMessage(msg)
-	return nil
+	return 0, SideOK
 }
 
 // readServerFinished checks the server Finished, then derives the application secrets from the
 // transcript it ends and installs the server's: the server may send application data next.
-func (hs *clientHandshake) readServerFinished(rk *recordKeys, msg []byte) error {
+func (hs *clientHandshake) readServerFinished(rk *recordKeys, msg []byte) (tlsraw.AlertDescription, AlertSide) {
 	c := &hs.common
-	if err := c.readFinished(msg); err != nil {
-		return err
+	if alert, side := c.readFinished(msg); side != SideOK {
+		return alert, side
 	}
 	c.deriveMaster()
 	return c.installPeerApp(rk)
 }
 
-// fail wipes the handshake and leaves hs failed until reset, sending the alert err calls for:
-// internal_error when err is a local failure. Record keys stay to seal the alert. It returns err.
-func (hs *clientHandshake) fail(err error) error {
-	return hs.failElse(tlsraw.AlertInternalError, err)
-}
-
-// failElse is fail sending alert when err is not an alert itself.
-func (hs *clientHandshake) failElse(alert tlsraw.AlertDescription, err error) error {
+// fail wipes the handshake and leaves hs failed until reset, returning alert and side as given.
+// Record keys stay to seal the alert. side must be a failure's: SideOK panics.
+func (hs *clientHandshake) fail(alert tlsraw.AlertDescription, side AlertSide) (tlsraw.AlertDescription, AlertSide) {
+	if side == SideOK {
+		panic("tlsauto: handshake failed with SideOK")
+	}
 	hs.common.wipeHandshake()
 	hs.helloLen = 0
 	hs.state = hsFailed
-	hs.failAlert = alertFor(err, alert)
-	return err
+	return alert, side
 }
 
 // checkClientBounds checks the ClientHello cfg and res make fits one record and certBuf, where it

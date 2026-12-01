@@ -2,6 +2,7 @@ package tlsauto
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"testing"
 
@@ -126,6 +127,31 @@ func runHandlerSteps(steps []handlerStep) error {
 		}
 	}
 	return nil
+}
+
+// TestHandlerClientOpenFails has Entropy fail under Open: nothing reached the peer, so no alert
+// is owed, and ErrReason reports internal_error unsent with Entropy's error as the cause.
+func TestHandlerClientOpenFails(t *testing.T) {
+	errEntropy := errors.New("test: entropy exhausted")
+	cfg, res := testConfig(nil), testResources()
+	cfg.Entropy = func([]byte) (int, error) { return 0, errEntropy }
+	var h HandlerClient
+	buf := make([]byte, tlsraw.MaxRecord)
+	if err := h.Configure(&cfg, res); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := h.Open(buf[:h.MinSendBuffer()]); n != 0 || err != errEntropy {
+		t.Fatalf("Open: got %d, %v; want 0, %v", n, err, errEntropy)
+	}
+	if alert, side, err := h.ErrReason(); alert != tlsraw.AlertInternalError || side != SideLocal || err != errEntropy {
+		t.Errorf("ErrReason: got %v, %v, %v; want internal_error, %v, %v", alert, side, err, SideLocal, errEntropy)
+	}
+	if n, err := h.Send(buf); n != 0 || err != errEntropy {
+		t.Errorf("Send: got %d, %v; want nothing owed and %v", n, err, errEntropy)
+	}
+	if keyed(res) || sealing(res) || !internal.IsZeroed(res.HandshakeBuf...) {
+		t.Error("secrets survived")
+	}
 }
 
 // sealing reports whether an AEAD instance of res still holds a key.
