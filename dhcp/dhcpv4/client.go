@@ -32,7 +32,6 @@ type Client struct {
 	clientMAC  [6]byte
 	offer      addr4
 	svip       addr4 // OptServerIdentification.
-	siip       addr4 // SIAddr.
 	reqIP      addr4
 	router     addr4
 	subnet     addr4
@@ -232,7 +231,6 @@ func (c *Client) Demux(carrierData []byte, frameOffset int) error {
 			// Lock in on this offer.
 			c.gateway.set4(*frm.GIAddr())
 			c.offer.set4(*frm.YIAddr())
-			c.siip.set4(*frm.SIAddr())
 		}
 
 	case StateRequesting:
@@ -316,19 +314,6 @@ func (c *Client) setHeader(frm Frame) {
 	if c.state.HasIP() {
 		*frm.CIAddr() = c.offer.addr
 	}
-	if c.state == StateInit {
-		siaddr := frm.SIAddr()[:]
-		for i := range siaddr {
-			siaddr[i] = 255
-		}
-	} else {
-		if !c.siip.valid {
-			*frm.SIAddr() = c.svip.addr
-		} else {
-			*frm.SIAddr() = c.siip.addr
-		}
-	}
-	*frm.YIAddr() = c.offer.addr
 	copy(frm.CHAddrAs6()[:], c.clientMAC[:])
 	frm.SetMagicCookie(MagicCookie)
 }
