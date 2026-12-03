@@ -12,7 +12,7 @@ import (
 	"github.com/soypat/lneto/internal"
 )
 
-//go:generate stringer -type=AlertSide -linecomment -output stringers.go .
+//go:generate stringer -type=AlertSide,clientState -linecomment -output stringers.go .
 
 // AlertSide tells who sent the alert behind a failure. Any side but SideOK is a failure.
 // It goes beside the alert because the zero alert, close_notify, is an alert too.
