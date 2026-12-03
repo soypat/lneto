@@ -169,7 +169,8 @@ func TestCheckExtDuplicates(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				err = checkExt(ef, &vld, false, &seen)
+				alert, side := checkExt(ef, &vld, false, &seen)
+				err = side.error(alert, nil)
 				if i < len(tc.types)-1 && err != nil {
 					t.Fatalf("extension %d (%d): %v", i, typ, err)
 				} else if i == len(tc.types)-1 && err != tc.wantErr {
@@ -294,50 +295,50 @@ func (test *handshakeTest) run(buf []byte, client, server *handshakeCommon, crk,
 	}
 	// ServerHello.
 	sshare := make([]byte, 64)
-	if err := server.useSuite(suite); err != nil {
+	if err := server.asError(server.useSuite(suite)); err != nil {
 		return err
 	}
-	n, err := server.serverShared(group, sshare, cshare)
-	if err != nil {
+	n, alert, side := server.serverShared(group, sshare, cshare)
+	if err := server.asError(alert, side); err != nil {
 		return err
-	} else if err = client.useSuite(cmp.Or(test.saySuite, suite)); err != nil {
+	} else if err = client.asError(client.useSuite(cmp.Or(test.saySuite, suite))); err != nil {
 		return err
-	} else if err = client.clientShared(cmp.Or(test.sayGroup, group), sshare[:n]); err != nil {
+	} else if err = client.asError(client.clientShared(cmp.Or(test.sayGroup, group), sshare[:n])); err != nil {
 		return err
 	}
 	clientHello, serverHello := testHello(tlsraw.HandshakeTypeClientHello), testHello(tlsraw.HandshakeTypeServerHello)
-	if err = server.handshakeKeys(srk, test.tampered(byClient, clientHello), serverHello); err != nil {
+	if err := server.asError(server.handshakeKeys(srk, test.tampered(byClient, clientHello), serverHello)); err != nil {
 		return err
-	} else if err = client.handshakeKeys(crk, clientHello, test.tampered(byServer, serverHello)); err != nil {
+	} else if err = client.asError(client.handshakeKeys(crk, clientHello, test.tampered(byServer, serverHello))); err != nil {
 		return err
 	} else if keyed(cres) || keyed(sres) {
 		return errors.New("key shares survived handshakeKeys")
 	}
 	if test.mutual { // CertificateRequest.
-		if err = sendSignatureAlgorithms(buf, server, client, true); err != nil {
+		if err := sendSignatureAlgorithms(buf, server, client, true); err != nil {
 			return err
 		}
 	}
-	if err = test.flight(buf, byServer, server, client, srk, crk, true); err != nil {
+	if err := test.flight(buf, byServer, server, client, srk, crk, true); err != nil {
 		return err
 	}
 	server.deriveMaster()
 	client.deriveMaster()
-	if err = server.installOwnApp(srk); err != nil {
+	if err := server.asError(server.installOwnApp(srk)); err != nil {
 		return err
-	} else if err = client.installPeerApp(crk); err != nil {
+	} else if err = client.asError(client.installPeerApp(crk)); err != nil {
 		return err
 	} else if err = test.flight(buf, byClient, client, server, crk, srk, test.mutual); err != nil {
 		return err
-	} else if err = client.installOwnApp(crk); err != nil {
+	} else if err = client.asError(client.installOwnApp(crk)); err != nil {
 		return err
-	} else if err = server.installPeerApp(srk); err != nil {
+	} else if err = server.asError(server.installPeerApp(srk)); err != nil {
 		return err
 	}
 	// Application records flow both ways once the handshake is wiped.
 	client.wipeHandshake()
 	server.wipeHandshake()
-	if err = sealOpen(buf, &srk.out, &crk.in); err != nil {
+	if err := sealOpen(buf, &srk.out, &crk.in); err != nil {
 		return err
 	}
 	return sealOpen(buf, &crk.out, &srk.in)
@@ -353,10 +354,10 @@ func (test *handshakeTest) flight(buf []byte, by side, from, to *handshakeCommon
 	if auth {
 		// Without a usable credential RFC 8446 4.4.2 has the client send an empty Certificate.
 		scheme := from.ownScheme()
-		if err := from.writeCertificate(&e, nil, scheme != 0); err != nil {
+		if err := from.asError(from.writeCertificate(&e, nil, scheme != 0)); err != nil {
 			return err
 		} else if scheme != 0 {
-			if err = from.writeCertificateVerify(&e, scheme); err != nil {
+			if err = from.asError(from.writeCertificateVerify(&e, scheme)); err != nil {
 				return err
 			}
 		}
@@ -380,11 +381,11 @@ func (test *handshakeTest) flight(buf []byte, by side, from, to *handshakeCommon
 		msg := nextMessage(&content)
 		switch tlsraw.HandshakeType(msg[0]) {
 		case tlsraw.HandshakeTypeCertificate:
-			err = to.readCertificate(msg)
+			err = to.asError(to.readCertificate(msg))
 		case tlsraw.HandshakeTypeCertificateVerify:
-			_, err = to.readCertificateVerify(msg)
+			err = to.asError(to.readCertificateVerify(msg))
 		case tlsraw.HandshakeTypeFinished:
-			err = to.readFinished(msg)
+			err = to.asError(to.readFinished(msg))
 		}
 		if err != nil {
 			return err
@@ -427,10 +428,10 @@ func sendSignatureAlgorithms(buf []byte, from, to *handshakeCommon, sentByServer
 	}
 	var vld lneto.Validator
 	var seen extSeen
-	if err = checkExt(ef, &vld, sentByServer, &seen); err != nil {
-		return err
+	if alert, side := checkExt(ef, &vld, sentByServer, &seen); side != SideOK {
+		return side.error(alert, nil)
 	}
-	return to.readSignatureAlgorithms(ef.Data())
+	return to.asError(to.readSignatureAlgorithms(ef.Data()))
 }
 
 // sealOpen checks a record sealed with out opens with in.

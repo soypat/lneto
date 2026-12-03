@@ -425,6 +425,11 @@ func (common *handshakeCommon) writeFinished(e *tlsraw.Encoder) {
 	clear(common.ownHS[:])
 }
 
+// asError returns the error behind a step's result: the local cause when there is one, else the alert. nil on SideOK.
+func (common *handshakeCommon) asError(alert tlsraw.AlertDescription, side AlertSide) error {
+	return side.error(alert, common.localErr)
+}
+
 // faultOnErr calls fault on non-nil error and returns result, else returns 0,SideOK.
 func (common *handshakeCommon) faultOnErr(err error, alert tlsraw.AlertDescription) (tlsraw.AlertDescription, AlertSide) {
 	if err != nil {
