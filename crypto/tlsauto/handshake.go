@@ -78,7 +78,6 @@ func (common *handshakeCommon) handshakeWipe() {
 	clear(common.shared[:])
 	clear(common.ownHS[:])
 	clear(common.peerHS[:])
-	clear(common.res.certBuf())
 	common.chain = peerChain{}
 }
 
@@ -268,12 +267,8 @@ var (
 	errChainTooLong    = errors.New("tlsauto: cert chain too long")
 )
 
-// readCertificate copies the peer's Certificate message, RFC 8446 4.4.2, into
-// certBuf and views its chain. Its certificate_request_context must be empty,
-// as RFC 8446 4.3.2 requires outside post-handshake authentication.
-
 // certificateSet sets the chain of the peer's Certificate message. msg must stay valid until certificateVerify.
-// Its certificate_request_contexct must be empty, as RFC 8446 4.3.2 requires outside post-handshake authentication.
+// Its certificate_request_context must be empty, as RFC 8446 4.3.2 requires outside post-handshake authentication.
 func (common *handshakeCommon) certificateSet(msg []byte) (tlsraw.AlertDescription, AlertSide) {
 	reqCtx, list, err := tlsraw.DecodeCertificate(msg[tlsraw.SizeHeaderHandshake:])
 	if err != nil || len(reqCtx) != 0 {

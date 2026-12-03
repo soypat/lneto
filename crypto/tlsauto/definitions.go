@@ -146,11 +146,6 @@ type ConnResources struct {
 	// Required [1..4] with distinct IDs and Exchanger instances, since all are keyed at once.
 	// Each share is a key generation per handshake, slow for P-256 on MCUs: offer one group when the server's is known.
 	KeyExchanges []KeyExchange
-	// HandshakeBuf is split in two halves: one reassembles handshake messages,
-	// the other keeps the peer Certificate until CertificateVerify. It is
-	// wiped after the handshake. Required [>= 1024]; each half must fit the whole
-	// Certificate message, so public server chains of 2.5-4 KB need 8192-10240.
-
 	// HandshakeBuf required [>= 1024] reassembles received messages.
 	// It keeps ClientHello until ServerHello and peer Certificate until verify.
 	// Must fit ClientHello, largest ServerHello, certificates and up to 520 bytes
@@ -330,9 +325,6 @@ func (res *ConnResources) zeroize() {
 	}
 	res.suite, res.kex = 0, 0
 }
-
-// certBuf is the half of HandshakeBuf that keeps the peer's Certificate until CertificateVerify.
-func (res *ConnResources) certBuf() []byte { return res.HandshakeBuf[len(res.HandshakeBuf)/2:] }
 
 // recordKeys is the record protection of both directions. The AEADs belong to the negotiated Suite.
 type recordKeys struct {
