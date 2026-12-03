@@ -1,12 +1,17 @@
 package tlsraw
 
 import (
+	"bytes"
+	"cmp"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
+	"slices"
 	"testing"
 
 	"github.com/soypat/lneto"
+	"github.com/soypat/lneto/crypto/internal/lcrypto"
 	"github.com/soypat/lneto/crypto/internal/rfc8448"
 )
 
@@ -295,6 +300,406 @@ func TestValidateTypeRFC8448(t *testing.T) {
 		t.Fatal(err)
 	}
 	walkExtensions(t, sh.Extensions(), true, func(ExtensionFrame) {})
+}
+
+// TestNextCertificateEntry walks certificate_list bodies and checks the entries
+// found before the first error, and that error.
+func TestNextCertificateEntry(t *testing.T) {
+	cert1, cert2 := b(1, 2, 3), b(4, 5)
+	ext := frame(ExtSignedCertificateTimestamp, b(9))
+	type certExts struct{ cert, exts []byte }
+	tests := []struct {
+		name    string
+		list    []byte
+		want    []certExts // Entries walked before wantErr.
+		wantErr error
+	}{
+		{name: "one", list: entry(cert1, nil), want: []certExts{{cert1, nil}}},
+		{name: "two", list: concat([][]byte{entry(cert1, nil), entry(cert2, nil)}), want: []certExts{{cert1, nil}, {cert2, nil}}},
+		{name: "extensions", list: entry(cert1, ext), want: []certExts{{cert1, ext}}},
+		{name: "empty cert", list: entry(nil, nil), wantErr: lneto.ErrInvalidLengthField},
+		{name: "short cert length", list: b(0, 0), wantErr: lneto.ErrTruncatedFrame},
+		{name: "cert past list", list: b(0, 0, 5, 1, 2), wantErr: lneto.ErrTruncatedFrame},
+		{name: "no extensions length", list: vec24(cert1), wantErr: lneto.ErrTruncatedFrame},
+		{name: "extensions past list", list: append(vec24(cert1), 0, 5, 1), wantErr: lneto.ErrTruncatedFrame},
+		{name: "second truncated", list: concat([][]byte{entry(cert1, nil), b(0, 0)}), want: []certExts{{cert1, nil}}, wantErr: lneto.ErrTruncatedFrame},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var got []certExts
+			var err error
+			for list := test.list; len(list) > 0 && err == nil; {
+				var e certExts
+				var n int
+				e.cert, e.exts, n, err = NextCertificateEntry(list)
+				if err == nil {
+					got = append(got, e)
+					list = list[n:]
+				}
+			}
+			if err != test.wantErr {
+				t.Errorf("want error %v, got %v", test.wantErr, err)
+			}
+			if len(got) != len(test.want) {
+				t.Fatalf("want %d entries, got %d", len(test.want), len(got))
+			}
+			for i := range got {
+				if string(got[i].cert) != string(test.want[i].cert) || string(got[i].exts) != string(test.want[i].exts) {
+					t.Errorf("entry %d: want %x/%x, got %x/%x", i, test.want[i].cert, test.want[i].exts, got[i].cert, got[i].exts)
+				}
+			}
+		})
+	}
+}
+
+// TestNextCertificateEntryTruncation cuts a two entry list at every length: only
+// cuts at an entry boundary walk without error.
+func TestNextCertificateEntryTruncation(t *testing.T) {
+	first := entry(b(1, 2, 3), frame(ExtSignedCertificateTimestamp, b(9)))
+	full := append(first, entry(b(4, 5), nil)...)
+	for n := range len(full) + 1 {
+		var err error
+		for list := full[:n]; len(list) > 0 && err == nil; {
+			var k int
+			_, _, k, err = NextCertificateEntry(list)
+			list = list[k:]
+		}
+		boundary := n == 0 || n == len(first) || n == len(full)
+		if (err == nil) != boundary {
+			t.Errorf("cut at %d: boundary=%v, got error %v", n, boundary, err)
+		}
+	}
+}
+
+// TestNextCertificateEntryRFC8448 walks the one certificate of the RFC 8448 server.
+func TestNextCertificateEntryRFC8448(t *testing.T) {
+	list := rfc8448CertificateList(t)
+	cert, exts, n, err := NextCertificateEntry(list)
+	if err != nil {
+		t.Fatal(err)
+	} else if n != len(list) {
+		t.Errorf("entry is %d bytes, want the whole %d byte list", n, len(list))
+	} else if len(exts) != 0 || len(cert) != 0x1b0 || cert[0] != 0x30 {
+		t.Errorf("got %d byte cert starting %#x and %d bytes of extensions", len(cert), cert[0], len(exts))
+	}
+}
+
+// FuzzNextCertificateEntry walks arbitrary lists: every entry returned must be a
+// view of exactly the bytes its length fields frame.
+func FuzzNextCertificateEntry(f *testing.F) {
+	f.Add(entry(b(1, 2, 3), frame(ExtSignedCertificateTimestamp, b(9))))
+	f.Add(b(0, 0, 5, 1, 2))
+	f.Add(rfc8448.Certificate[SizeHeaderHandshake+4:])
+	f.Fuzz(func(t *testing.T, list []byte) {
+		for len(list) > 0 {
+			cert, exts, n, err := NextCertificateEntry(list)
+			if err != nil {
+				return
+			} else if n != 3+len(cert)+2+len(exts) || n > len(list) {
+				t.Fatalf("n=%d does not frame %d byte cert and %d byte extensions in %d bytes", n, len(cert), len(exts), len(list))
+			} else if len(cert) == 0 || &cert[0] != &list[3] {
+				t.Fatal("cert is not a view of cert_data")
+			} else if len(exts) > 0 && &exts[0] != &list[3+len(cert)+2] {
+				t.Fatal("exts is not a view of extensions")
+			}
+			list = list[n:]
+		}
+	})
+}
+
+// TestEncoderCertificate encodes Certificate messages and walks them back with NextCertificateEntry.
+func TestEncoderCertificate(t *testing.T) {
+	errCert := errors.New("cert unavailable")
+	two := &testChain{certs: [][]byte{b(1, 2, 3), b(4, 5)}}
+	tests := []struct {
+		name    string
+		reqCtx  []byte
+		chain   lcrypto.CertChain
+		bufLen  int // 0 for plenty.
+		wantErr error
+	}{
+		{name: "two", chain: two},
+		{name: "request context", reqCtx: b(7, 7), chain: two},
+		{name: "nil chain"},
+		{name: "short buffer", chain: two, bufLen: 12},
+		{name: "short for header", chain: two, bufLen: 3},
+		{name: "cert error", chain: &testChain{certs: [][]byte{b(1)}, err: errCert}, wantErr: errCert},
+		{name: "empty cert", chain: &testChain{certs: [][]byte{{}}}, wantErr: lneto.ErrInvalidLengthField},
+		{name: "context too long", reqCtx: make([]byte, 256), wantErr: lneto.ErrInvalidLengthField},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			wantErr := test.wantErr
+			if test.bufLen > 0 {
+				wantErr = lneto.ErrShortBuffer
+			}
+			buf := make([]byte, cmp.Or(test.bufLen, 512))
+			var e Encoder
+			e.Reset(buf, 0)
+			msg := e.Certificate(test.reqCtx, test.chain)
+			if err := e.Err(); err != wantErr {
+				t.Fatalf("want error %v, got %v", wantErr, err)
+			} else if err != nil {
+				return
+			}
+			body := checkMessage(t, HandshakeTypeCertificate, msg, buf[:e.Len()])
+			reqCtx, list, err := DecodeCertificate(body)
+			if err != nil {
+				t.Fatal(err)
+			} else if !bytes.Equal(reqCtx, test.reqCtx) {
+				t.Errorf("request context %x, want %x", reqCtx, test.reqCtx)
+			}
+			var want [][]byte
+			if test.chain != nil {
+				want = test.chain.(*testChain).certs
+			}
+			var got [][]byte
+			for len(list) > 0 {
+				cert, exts, n, err := NextCertificateEntry(list)
+				if err != nil {
+					t.Fatal(err)
+				} else if len(exts) != 0 {
+					t.Errorf("extensions %x, want none", exts)
+				}
+				got = append(got, cert)
+				list = list[n:]
+			}
+			if len(got) != len(want) {
+				t.Fatalf("got %d certs, want %d", len(got), len(want))
+			}
+			for i := range got {
+				if !bytes.Equal(got[i], want[i]) {
+					t.Errorf("cert %d: got %x, want %x", i, got[i], want[i])
+				}
+			}
+		})
+	}
+}
+
+// TestDecodeCertificate splits Certificate bodies into request context and certificate_list.
+func TestDecodeCertificate(t *testing.T) {
+	list := entry(b(1, 2, 3), nil)
+	body := func(parts ...[]byte) []byte { return concat(parts) }
+	tests := []struct {
+		name     string
+		body     []byte
+		wantCtx  []byte
+		wantList []byte
+		wantErr  error
+	}{
+		{name: "empty context", body: body(vec8(), vec24(list)), wantList: list},
+		{name: "context", body: body(vec8(b(7, 7)), vec24(list)), wantCtx: b(7, 7), wantList: list},
+		{name: "empty list", body: body(vec8(), vec24())},
+		{name: "empty body", wantErr: lneto.ErrTruncatedFrame},
+		{name: "context past body", body: b(2, 7), wantErr: lneto.ErrTruncatedFrame},
+		{name: "no list length", body: body(vec8(b(7)), b(0, 0)), wantErr: lneto.ErrTruncatedFrame},
+		{name: "list length past body", body: body(vec8(), b(0, 0, byte(len(list)+1)), list), wantErr: lneto.ErrTruncatedFrame},
+		{name: "trailing bytes", body: body(vec8(), vec24(list), b(0)), wantErr: lneto.ErrInvalidLengthField},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			reqCtx, list, err := DecodeCertificate(test.body)
+			if err != test.wantErr {
+				t.Fatalf("want error %v, got %v", test.wantErr, err)
+			} else if err == nil && (!bytes.Equal(reqCtx, test.wantCtx) || !bytes.Equal(list, test.wantList)) {
+				t.Errorf("want %x/%x, got %x/%x", test.wantCtx, test.wantList, reqCtx, list)
+			}
+		})
+	}
+}
+
+// TestDecodeCertificateVerify splits CertificateVerify bodies into scheme and signature.
+func TestDecodeCertificateVerify(t *testing.T) {
+	const scheme = uint16(SigEd25519)
+	sig := b(1, 2, 3, 4)
+	body := func(parts ...[]byte) []byte { return concat(parts) }
+	tests := []struct {
+		name    string
+		body    []byte
+		wantSig []byte
+		wantErr error
+	}{
+		{name: "signature", body: body(u16(scheme), vec16(sig)), wantSig: sig},
+		{name: "empty signature", body: body(u16(scheme), vec16())},
+		{name: "empty body", wantErr: lneto.ErrTruncatedFrame},
+		{name: "no signature length", body: u16(scheme), wantErr: lneto.ErrTruncatedFrame},
+		{name: "signature past body", body: body(u16(scheme), vec16(sig)[:5]), wantErr: lneto.ErrTruncatedFrame},
+		{name: "trailing bytes", body: body(u16(scheme), vec16(sig), b(0)), wantErr: lneto.ErrInvalidLengthField},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			gotScheme, gotSig, err := DecodeCertificateVerify(test.body)
+			if err != test.wantErr {
+				t.Fatalf("want error %v, got %v", test.wantErr, err)
+			} else if err == nil && (gotScheme != scheme || !bytes.Equal(gotSig, test.wantSig)) {
+				t.Errorf("want %#x/%x, got %#x/%x", scheme, test.wantSig, gotScheme, gotSig)
+			}
+		})
+	}
+}
+
+// TestEncoderCertificateVerify encodes CertificateVerify messages and splits them back with DecodeCertificateVerify.
+func TestEncoderCertificateVerify(t *testing.T) {
+	const scheme = uint16(SigEd25519)
+	errSign := errors.New("sign failed")
+	content := []byte("signed content")
+	tests := []struct {
+		name      string
+		signer    *testSigner
+		bufLen    int // 0 for plenty.
+		wantErr   error
+		wantSigns int // Sign calls: an encoder that already failed must not sign.
+	}{
+		{name: "signs", signer: &testSigner{sig: b(9, 8, 7)}, wantSigns: 1},
+		{name: "signer error", signer: &testSigner{err: errSign}, wantErr: errSign, wantSigns: 1},
+		{name: "short for signature", signer: &testSigner{sig: make([]byte, 64)}, bufLen: 16, wantErr: lneto.ErrShortBuffer, wantSigns: 1},
+		{name: "short for header", signer: &testSigner{sig: b(1)}, bufLen: 3, wantErr: lneto.ErrShortBuffer},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			buf := make([]byte, cmp.Or(test.bufLen, 512))
+			var e Encoder
+			e.Reset(buf, 0)
+			msg := e.CertificateVerify(scheme, test.signer, content)
+			if err := e.Err(); err != test.wantErr {
+				t.Fatalf("want error %v, got %v", test.wantErr, err)
+			} else if test.signer.signs != test.wantSigns {
+				t.Errorf("signed %d times, want %d", test.signer.signs, test.wantSigns)
+			}
+			if test.wantErr != nil {
+				if msg != nil {
+					t.Errorf("returned %x on failure", msg)
+				}
+				return
+			}
+			gotScheme, sig, err := DecodeCertificateVerify(checkMessage(t, HandshakeTypeCertificateVerify, msg, buf[:e.Len()]))
+			if err != nil {
+				t.Fatal(err)
+			} else if gotScheme != scheme || !bytes.Equal(sig, test.signer.sig) {
+				t.Errorf("want %#x/%x, got %#x/%x", scheme, test.signer.sig, gotScheme, sig)
+			} else if !bytes.Equal(test.signer.content, content) {
+				t.Errorf("signer got %q, want %q", test.signer.content, content)
+			}
+		})
+	}
+}
+
+// TestEncoderSignatureAlgorithms encodes signature_algorithms and checks the extension ValidateType accepts lists the schemes.
+func TestEncoderSignatureAlgorithms(t *testing.T) {
+	two := []uint16{uint16(SigEd25519), uint16(SigECDSAP256SHA256)}
+	tests := []struct {
+		name    string
+		schemes []uint16
+		bufLen  int // 0 for plenty.
+		wantErr error
+	}{
+		{name: "one", schemes: two[:1]},
+		{name: "two", schemes: two},
+		{name: "none", wantErr: lneto.ErrInvalidLengthField}, // supported_signature_algorithms<2..2^16-2>.
+		{name: "short buffer", schemes: two, bufLen: 9, wantErr: lneto.ErrShortBuffer},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			buf := make([]byte, cmp.Or(test.bufLen, 64))
+			var e Encoder
+			e.Reset(buf, 0)
+			e.SignatureAlgorithms(test.schemes)
+			if err := e.Err(); err != test.wantErr {
+				t.Fatalf("want error %v, got %v", test.wantErr, err)
+			} else if err != nil {
+				return
+			}
+			ef, err := NewExtensionFrame(buf[:e.Len()])
+			if err != nil {
+				t.Fatal(err)
+			} else if ef.Type() != ExtSignatureAlgorithms || len(ef.RawData()) != e.Len() {
+				t.Fatalf("extension %d of %d bytes, want signature_algorithms of %d", ef.Type(), len(ef.RawData()), e.Len())
+			}
+			var vld lneto.Validator
+			ef.ValidateType(&vld, false)
+			if err := vld.ErrPop(); err != nil {
+				t.Fatal(err)
+			}
+			var got []uint16
+			for list := ef.Data()[2:]; len(list) > 0; list = list[2:] {
+				got = append(got, binary.BigEndian.Uint16(list))
+			}
+			if !slices.Equal(got, test.schemes) {
+				t.Errorf("want %#x, got %#x", test.schemes, got)
+			}
+		})
+	}
+}
+
+// testSigner is a Credential signing with sig, or failing with err. It counts Sign calls and keeps the content signed.
+type testSigner struct {
+	testChain
+	sig     []byte
+	err     error
+	signs   int
+	content []byte
+}
+
+func (s *testSigner) Scheme(offered []uint16) uint16 { return uint16(SigEd25519) }
+
+func (s *testSigner) Sign(dst, msg []byte, scheme uint16) (int, error) {
+	s.signs++
+	s.content = bytes.Clone(msg)
+	if s.err != nil {
+		return 0, s.err
+	} else if len(dst) < len(s.sig) {
+		return len(s.sig), io.ErrShortBuffer
+	}
+	return copy(dst, s.sig), nil
+}
+
+// testChain is an in-memory CertChain. Cert fails with err when set.
+type testChain struct {
+	certs [][]byte
+	err   error
+}
+
+func (c *testChain) NumCerts() int                  { return len(c.certs) }
+func (c *testChain) CertView(i int) ([]byte, error) { return c.certs[i], nil }
+
+func (c *testChain) Cert(dst []byte, i int) (int, error) {
+	if c.err != nil {
+		return 0, c.err
+	} else if len(dst) < len(c.certs[i]) {
+		return len(c.certs[i]), io.ErrShortBuffer
+	}
+	return copy(dst, c.certs[i]), nil
+}
+
+// rfc8448CertificateList returns the certificate_list body of the RFC 8448 server Certificate.
+func rfc8448CertificateList(t *testing.T) []byte {
+	reqCtx, list, err := DecodeCertificate(rfc8448.Certificate[SizeHeaderHandshake:])
+	if err != nil {
+		t.Fatal(err)
+	} else if len(reqCtx) != 0 {
+		t.Fatal("RFC 8448 Certificate has a request context")
+	}
+	return list
+}
+
+// checkMessage checks msg is the handshake message of typ that was encoded and returns its body.
+func checkMessage(t *testing.T, typ HandshakeType, msg, encoded []byte) []byte {
+	t.Helper()
+	if len(msg) < SizeHeaderHandshake || !bytes.Equal(msg, encoded) {
+		t.Fatalf("returned message %x is not the encoded %x", msg, encoded)
+	} else if HandshakeType(msg[0]) != typ || int(msg[1])<<16|int(msg[2])<<8|int(msg[3]) != len(msg)-SizeHeaderHandshake {
+		t.Fatalf("bad handshake header %x", msg[:SizeHeaderHandshake])
+	}
+	return msg[SizeHeaderHandshake:]
+}
+
+// entry builds a CertificateEntry.
+func entry(cert, exts []byte) []byte { return append(vec24(cert), vec16(exts)...) }
+
+// vec24 concatenates body behind the 3-byte length prefix of a TLS vector.
+func vec24(body ...[]byte) []byte {
+	v := concat(body)
+	return append([]byte{byte(len(v) >> 16), byte(len(v) >> 8), byte(len(v))}, v...)
 }
 
 // frame prepends the extension header to data, so no case can accidentally
