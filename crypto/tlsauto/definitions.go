@@ -66,8 +66,9 @@ type Config struct {
 	// [tlsraw.AlertDescription] is the alert sent, e.g. decrypt_error for a bad signature; any other,
 	// close_notify and user_canceled included, sends bad_certificate.
 	Verifier Verifier
-	// SendServerName is sent as SNI when non-empty so the server can pick its certificate. DNS hostname consisting
-	// of labels of letters, digits, '-' and '_'; no IP literal nor trailing dot (RFC 6066 3). Leave empty when dialing IP or as server.
+	// SendServerName is sent as SNI when non-empty so the server can pick its certificate. DNS host
+	// name only, RFC 6066 3: labels of letters, digits, '-' or '_', no IP literal nor trailing dot.
+	// Leave empty when dialing an IP or as server.
 	SendServerName string
 	// ExpectName is the DNS name or IP literal [Verifier] checks the server's leaf against. Never sent over wire. Required for clients.
 	ExpectName string
