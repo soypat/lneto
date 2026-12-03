@@ -94,7 +94,6 @@ func (common *handshakeCommon) configure(cfg *Config, res ConnResources, peerIsS
 	} else if err = res.validate(); err != nil {
 		return err
 	}
-	res.suite, res.kex = 0, 0
 	*common = handshakeCommon{
 		cfg:          *cfg,
 		res:          res,
@@ -301,7 +300,6 @@ func (common *handshakeCommon) readCertificate(msg []byte) (tlsraw.AlertDescript
 	certBuf := common.res.certBuf()
 	if len(body) > len(certBuf) {
 		return common.fault(errMessageTooLarge, tlsraw.AlertInternalError)
-
 	}
 	// Copied out because HandshakeReader.Next moves its buffer before CertificateVerify arrives.
 	body = certBuf[:copy(certBuf, body)]

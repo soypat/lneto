@@ -62,12 +62,14 @@ type Config struct {
 	Schemes []uint16
 	// Credential answers a CertificateRequest. Without it the client sends an empty Certificate.
 	Credential Credential
-	// Verifier checks the server chain and CertificateVerify. Required. A rejection that is a
-	// [tlsraw.AlertDescription] is the alert sent, e.g. decrypt_error for a bad signature; any other sends bad_certificate.
+	// Verifier checks the server chain and CertificateVerify. Required. A rejection that is a fatal
+	// [tlsraw.AlertDescription] is the alert sent, e.g. decrypt_error for a bad signature; any other,
+	// close_notify and user_canceled included, sends bad_certificate.
 	Verifier Verifier
-	// SendServerName is the SNI sent to server over wire when non-empty to aid the server in selecting certificates. IP addresses forbidden per RFC 6066 §3.
+	// SendServerName is sent as SNI when non-empty so the server can pick its certificate. DNS host
+	// name only, RFC 6066 3: no IP literal nor trailing dot. Leave empty when dialing an IP.
 	SendServerName string
-	// ExpectName is the name [Verifier] checks the server's leaf against. Never sent over wire. Required when peer is a server.
+	// ExpectName is the DNS name or IP literal [Verifier] checks the server's leaf against. Never sent over wire. Required.
 	ExpectName string
 	// ALPN is the one protocol offered. The server must select it.
 	ALPN string
@@ -88,7 +90,7 @@ func (cfg *Config) validate(peerIsServer bool) error {
 	} else if peerIsServer && cfg.ExpectName == "" {
 		return lneto.ErrInvalidConfig
 	} else if cfg.SendServerName != "" && cfg.SendServerName[len(cfg.SendServerName)-1] == '.' {
-		return lneto.ErrInvalidConfig // RFC 6066 forbids SNI ending in dot.
+		return lneto.ErrInvalidConfig // RFC 6066 3: HostName has no trailing dot.
 	} else if _, err := netip.ParseAddr(cfg.SendServerName); err == nil {
 		return lneto.ErrInvalidConfig // RFC 6066 3: HostName is never an IP literal.
 	}
@@ -261,7 +263,7 @@ func (res *ConnResources) selectKeyExchange(id uint16) *KeyExchange {
 // selectedSuite returns the negotiated Suite. Panics if suite not yet selected.
 func (res *ConnResources) selectedSuite() *Suite {
 	if res.suite == 0 {
-		panic("tlsauto: queried unselected suit")
+		panic("tlsauto: queried unselected suite")
 	}
 	return &res.Suites[res.suite-1]
 }
