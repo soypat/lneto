@@ -89,6 +89,9 @@ func TestHandshakeCommon(t *testing.T) {
 		{name: "SNI omitted", clientCfg: func(cfg *Config) { cfg.SendServerName = "" }},
 		{name: "SNI differs from ExpectName", clientCfg: func(cfg *Config) { cfg.SendServerName = "alias.test" }},
 		{name: "ExpectName differs from leaf", clientCfg: func(cfg *Config) { cfg.ExpectName = "other.test" }, wantErr: errBadSig},
+		// A Verifier's fatal alert is sent as is; a non-fatal one sends bad_certificate and is not reported.
+		{name: "Verifier alert", clientCfg: func(cfg *Config) { cfg.Verifier = alertVerifier(tlsraw.AlertDecryptError) }, wantErr: tlsraw.AlertDecryptError},
+		{name: "Verifier close_notify", clientCfg: func(cfg *Config) { cfg.Verifier = alertVerifier(tlsraw.AlertCloseNotify) }, wantErr: tlsraw.AlertBadCertificate},
 	}
 	cres, sres := testResources(), testResources()
 	baseCfg, scfg := testConfig(nil), testConfig(newTestCred(t, 's'))
@@ -562,6 +565,13 @@ func (testVerifier) VerifyPeer(chain CertChain, scheme uint16, peerIsServer bool
 		return errBadSig
 	}
 	return nil
+}
+
+// alertVerifier rejects every peer with its alert.
+type alertVerifier tlsraw.AlertDescription
+
+func (v alertVerifier) VerifyPeer(CertChain, uint16, bool, []byte, []byte, []byte) error {
+	return tlsraw.AlertDescription(v)
 }
 
 // Value types holding a slice, which == panics on: instances need not be comparable.

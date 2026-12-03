@@ -11,7 +11,7 @@ import (
 
 const (
 	maxPeerCerts     = 8
-	maxShared        = 32
+	maxShared        = 80 // SecP384r1MLKEM1024, the largest group of RFC 10024 4.3.
 	maxHashSize      = 48
 	minHashSize      = 32 // Smallest digest tlsraw.KeySchedule takes.
 	maxKeyLen        = 32
@@ -39,7 +39,7 @@ type handshakeCommon struct {
 	sni []byte
 	// expectName is the identity Verifier checks the peer's leaf against.
 	expectName []byte
-	// localErr set on last failure of lcrypto interface. Does not gate functioning.
+	// localErr is the local cause behind the last alert sent, never an alert. nil when the alert says it all. Diagnostic only.
 	localErr error
 	// peerIsServer==true for clients. Defines key schedule mapping, CertificateVerify contexts and Verifier's role.
 	peerIsServer bool
@@ -438,9 +438,10 @@ func (common *handshakeCommon) faultOnErr(err error, alert tlsraw.AlertDescripti
 	return 0, SideOK
 }
 
-// fault records err as the local error behind alert if not identical to alert and returns alert and [SideSent].
+// fault records err as the local cause behind alert and returns alert and [SideSent].
+// An err that is itself an alert is not recorded: the alert sent supersedes it.
 func (common *handshakeCommon) fault(err error, alert tlsraw.AlertDescription) (tlsraw.AlertDescription, AlertSide) {
-	if terr, ok := err.(tlsraw.AlertDescription); !ok || terr != alert {
+	if _, isAlert := err.(tlsraw.AlertDescription); !isAlert {
 		common.localErr = err
 	}
 	return alert, SideSent
