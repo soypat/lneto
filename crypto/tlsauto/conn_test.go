@@ -139,11 +139,15 @@ func TestHandshakeMutual(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		curve tls.CurveID
-	}{{"x25519", tls.X25519}, {"p256", tls.CurveP256}} {
+	}{{"x25519", tls.X25519}, {"p256", tls.CurveP256}, {"x25519mlkem768", tls.X25519MLKEM768}} {
 		t.Run(tc.name, func(t *testing.T) {
 			cs, done := serve(t, p.serverConfig(tc.curve))
+			cfg := p.clientConfig(t)
+			if tc.curve == tls.X25519MLKEM768 {
+				cfg.KeyExchanges = append([]KeyExchange{x25519MLKEM768()}, cfg.KeyExchanges...)
+			}
 			var c Conn
-			if err := c.Configure(p.clientConfig(t)); err != nil {
+			if err := c.Configure(cfg); err != nil {
 				t.Fatal(err)
 			}
 			if err := c.Open(cs); err != nil {

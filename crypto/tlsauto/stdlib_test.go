@@ -4,6 +4,7 @@ import (
 	"crypto"
 	"crypto/ecdh"
 	"crypto/ecdsa"
+	"crypto/mlkem"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/x509"
@@ -44,6 +45,55 @@ func p256() KeyExchange {
 		SharedLen:      32,
 		NewExchanger:   func() Exchanger { return &ecdhExchanger{curve: ecdh.P256()} },
 	}
+}
+
+func x25519MLKEM768() KeyExchange {
+	return KeyExchange{
+		ID:             uint16(tlsraw.GroupX25519MLKEM768),
+		ClientShareLen: mlkem.EncapsulationKeySize768 + 32,
+		ServerShareLen: mlkem.CiphertextSize768 + 32,
+		SharedLen:      mlkem.SharedKeySize + 32,
+		NewExchanger:   func() Exchanger { return &hybridExchanger{dh: ecdhExchanger{curve: ecdh.X25519()}} },
+	}
+}
+
+// hybridExchanger is X25519MLKEM768 with the ML-KEM part first in each share and the secret, RFC 10024 4.
+type hybridExchanger struct {
+	dk *mlkem.DecapsulationKey768
+	dh ecdhExchanger
+}
+
+func (h *hybridExchanger) ClientGenerateRekey(dst []byte, r io.Reader) (int, error) {
+	dk, err := mlkem.GenerateKey768()
+	if err != nil {
+		return 0, err
+	}
+	h.dk = dk
+	n := copy(dst, dk.EncapsulationKey().Bytes())
+	m, err := h.dh.ClientGenerateRekey(dst[n:], r)
+	return n + m, err
+}
+
+func (h *hybridExchanger) ServerSharedRekey(dstServerShare, dstShared, clientShare []byte, r io.Reader) (int, int, error) {
+	return 0, 0, errors.New("server role not implemented")
+}
+
+func (h *hybridExchanger) ClientShared(dst, serverShare []byte) (int, error) {
+	if h.dk == nil || len(serverShare) != mlkem.CiphertextSize768+32 {
+		return 0, errors.New("unkeyed or bad share")
+	}
+	k, err := h.dk.Decapsulate(serverShare[:mlkem.CiphertextSize768])
+	if err != nil {
+		return 0, err
+	}
+	n := copy(dst, k)
+	m, err := h.dh.ClientShared(dst[n:], serverShare[mlkem.CiphertextSize768:])
+	return n + m, err
+}
+
+func (h *hybridExchanger) Zeroize() {
+	h.dk = nil
+	h.dh.Zeroize()
 }
 
 type ecdhExchanger struct {
