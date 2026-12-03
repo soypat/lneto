@@ -3,6 +3,7 @@ package tlsauto
 import (
 	"hash"
 	"io"
+	"net/netip"
 	"slices"
 
 	"github.com/soypat/lneto"
@@ -10,6 +11,31 @@ import (
 	"github.com/soypat/lneto/crypto/tlsraw"
 	"github.com/soypat/lneto/internal"
 )
+
+//go:generate stringer -type=AlertSide -linecomment -output stringers.go .
+
+// AlertSide tells who sent the alert behind a failure, see [HandlerClient.ErrReason].
+// Any side but SideOK is a failure.
+type AlertSide uint8
+
+const (
+	SideOK       AlertSide = iota // ok
+	SideSent                      // alert sent
+	SideReceived                  // alert received from peer
+	SideLocal                     // alert due to local environment
+)
+
+func (side AlertSide) error(alert tlsraw.AlertDescription, local error) error {
+	if side == SideOK {
+		if local != nil {
+			panic("tlsauto: local error without failure: " + local.Error())
+		}
+		return nil
+	} else if local != nil {
+		return local
+	}
+	return alert
+}
 
 // Aliases so users outside lneto can name the interfaces of the internal lcrypto package.
 type (
@@ -30,10 +56,13 @@ type Config struct {
 	Schemes []uint16
 	// Credential answers a CertificateRequest. Without it the client sends an empty Certificate.
 	Credential Credential
-	// Verifier checks the server chain and CertificateVerify. Required.
+	// Verifier checks the server chain and CertificateVerify. Required. A rejection that is a
+	// [tlsraw.AlertDescription] is the alert sent, e.g. decrypt_error for a bad signature; any other sends bad_certificate.
 	Verifier Verifier
-	// ServerName is sent as SNI when set and is passed to Verifier.
-	ServerName string
+	// SendServerName is the SNI sent to server over wire when non-empty to aid the server in selecting certificates. IP addresses forbidden per RFC 6066 §3.
+	SendServerName string
+	// ExpectName is the name [Verifier] checks the server's leaf against. Never sent over wire. Required when peer is a server.
+	ExpectName string
 	// ALPN is the one protocol offered. The server must select it.
 	ALPN string
 	// MaxRecord bounds received record plaintext, [tlsraw.MaxPlaintext] if zero. RFC 8449 record_size_limit
@@ -41,15 +70,21 @@ type Config struct {
 	MaxRecord int
 }
 
-func (cfg *Config) validate() error {
+func (cfg *Config) validate(peerIsServer bool) error {
 	if cfg.Entropy == nil || cfg.Verifier == nil {
 		return lneto.ErrInvalidConfig
 	} else if len(cfg.Schemes) == 0 || len(cfg.Schemes) > maxOfferedScheme {
 		return lneto.ErrInvalidConfig
-	} else if len(cfg.ALPN) > 255 || len(cfg.ServerName) > 255 {
+	} else if len(cfg.ALPN) > 255 || len(cfg.ExpectName) > 255 || len(cfg.SendServerName) > 255 {
 		return lneto.ErrInvalidConfig
 	} else if cfg.MaxRecord < 0 || cfg.MaxRecord > tlsraw.MaxPlaintext || (cfg.MaxRecord > 0 && cfg.MaxRecord < 512) {
 		return lneto.ErrInvalidConfig
+	} else if peerIsServer && cfg.ExpectName == "" {
+		return lneto.ErrInvalidConfig
+	} else if cfg.SendServerName != "" && cfg.SendServerName[len(cfg.SendServerName)-1] == '.' {
+		return lneto.ErrInvalidConfig // RFC 6066 forbids SNI ending in dot.
+	} else if _, err := netip.ParseAddr(cfg.SendServerName); err == nil {
+		return lneto.ErrInvalidConfig // RFC 6066 3: HostName is never an IP literal.
 	}
 	return nil
 }
@@ -66,7 +101,7 @@ func (cfg *Config) maxRecord() int {
 // A single ConnResources struct must not be shared when configuring different active connections.
 // Instances may be shared between entries of the same ConnResources since only one Suite and one
 // KeyExchange are selected per connection, i.e: two SHA-256 Suites may share Hash instances.
-// Instances need not be comparable: a Suite's pairs are checked distinct by use, Exchangers are trusted.
+// Instances need not be comparable: a Suite's pairs are checked distinct and alike by use, Exchangers are trusted.
 type ConnResources struct {
 	// Suites in preference order. Required [1..8].
 	Suites []Suite
@@ -74,12 +109,6 @@ type ConnResources struct {
 	// Required [1..4] with distinct IDs and Exchanger instances, since all are keyed at once.
 	// Each share is a key generation per handshake, slow for P-256 on MCUs: offer one group when the server's is known.
 	KeyExchanges []KeyExchange
-	// ReadBuf is the ring received records are framed and decrypted in.
-	// Required [>= tlsraw.SizeHeaderRecord+MaxRecord+256], the largest record a server may send.
-	ReadBuf []byte
-	// WriteBuf holds sealed records until they are written. It must fit the
-	// ClientHello and the client Certificate flight. Required [>= 512].
-	WriteBuf []byte
 	// HandshakeBuf is split in two halves: one reassembles handshake messages,
 	// the other keeps the peer Certificate until CertificateVerify. It is
 	// wiped after the handshake. Required [>= 1024]; each half must fit the whole
@@ -106,37 +135,41 @@ func (s *Suite) aeadSeal() AEADCipher      { return s.AEAD[1] }
 func (s *Suite) hashTranscript() hash.Hash { return s.Hash[0] }
 func (s *Suite) hashMAC() hash.Hash        { return s.Hash[1] }
 
-// distinct reports whether Hash pairs and AEAD pairs are distinct instances.
+// distinct reports whether Hash pairs and AEAD pairs are distinct instances of one algorithm.
+// Instance 1 must output what instance 0 did after instance 0 moved on: an alias would have moved too.
 func (s *Suite) distinct(scratch []byte) bool {
 	h0, h1 := s.Hash[0], s.Hash[1]
 	h0.Reset()
 	h1.Reset()
-	before := h1.Sum(scratch[:0])
-	h0.Write(before[:1])
-	after := h1.Sum(scratch[len(before):len(before)])
+	want := h0.Sum(scratch[:0])
+	h0.Write(want[:1])
+	got := h1.Sum(scratch[len(want):len(want)])
 	h0.Reset()
-	if !internal.BytesEqual(before, after) {
+	if !internal.BytesEqual(want, got) {
 		return false
 	}
 	a0, a1 := s.AEAD[0], s.AEAD[1]
-	if a0.NonceSize() != 12 {
+	if a0.NonceSize() != 12 || a1.NonceSize() != 12 {
 		return false // RFC 8446 5.3: every TLS 1.3 AEAD takes 12 byte nonces.
 	}
 	key, nonce := scratch[:s.KeyLen], scratch[s.KeyLen:s.KeyLen+12]
 	clear(scratch[:s.KeyLen+12])
 	tags := scratch[s.KeyLen+12 : s.KeyLen+12]
-	if a0.Rekey(key) != nil {
-		return false // KeyLen disagrees with the AEAD.
-	}
-	before = a0.Seal(tags, nonce, nil, nil)
-	key[0] = 1
 	err := a1.Rekey(key)
 	if err == nil {
-		after = a0.Seal(tags[len(before):len(before)], nonce, nil, nil)
+		err = a0.Rekey(key) // Fails if KeyLen disagrees with the AEAD.
+	}
+	if err == nil {
+		want = a0.Seal(tags, nonce, nil, nil)
+		key[0] = 1
+		err = a0.Rekey(key)
+	}
+	if err == nil {
+		got = a1.Seal(tags[len(want):len(want)], nonce, nil, nil)
 	}
 	a0.Zeroize()
 	a1.Zeroize()
-	return err == nil && slices.Equal(before, after)
+	return err == nil && slices.Equal(want, got)
 }
 
 // KeyExchange is a key share group, RFC 8446 4.2.8.
@@ -149,12 +182,11 @@ type KeyExchange struct {
 }
 
 // validate checks res can hold a connection receiving records of up to maxRecord plaintext.
-func (res *ConnResources) validate(maxRecord int) error {
+func (res *ConnResources) validate() error {
 	if len(res.Suites) == 0 || len(res.Suites) > maxSuites ||
 		len(res.KeyExchanges) == 0 || len(res.KeyExchanges) > maxKeyExchanges {
 		return lneto.ErrInvalidConfig
-	} else if len(res.ReadBuf) < tlsraw.SizeHeaderRecord+maxRecord+recordSlack ||
-		len(res.WriteBuf) < minWriteBuf || len(res.HandshakeBuf) < minHandshakeBuf {
+	} else if len(res.HandshakeBuf) < minHandshakeBuf {
 		return lneto.ErrInvalidConfig
 	}
 	for i := range res.Suites {
@@ -191,45 +223,45 @@ func (res *ConnResources) validate(maxRecord int) error {
 }
 
 // selectSuite negotiates the Suite with id. It fails if one was already negotiated.
-func (res *ConnResources) selectSuite(id uint16) (*Suite, error) {
+func (res *ConnResources) selectSuite(id uint16) *Suite {
 	if res.suite != 0 {
-		return nil, lneto.ErrBadState
+		panic("tlsauto: suite selected before reset")
 	}
 	for i := range res.Suites {
 		if res.Suites[i].ID == id {
 			res.suite = uint8(i + 1)
-			return &res.Suites[i], nil
+			return &res.Suites[i]
 		}
 	}
-	return nil, tlsraw.AlertIllegalParameter
+	return nil
 }
 
 // selectKeyExchange negotiates the KeyExchange with id. It fails if one was already negotiated.
-func (res *ConnResources) selectKeyExchange(id uint16) (*KeyExchange, error) {
+func (res *ConnResources) selectKeyExchange(id uint16) *KeyExchange {
 	if res.kex != 0 {
-		return nil, lneto.ErrBadState
+		panic("tlsauto: kex selected before reset")
 	}
 	for i := range res.KeyExchanges {
 		if res.KeyExchanges[i].ID == id {
 			res.kex = uint8(i + 1)
-			return &res.KeyExchanges[i], nil
+			return &res.KeyExchanges[i]
 		}
 	}
-	return nil, tlsraw.AlertIllegalParameter
+	return nil
 }
 
-// selectedSuite returns the negotiated Suite or nil.
+// selectedSuite returns the negotiated Suite. Panics if suite not yet selected.
 func (res *ConnResources) selectedSuite() *Suite {
 	if res.suite == 0 {
-		return nil
+		panic("tlsauto: queried unselected suit")
 	}
 	return &res.Suites[res.suite-1]
 }
 
-// selectedKeyExchange returns the negotiated KeyExchange or nil.
+// selectedKeyExchange returns the negotiated KeyExchange. Panics if suite not yet selected.
 func (res *ConnResources) selectedKeyExchange() *KeyExchange {
 	if res.kex == 0 {
-		return nil
+		panic("tlsauto: queried unselected kex")
 	}
 	return &res.KeyExchanges[res.kex-1]
 }
@@ -242,7 +274,7 @@ func (res *ConnResources) zeroizeExchangers() {
 }
 
 // zeroize wipes every instance, not only the negotiated ones, and forgets the negotiation.
-// Buffers are left to the caller: WriteBuf may hold an alert yet to be sent.
+// HandshakeBuf is left to the handshake, which wipes it by halves.
 func (res *ConnResources) zeroize() {
 	res.zeroizeExchangers()
 	for i := range res.Suites {

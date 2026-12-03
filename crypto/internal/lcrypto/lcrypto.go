@@ -116,7 +116,7 @@ type Verifier interface {
 	//  - scheme is peer's [Credential.Scheme] of CertificateVerify. VerifyPeer checks if it suits the leaf's key type.
 	//  - peerIsServer=true signals chainView is server(peer) so leaf must allow serverAuth.
 	//    peerIsServer=false when chainView is client presenting a certificate for mutual TLS (clientAuth).
-	//  - expectName is expected DNS name or IP literal (i.e:"10.0.0.1") configured before connection when peerIsServer=true.
+	//  - expectName is expected DNS name or IP literal (i.e:"10.0.0.1") configured before connection and never empty when peerIsServer=true.
 	//	- msg is RFC 8446 4.4.3 content: [64B pfx, context string, 0x00, handshake transcript hash]
 	//  - sig is remote peer's [Credential.Sign]. Treat as adversarial.
 	// Do not retain or modify slices.
