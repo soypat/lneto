@@ -263,7 +263,20 @@ func TestHandshakeCommonConfigure(t *testing.T) {
 		{name: "SendServerName too long", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, _ *res) { cfg.SendServerName = string(make([]byte, 256)) }},
 		{name: "SendServerName IPv4", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, _ *res) { cfg.SendServerName = "10.0.0.1" }},
 		{name: "SendServerName IPv6", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, _ *res) { cfg.SendServerName = "fe80::1" }},
+		{name: "SendServerName IPv6 zone", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, _ *res) { cfg.SendServerName = "fe80::1%eth0" }},
 		{name: "SendServerName empty", mutate: func(cfg *Config, _ *res) { cfg.SendServerName = "" }},
+		// RFC 6066 3: a DNS host name. A Verifier on crypto/x509 reads "[::1]" as an address, so it is never sent as one.
+		{name: "SendServerName bracketed IPv6", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, _ *res) { cfg.SendServerName = "[::1]" }},
+		{name: "SendServerName trailing dot", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, _ *res) { cfg.SendServerName = "server.test." }},
+		{name: "SendServerName leading dot", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, _ *res) { cfg.SendServerName = ".test" }},
+		{name: "SendServerName empty label", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, _ *res) { cfg.SendServerName = "a..test" }},
+		{name: "SendServerName space", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, _ *res) { cfg.SendServerName = "server test" }},
+		{name: "SendServerName numeric last label", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, _ *res) { cfg.SendServerName = "host.123" }},
+		{name: "SendServerName label too long", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, _ *res) {
+			cfg.SendServerName = string(bytes.Repeat([]byte{'a'}, 64)) + ".test"
+		}},
+		{name: "SendServerName label at limit", mutate: func(cfg *Config, _ *res) { cfg.SendServerName = string(bytes.Repeat([]byte{'a'}, 63)) + ".test" }},
+		{name: "SendServerName underscore and hyphen", mutate: func(cfg *Config, _ *res) { cfg.SendServerName = "my_service-1.test" }},
 		{name: "ExpectName empty", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, _ *res) { cfg.ExpectName = "" }},
 		{name: "ExpectName too long", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, _ *res) { cfg.ExpectName = string(make([]byte, 256)) }},
 		{name: "ExpectName IP without SNI", mutate: func(cfg *Config, _ *res) { cfg.SendServerName, cfg.ExpectName = "", "10.0.0.1" }},
@@ -288,6 +301,18 @@ func TestHandshakeCommonConfigure(t *testing.T) {
 				t.Errorf("want error %v, got %v", test.wantErr, err)
 			}
 		})
+	}
+}
+
+// TestConfigValidateAllocs checks validate runs heap free on a client Config that sends SNI.
+func TestConfigValidateAllocs(t *testing.T) {
+	cfg := testConfig(nil)
+	var err error
+	allocs := testing.AllocsPerRun(10, func() { err = cfg.validate(true) })
+	if err != nil {
+		t.Fatal(err)
+	} else if allocs != 0 {
+		t.Errorf("validate allocates %v times, want 0", allocs)
 	}
 }
 

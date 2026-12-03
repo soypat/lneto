@@ -320,6 +320,7 @@ func (hs *clientHandshake) encodeHello(e *tlsraw.Encoder) (tlsraw.AlertDescripti
 
 // readServerHello checks the ServerHello selects TLS 1.3 with a suite and group this client
 // offered, RFC 8446 4.1.3, and installs the handshake traffic keys of both directions.
+// The version is decided first: an older hello is protocol_version, whatever else it holds.
 // The ClientHello copy in certBuf goes to the transcript first; certBuf is free after.
 func (hs *clientHandshake) readServerHello(rk *recordKeys, msg []byte) (tlsraw.AlertDescription, AlertSide) {
 	c := &hs.common
@@ -329,13 +330,8 @@ func (hs *clientHandshake) readServerHello(rk *recordKeys, msg []byte) (tlsraw.A
 		return tlsraw.AlertDecodeError, SideSent
 	} else if binary.BigEndian.Uint16(body) != tlsraw.VersionTLS12 {
 		return tlsraw.AlertProtocolVersion, SideSent // legacy_version.
-	} else if *sh.Random() == helloRetryRandom {
-		return c.fault(errHelloRetry, tlsraw.AlertHandshakeFailure)
-	} else if len(sh.SessionID()) != 0 || sh.Compression() != 0 {
-		return tlsraw.AlertIllegalParameter, SideSent // Echo of an empty legacy_session_id; null compression.
 	}
-	var version, group uint16
-	var share []byte
+	var version uint16
 	var seen extSeen
 	var vld lneto.Validator
 	for exts := sh.Extensions(); len(exts) > 0; {
@@ -346,10 +342,26 @@ func (hs *clientHandshake) readServerHello(rk *recordKeys, msg []byte) (tlsraw.A
 		exts = exts[len(ef.RawData()):]
 		if alert, side := checkExt(ef, &vld, true, &seen); side != SideOK {
 			return alert, side
+		} else if ef.Type() == tlsraw.ExtSupportedVersions {
+			version = binary.BigEndian.Uint16(ef.Data())
 		}
+	}
+	if version == 0 {
+		return tlsraw.AlertProtocolVersion, SideSent // RFC 8446 D.1: a TLS 1.2 or older ServerHello.
+	} else if version != tlsraw.VersionTLS13 {
+		return tlsraw.AlertIllegalParameter, SideSent // RFC 8446 4.2.1: a version not offered.
+	} else if *sh.Random() == helloRetryRandom {
+		return c.fault(errHelloRetry, tlsraw.AlertHandshakeFailure)
+	} else if len(sh.SessionID()) != 0 || sh.Compression() != 0 {
+		return tlsraw.AlertIllegalParameter, SideSent // Echo of an empty legacy_session_id; null compression.
+	}
+	var group uint16
+	var share []byte
+	for exts := sh.Extensions(); len(exts) > 0; { // Frames checked above.
+		ef, _ := tlsraw.NewExtensionFrame(exts)
+		exts = exts[len(ef.RawData()):]
 		switch ef.Type() {
 		case tlsraw.ExtSupportedVersions:
-			version = binary.BigEndian.Uint16(ef.Data())
 		case tlsraw.ExtKeyShare:
 			g, key, _, err := tlsraw.NextKeyShare(ef.Data(), true)
 			if err != nil || key == nil {
@@ -360,11 +372,7 @@ func (hs *clientHandshake) readServerHello(rk *recordKeys, msg []byte) (tlsraw.A
 			return tlsraw.AlertUnsupportedExtension, SideSent // RFC 8446 4.2: no other extension was offered for a ServerHello.
 		}
 	}
-	if version == 0 {
-		return tlsraw.AlertProtocolVersion, SideSent // A TLS 1.2 or older ServerHello.
-	} else if version != tlsraw.VersionTLS13 {
-		return tlsraw.AlertIllegalParameter, SideSent // RFC 8446 4.2.1: a version not offered.
-	} else if share == nil {
+	if share == nil {
 		return tlsraw.AlertMissingExtension, SideSent
 	}
 	if alert, side := c.useSuite(uint16(sh.CipherSuite())); side != SideOK {

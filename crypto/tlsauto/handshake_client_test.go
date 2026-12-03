@@ -30,6 +30,7 @@ type clientTest struct {
 	saySuite     uint16                                // Suite the ServerHello claims; 0 tells the truth.
 	sayGroup     uint16                                // Group of the ServerHello key share; 0 tells the truth.
 	hrr          bool                                  // ServerHello carries the HelloRetryRequest random.
+	sid          []byte                                // legacy_session_id_echo of the ServerHello; nil echoes the client's empty one.
 	alpn         string                                // Protocol the server selects in EncryptedExtensions; "" for none.
 	certReq      bool                                  // Server sends a CertificateRequest.
 	crCtx        []byte                                // certificate_request_context of the CertificateRequest.
@@ -90,6 +91,14 @@ func TestClientHandshake(t *testing.T) {
 		// RFC 8446 4.2.1: a version the client did not offer.
 		{name: "TLS 1.2 selected", drop: []tlsraw.ExtensionType{tlsraw.ExtSupportedVersions}, extraIn: sh, extra: rawExt(tlsraw.ExtSupportedVersions, 3, 3),
 			wantErr: tlsraw.AlertIllegalParameter},
+		// RFC 8446 4.1.3, D.1: without supported_versions the hello is TLS 1.2 or older, judged before anything 1.3 asks of it.
+		{name: "TLS 1.2 empty extensions", drop: []tlsraw.ExtensionType{tlsraw.ExtSupportedVersions, tlsraw.ExtKeyShare},
+			wantErr: tlsraw.AlertProtocolVersion},
+		{name: "TLS 1.2 extension", drop: []tlsraw.ExtensionType{tlsraw.ExtSupportedVersions}, extraIn: sh,
+			extra: rawExt(tlsraw.ExtRenegotiationInfo, 0), wantErr: tlsraw.AlertProtocolVersion},
+		{name: "TLS 1.2 session id", drop: []tlsraw.ExtensionType{tlsraw.ExtSupportedVersions}, sid: make([]byte, 32),
+			wantErr: tlsraw.AlertProtocolVersion},
+		{name: "session id echo", sid: make([]byte, 32), wantErr: tlsraw.AlertIllegalParameter}, // RFC 8446 4.1.3: the client sent none.
 		{name: "no key_share", drop: []tlsraw.ExtensionType{tlsraw.ExtKeyShare}, wantErr: tlsraw.AlertMissingExtension},
 		{name: "unoffered extension", extraIn: sh, extra: rawExt(tlsraw.ExtPreSharedKey, 0, 0), wantErr: tlsraw.AlertUnsupportedExtension},
 		{name: "duplicate extension", extraIn: sh, extra: rawExt(tlsraw.ExtSupportedVersions, 3, 4), wantErr: tlsraw.AlertIllegalParameter},
@@ -305,7 +314,8 @@ func (s *testServer) hello(clientHello, buf []byte) (serverHello []byte, err err
 	} else {
 		rand.Read(random)
 	}
-	e.Uint8(0) // Echo of the client's empty legacy_session_id.
+	e.Uint8(uint8(len(test.sid))) // legacy_session_id_echo.
+	e.Bytes(test.sid)
 	e.Uint16(cmp.Or(test.saySuite, suite))
 	e.Uint8(0) // legacy_compression_method.
 	exts := e.Open(2)
@@ -624,7 +634,8 @@ func TestClientHello(t *testing.T) {
 	errEntropy := errors.New("test: no entropy")
 	// big makes a hello of about 700 bytes.
 	big := func(cfg *Config) {
-		cfg.SendServerName = strings.Repeat("a", 255)
+		label := strings.Repeat("a", 63)
+		cfg.SendServerName = label + "." + label + "." + label + "." + label // 255 bytes, each label at its limit.
 		cfg.ALPN = strings.Repeat("b", 255)
 		cfg.Schemes = make([]uint16, maxOfferedScheme)
 		for i := range cfg.Schemes {
