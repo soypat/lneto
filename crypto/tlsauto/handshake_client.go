@@ -13,14 +13,15 @@ import (
 // group it holds, so none it could send would do: the cause behind handshake_failure.
 var errHelloRetry = errors.New("tlsauto: HelloRetryRequest not supported")
 
-// clientState is a clientHandshake's progress, declared in handshake order: handle and running
-// compare ranges. A failed step moves to clientFailed; a step called out of state does not move.
+// clientState is a clientHandshake's progress, declared in handshake order: waiting and running
+// compare ranges. A failed step moves to clientFailed; a step called out of state panics.
 type clientState uint8
 
 const (
 	// Zero value. configure next.
 	clientUnconfigured clientState = iota // unconfigured
-	clientFailed                          // failed
+	// Handshake wiped, record keys kept to seal the alert. Only reset leaves.
+	clientFailed // failed
 	// Configured, instances zeroed. writeHello next.
 	clientReady // ready
 
@@ -35,7 +36,7 @@ const (
 	// Server Finished verified. writeFlight next.
 	clientWantFlight // want flight
 
-	// Handshake wiped, only reset leaves. Done keeps record keys for application data, failed to seal the alert.
+	// Handshake wiped, record keys kept for application data. Only reset leaves.
 	clientDone // done
 )
 
@@ -83,15 +84,15 @@ func (hs *clientHandshake) mustState(lo, hi clientState) {
 	}
 }
 
-// fail wipes the handshake and leaves hs failed until reset, returning alert and side as given.
-// Record keys stay to seal the alert. side must be a failure's: SideOK panics.
+// fail wipes the handshake and leaves hs failed until reset.
+// Record keys stay to seal the alert, localErr for the handler to read.
 func (hs *clientHandshake) fail() {
 	hs.common.wipeHandshake()
 	hs.helloLen = 0
 	hs.state = clientFailed
 }
 
-func (hs *clientHandshake) Failed() bool { return hs.state == clientFailed }
+func (hs *clientHandshake) failed() bool { return hs.state == clientFailed }
 
 // writeHello appends the ClientHello record to e: one key share per KeyExchange, all keyed now.
 // Valid ready.
@@ -107,10 +108,11 @@ func (hs *clientHandshake) writeHello(e *tlsraw.Encoder) (tlsraw.AlertDescriptio
 
 // handle consumes one whole handshake message, header included. pending reports more handshake
 // bytes buffered behind it, which RFC 8446 5.1 forbids at the ServerHello and Finished key changes.
-// Valid while waiting on the server.
+// Valid while waiting: the handler checks waiting first, peer input reaches here.
 func (hs *clientHandshake) handle(rk *recordKeys, msg []byte, pending bool) (alert tlsraw.AlertDescription, side AlertSide) {
-	hs.mustState(clientWaitServerHello, clientWaitFinished)
-	if len(msg) < tlsraw.SizeHeaderHandshake {
+	if !hs.waiting() {
+		panic("tlsauto: client called handle while not waiting")
+	} else if len(msg) < tlsraw.SizeHeaderHandshake {
 		hs.fail()
 		return tlsraw.AlertDecodeError, SideSent // The handler passes whole messages; refuse rather than index past.
 	}
@@ -207,6 +209,11 @@ func (hs *clientHandshake) configured() bool { return hs.state != clientUnconfig
 
 // ready reports writeHello is next.
 func (hs *clientHandshake) ready() bool { return hs.state == clientReady }
+
+// waiting reports handle is next: hs waits on a server message.
+func (hs *clientHandshake) waiting() bool {
+	return hs.state >= clientWaitServerHello && hs.state <= clientWaitFinished
+}
 
 // running reports the hello is written and the handshake not over: hs waits on the server or owes its flight.
 func (hs *clientHandshake) running() bool {

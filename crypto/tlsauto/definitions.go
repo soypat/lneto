@@ -87,8 +87,10 @@ func (cfg *Config) validate(peerIsServer bool) error {
 		return lneto.ErrInvalidConfig
 	} else if cfg.MaxRecord < 0 || cfg.MaxRecord > tlsraw.MaxPlaintext || (cfg.MaxRecord > 0 && cfg.MaxRecord < 512) {
 		return lneto.ErrInvalidConfig
-	} else if peerIsServer && cfg.ExpectName == "" {
+	} else if peerIsServer != (len(cfg.ExpectName) > 0) {
 		return lneto.ErrInvalidConfig
+	} else if !peerIsServer && cfg.SendServerName != "" {
+		return lneto.ErrInvalidConfig // A server sends no SNI.
 	} else if cfg.SendServerName != "" && cfg.SendServerName[len(cfg.SendServerName)-1] == '.' {
 		return lneto.ErrInvalidConfig // RFC 6066 3: HostName has no trailing dot.
 	} else if _, err := netip.ParseAddr(cfg.SendServerName); err == nil {
