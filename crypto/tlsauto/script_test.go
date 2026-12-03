@@ -606,6 +606,28 @@ func TestConfigure(t *testing.T) {
 	}
 }
 
+func TestConfigureReusesExchangers(t *testing.T) {
+	p := newPKI(t)
+	cfg := p.clientConfig(t)
+	var c Conn
+	if err := c.Configure(cfg); err != nil {
+		t.Fatal(err)
+	}
+	first := c.exch[0]
+	cfg.ServerName = "other"
+	if err := c.Configure(cfg); err != nil {
+		t.Fatal(err)
+	} else if c.exch[0] != first {
+		t.Fatal("same groups got new Exchangers")
+	}
+	cfg.KeyExchanges = cfg.KeyExchanges[1:]
+	if err := c.Configure(cfg); err != nil {
+		t.Fatal(err)
+	} else if len(c.exch) != 1 || c.exch[0] == first {
+		t.Fatal("changed groups kept the old Exchangers")
+	}
+}
+
 func TestClientHelloErrors(t *testing.T) {
 	p := newPKI(t)
 	x := x25519()

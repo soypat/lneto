@@ -31,7 +31,9 @@ type KeyExchange struct {
 	ClientShareLen int
 	ServerShareLen int
 	SharedLen      int
-	NewExchanger   func() lcrypto.Exchanger
+	// NewExchanger is called by Configure only when the KeyExchange IDs differ
+	// from the previous Config, so a Conn keeps its Exchangers between connections.
+	NewExchanger func() lcrypto.Exchanger
 }
 
 // DefaultSchemes are the signature schemes offered when Config.Schemes is empty.

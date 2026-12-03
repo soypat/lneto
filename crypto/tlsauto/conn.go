@@ -43,7 +43,7 @@ const (
 	sizeWriteBuf     = 2048
 	maxWritePlain    = sizeWriteBuf - tlsraw.SizeHeaderRecord - 1 - tlsraw.SizeAEADTag
 	maxPeerCerts     = 8
-	maxShared        = 32
+	maxShared        = 80 // SecP384r1MLKEM1024, the largest group of RFC 10024 4.3.
 	maxHashSize      = 48
 	maxKeyLen        = 32
 	maxOfferedScheme = 32
@@ -151,11 +151,17 @@ func (c *Conn) Configure(cfg Config) error {
 		cfg.Schemes = DefaultSchemes
 	}
 	c.Zeroize()
+	reuse := len(c.exch) == len(cfg.KeyExchanges)
+	for i := 0; reuse && i < len(cfg.KeyExchanges); i++ {
+		reuse = c.cfg.KeyExchanges[i].ID == cfg.KeyExchanges[i].ID
+	}
 	c.cfg = cfg
 	c.serverName = []byte(cfg.ServerName)
-	c.exch = c.exch[:0]
-	for _, g := range cfg.KeyExchanges {
-		c.exch = append(c.exch, g.NewExchanger())
+	if !reuse {
+		c.exch = c.exch[:0]
+		for _, g := range cfg.KeyExchanges {
+			c.exch = append(c.exch, g.NewExchanger())
+		}
 	}
 	c.suite, c.aeadIn, c.aeadOut, c.transcript, c.mac = nil, nil, nil, nil, nil
 	return nil
