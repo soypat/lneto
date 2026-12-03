@@ -14,17 +14,23 @@ import (
 
 //go:generate stringer -type=AlertSide -linecomment -output stringers.go .
 
-// AlertSide tells who sent the alert behind a failure, see [HandlerClient.ErrReason].
-// Any side but SideOK is a failure.
+// AlertSide tells who sent the alert behind a failure. Any side but SideOK is a failure.
+// It goes beside the alert because the zero alert, close_notify, is an alert too.
 type AlertSide uint8
 
 const (
-	SideOK       AlertSide = iota // ok
-	SideSent                      // alert sent
-	SideReceived                  // alert received from peer
-	SideLocal                     // alert due to local environment
+	// SideOK is no failure; the alert is meaningless.
+	SideOK AlertSide = iota // ok
+	// SideSent is a failure this side sent the alert for. A local error, i.e. a Credential's, may be its cause.
+	SideSent // alert sent
+	// SideReceived is a failure the peer sent the alert for.
+	SideReceived // alert received from peer
+	// SideUnsent is a failure no alert could be sent for, i.e. a broken transport: the peer was never told.
+	// It always carries a local error.
+	SideUnsent // alert unsent
 )
 
+// error returns local when set, else alert, and nil for SideOK. A local error without failure panics.
 func (side AlertSide) error(alert tlsraw.AlertDescription, local error) error {
 	if side == SideOK {
 		if local != nil {
@@ -222,7 +228,8 @@ func (res *ConnResources) validate() error {
 	return nil
 }
 
-// selectSuite negotiates the Suite with id. It fails if one was already negotiated.
+// selectSuite negotiates the Suite with id, nil if res holds none.
+// It panics if one was already negotiated: a handshake selects once per reset.
 func (res *ConnResources) selectSuite(id uint16) *Suite {
 	if res.suite != 0 {
 		panic("tlsauto: suite selected before reset")
@@ -236,7 +243,8 @@ func (res *ConnResources) selectSuite(id uint16) *Suite {
 	return nil
 }
 
-// selectKeyExchange negotiates the KeyExchange with id. It fails if one was already negotiated.
+// selectKeyExchange negotiates the KeyExchange with id, nil if res holds none.
+// It panics if one was already negotiated: a handshake selects once per reset.
 func (res *ConnResources) selectKeyExchange(id uint16) *KeyExchange {
 	if res.kex != 0 {
 		panic("tlsauto: kex selected before reset")
@@ -258,7 +266,7 @@ func (res *ConnResources) selectedSuite() *Suite {
 	return &res.Suites[res.suite-1]
 }
 
-// selectedKeyExchange returns the negotiated KeyExchange. Panics if suite not yet selected.
+// selectedKeyExchange returns the negotiated KeyExchange. Panics if key exchange not yet selected.
 func (res *ConnResources) selectedKeyExchange() *KeyExchange {
 	if res.kex == 0 {
 		panic("tlsauto: queried unselected kex")
