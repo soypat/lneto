@@ -48,8 +48,9 @@ type handshakeTest struct {
 	clientCred   bool                 // Client holds a credential; else it sends an empty Certificate.
 	tamper       tlsraw.HandshakeType // Its sender flips one byte of this message; 0 for none.
 	tamperBy     side
-	tamperAt     int   // Body offset of the flipped byte, from the end when negative.
-	wantErr      error // First error of the handshake, nil for a full handshake.
+	tamperAt     int           // Body offset of the flipped byte, from the end when negative.
+	clientCfg    func(*Config) // Mutates the client's testConfig; nil keeps it.
+	wantErr      error         // First error of the handshake, nil for a full handshake.
 }
 
 // TestHandshakeCommon runs handshakeCommon as client and as server against each other,
@@ -84,18 +85,25 @@ func TestHandshakeCommon(t *testing.T) {
 		{name: "client Finished", tamper: finished, tamperBy: byClient, tamperAt: -1, wantErr: tlsraw.AlertDecryptError},
 		{name: "client leaf", mutual: true, clientCred: true, tamper: cert, tamperBy: byClient, tamperAt: -3, wantErr: errBadSig},
 		{name: "client signature", mutual: true, clientCred: true, tamper: cv, tamperBy: byClient, tamperAt: -1, wantErr: errBadSig},
+		// Verifier checks ExpectName, never SNI.
+		{name: "SNI omitted", clientCfg: func(cfg *Config) { cfg.SendServerName = "" }},
+		{name: "SNI differs from ExpectName", clientCfg: func(cfg *Config) { cfg.SendServerName = "alias.test" }},
+		{name: "ExpectName differs from leaf", clientCfg: func(cfg *Config) { cfg.ExpectName = "other.test" }, wantErr: errBadSig},
 	}
 	cres, sres := testResources(), testResources()
-	ccfg, scfg := testConfig(nil), testConfig(newTestCred(t, 's'))
+	baseCfg, scfg := testConfig(nil), testConfig(newTestCred(t, 's'))
 	clientCred := newTestCred(t, 'c')
 	var client, server handshakeCommon
 	var crk, srk recordKeys
 	buf := make([]byte, 4096)
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			ccfg.Credential = nil
+			ccfg := baseCfg
 			if test.clientCred {
 				ccfg.Credential = clientCred
+			}
+			if test.clientCfg != nil {
+				test.clientCfg(&ccfg)
 			}
 			if err := client.configure(&ccfg, cres, true); err != nil {
 				t.Fatal("client configure:", err)
@@ -180,10 +188,6 @@ func TestHandshakeCommonConfigure(t *testing.T) {
 		wantErr error
 	}{
 		{name: "baseline"},
-		{name: "MaxRecord fits small ReadBuf", mutate: func(cfg *Config, r *res) {
-			cfg.MaxRecord = 1024
-			r.ReadBuf = r.ReadBuf[:tlsraw.SizeHeaderRecord+1024+recordSlack]
-		}},
 		// Suites.
 		{name: "AEAD aliased", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) { r.Suites[0].AEAD[1] = r.Suites[0].AEAD[0] }},
 		{name: "Hash aliased", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) { r.Suites[0].Hash[1] = r.Suites[0].Hash[0] }},
@@ -210,6 +214,11 @@ func TestHandshakeCommonConfigure(t *testing.T) {
 		{name: "nil Hash", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) { r.Suites[0].Hash[0] = nil }},
 		{name: "Hash too large", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) { r.Suites[0].Hash = [2]hash.Hash{sha512.New(), sha512.New()} }},
 		{name: "Hash sizes differ", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) { r.Suites[0].Hash[1] = sha512.New384() }},
+		// Pairs alike in size but not in algorithm would fail only once the ServerHello picks their suite.
+		{name: "Hash block sizes differ", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) { r.Suites[0].Hash[1] = sha512.New512_256() }},
+		{name: "Hash algorithms differ", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) { r.Suites[0].Hash[1] = newSaltedHash() }},
+		{name: "AEAD algorithms differ", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) { r.Suites[1].AEAD[1] = &skewedGCM{nonce: 12} }},
+		{name: "AEAD nonce sizes differ", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) { r.Suites[0].AEAD[1] = &skewedGCM{nonce: 24} }},
 		{name: "KeyLen zero", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) { r.Suites[0].KeyLen = 0 }},
 		{name: "KeyLen too long", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) { r.Suites[1].KeyLen = maxKeyLen + 1 }},
 		{name: "KeyLen rejected by AEAD", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) { r.Suites[0].KeyLen = 20 }},
@@ -238,12 +247,6 @@ func TestHandshakeCommonConfigure(t *testing.T) {
 		{name: "ServerShareLen zero", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) { r.KeyExchanges[0].ServerShareLen = 0 }},
 		{name: "no key exchanges", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) { r.KeyExchanges = nil }},
 		// Buffers.
-		{name: "short ReadBuf", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) { r.ReadBuf = r.ReadBuf[:len(r.ReadBuf)-1] }},
-		{name: "short ReadBuf for MaxRecord", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, r *res) {
-			cfg.MaxRecord = 1024
-			r.ReadBuf = r.ReadBuf[:tlsraw.SizeHeaderRecord+1024+recordSlack-1]
-		}},
-		{name: "short WriteBuf", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) { r.WriteBuf = r.WriteBuf[:minWriteBuf-1] }},
 		{name: "short HandshakeBuf", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) { r.HandshakeBuf = r.HandshakeBuf[:minHandshakeBuf-1] }},
 		// Config.
 		{name: "nil Entropy", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, _ *res) { cfg.Entropy = nil }},
@@ -251,7 +254,13 @@ func TestHandshakeCommonConfigure(t *testing.T) {
 		{name: "no Schemes", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, _ *res) { cfg.Schemes = nil }},
 		{name: "too many Schemes", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, _ *res) { cfg.Schemes = make([]uint16, maxOfferedScheme+1) }},
 		{name: "ALPN too long", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, _ *res) { cfg.ALPN = string(make([]byte, 256)) }},
-		{name: "ServerName too long", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, _ *res) { cfg.ServerName = string(make([]byte, 256)) }},
+		{name: "SendServerName too long", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, _ *res) { cfg.SendServerName = string(make([]byte, 256)) }},
+		{name: "SendServerName IPv4", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, _ *res) { cfg.SendServerName = "10.0.0.1" }},
+		{name: "SendServerName IPv6", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, _ *res) { cfg.SendServerName = "fe80::1" }},
+		{name: "SendServerName empty", mutate: func(cfg *Config, _ *res) { cfg.SendServerName = "" }},
+		{name: "ExpectName empty", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, _ *res) { cfg.ExpectName = "" }},
+		{name: "ExpectName too long", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, _ *res) { cfg.ExpectName = string(make([]byte, 256)) }},
+		{name: "ExpectName IP without SNI", mutate: func(cfg *Config, _ *res) { cfg.SendServerName, cfg.ExpectName = "", "10.0.0.1" }},
 		{name: "MaxRecord negative", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, _ *res) { cfg.MaxRecord = -1 }},
 		{name: "MaxRecord too small", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, _ *res) { cfg.MaxRecord = 511 }},
 		{name: "MaxRecord too large", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, _ *res) { cfg.MaxRecord = tlsraw.MaxPlaintext + 1 }},
@@ -482,19 +491,18 @@ func testResources() ConnResources {
 		KeyExchanges: []KeyExchange{
 			{ID: groupX25519, ClientShareLen: 32, ServerShareLen: 32, SharedLen: 32, Exchanger: rfc8448.NewX25519()},
 		},
-		ReadBuf:      make([]byte, tlsraw.SizeHeaderRecord+tlsraw.MaxPlaintext+recordSlack),
-		WriteBuf:     make([]byte, minWriteBuf),
 		HandshakeBuf: make([]byte, 4096),
 	}
 }
 
 func testConfig(cred Credential) Config {
 	return Config{
-		Entropy:    rand.Read,
-		Schemes:    []uint16{schemeEd25519},
-		Credential: cred,
-		Verifier:   testVerifier{},
-		ServerName: testServerName,
+		Entropy:        rand.Read,
+		Schemes:        []uint16{schemeEd25519},
+		Credential:     cred,
+		Verifier:       testVerifier{},
+		SendServerName: testServerName,
+		ExpectName:     testServerName,
 	}
 }
 
@@ -593,4 +601,39 @@ func (g *testGCM) Rekey(key []byte) error {
 		g.aead, err = cipher.NewGCM(block)
 	}
 	return err
+}
+
+// skewedGCM is AES-GCM under the complement of its key with nonce byte nonces: shaped
+// like testGCM but another algorithm, as ChaCha20-Poly1305 is to AES-256-GCM.
+type skewedGCM struct {
+	testGCM
+	nonce int
+}
+
+func (g *skewedGCM) NonceSize() int { return g.nonce }
+
+func (g *skewedGCM) Rekey(key []byte) error {
+	var skewed [32]byte
+	for i := range key {
+		skewed[i] = ^key[i]
+	}
+	block, err := aes.NewCipher(skewed[:len(key)])
+	if err == nil {
+		g.aead, err = cipher.NewGCMWithNonceSize(block, g.nonce)
+	}
+	return err
+}
+
+// saltedHash is SHA-256 of 0x00 and the input: SHA-256's sizes but another algorithm, as BLAKE2s-256 is.
+type saltedHash struct{ hash.Hash }
+
+func newSaltedHash() hash.Hash {
+	h := saltedHash{Hash: sha256.New()}
+	h.Reset()
+	return h
+}
+
+func (h saltedHash) Reset() {
+	h.Hash.Reset()
+	h.Hash.Write([]byte{0})
 }
