@@ -2,13 +2,221 @@ package tlsraw
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/binary"
 	"errors"
+	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/soypat/lneto"
 	"github.com/soypat/lneto/crypto/internal/lcrypto"
 )
+
+// TestNextRecord frames every prefix of a stream of records: whole records come back as written,
+// the partial one reports its length once its header is in, and a length past MaxCiphertext fails.
+func TestNextRecord(t *testing.T) {
+	tests := []struct {
+		name    string
+		lens    []int // Content lengths of the records written back to back.
+		sayLen  int   // Length the last record's header claims; 0 tells the truth.
+		wantErr error // Of framing the last record once its header is in; nil for a stream that frames whole.
+	}{
+		{name: "empty record", lens: []int{0}},
+		{name: "several", lens: []int{1, 300, 0, 7}},
+		{name: "max", lens: []int{MaxCiphertext}},
+		{name: "past max", lens: []int{3, 10}, sayLen: MaxCiphertext + 1, wantErr: lneto.ErrInvalidLengthField},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var stream []byte
+			var ends []int
+			for i, l := range tt.lens {
+				say := l
+				if i == len(tt.lens)-1 && tt.sayLen != 0 {
+					say = tt.sayLen
+				}
+				rec := []byte{byte(ContentTypeHandshake) + byte(i), 3, 3, byte(say >> 8), byte(say)}
+				for j := range l {
+					rec = append(rec, byte(i+j))
+				}
+				stream = append(stream, rec...)
+				ends = append(ends, len(stream))
+			}
+			for cut := range len(stream) + 1 {
+				err := checkNextRecord(stream[:cut], stream, ends, tt.sayLen)
+				if err != tt.wantErr && (err != nil || cut == len(stream)) {
+					t.Fatalf("cut %d: want error %v, got %v", cut, tt.wantErr, err)
+				}
+			}
+		})
+	}
+}
+
+// checkNextRecord walks b, a prefix of stream whose records end at ends, with NextRecord. Records
+// whole in b must come back as stream holds them; the one cut short must report ErrTruncatedFrame,
+// with its length when its header is in b. It returns NextRecord's error for a record claiming
+// sayLen, or what NextRecord got wrong.
+func checkNextRecord(b, stream []byte, ends []int, sayLen int) error {
+	start := 0
+	for _, end := range ends {
+		ct, content, n, err := NextRecord(b[start:])
+		headerIn := len(b)-start >= SizeHeaderRecord
+		wantN := end - start
+		if sayLen != 0 && end == ends[len(ends)-1] {
+			wantN = SizeHeaderRecord + sayLen
+		}
+		switch {
+		case !headerIn:
+			if n != 0 || err != lneto.ErrTruncatedFrame {
+				return fmt.Errorf("headerless record: n=%d err=%v", n, err)
+			}
+			return nil
+		case n != wantN:
+			return fmt.Errorf("record at %d: n=%d, want %d", start, n, wantN)
+		case err == lneto.ErrInvalidLengthField:
+			return err
+		case len(b) < end:
+			if err != lneto.ErrTruncatedFrame {
+				return fmt.Errorf("record at %d cut at %d: err=%v", start, len(b), err)
+			}
+			return nil
+		case err != nil || ct != ContentType(stream[start]) || !bytes.Equal(content, stream[start+SizeHeaderRecord:end]) || cap(content) != len(content):
+			return fmt.Errorf("record at %d: ct=%v content of %d err=%v", start, ct, len(content), err)
+		}
+		start = end
+	}
+	return nil
+}
+
+// TestHandshakeReader feeds a stream of handshake messages to a HandshakeReader in chunks, as
+// record contents arrive: every message must come back whole and in order, with Pending
+// reporting the bytes fed after it, however chunks and messages straddle.
+func TestHandshakeReader(t *testing.T) {
+	tests := []struct {
+		name    string
+		bodies  []int // Body lengths of the messages written back to back.
+		chunk   int   // Bytes per Fill call, one record's content; 0 for the whole stream at once.
+		buf     int   // HandshakeReader buffer length.
+		wantErr error
+	}{
+		{name: "one message", bodies: []int{10}, buf: 64},
+		{name: "empty body", bodies: []int{0, 0}, buf: 64},
+		{name: "messages in one record", bodies: []int{2, 2, 2}, buf: 64},
+		{name: "byte at a time", bodies: []int{5, 0, 20}, chunk: 1, buf: 64},
+		{name: "chunks straddle messages", bodies: []int{7, 30, 2, 11}, chunk: 9, buf: 64},
+		// A record may carry more than the buffer holds: only each message must fit.
+		{name: "record past buffer", bodies: []int{40, 40, 40}, buf: 64},
+		{name: "message fills buffer", bodies: []int{60, 60}, chunk: 13, buf: 64},
+		{name: "message past buffer", bodies: []int{61}, buf: 64, wantErr: lneto.ErrBufferFull},
+		{name: "message past buffer after others", bodies: []int{3, 200}, chunk: 5, buf: 64, wantErr: lneto.ErrBufferFull},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var stream []byte
+			var ends []int
+			for i, l := range tt.bodies {
+				stream = append(stream, rawMessage(HandshakeType(i+1), l)...)
+				ends = append(ends, len(stream))
+			}
+			chunk := cmp.Or(tt.chunk, len(stream))
+			if err := runHandshakeReader(make([]byte, tt.buf), stream, ends, chunk); err != tt.wantErr {
+				t.Errorf("want error %v, got %v", tt.wantErr, err)
+			}
+		})
+	}
+}
+
+// runHandshakeReader fills a HandshakeReader over buf with stream, chunk bytes per record, and
+// drains messages after every Fill. stream's messages end at ends. It returns Next's error or
+// what the reader got wrong.
+func runHandshakeReader(buf, stream []byte, ends []int, chunk int) error {
+	var hr HandshakeReader
+	hr.Reset(buf)
+	fed, got := 0, 0
+	for rec := range slices.Chunk(stream, chunk) {
+		for len(rec) > 0 {
+			n := hr.Fill(rec)
+			rec = rec[n:]
+			fed += n
+			for {
+				msg, err := hr.Next()
+				if err != nil {
+					return err
+				} else if msg == nil {
+					break
+				}
+				start := 0
+				if got > 0 {
+					start = ends[got-1]
+				}
+				hr.Fill(nil) // msg stays valid until the next Next, whatever Fill does.
+				if !bytes.Equal(msg, stream[start:ends[got]]) || cap(msg) != len(msg) {
+					return fmt.Errorf("message %d: got % x", got, msg)
+				} else if hr.Pending() != (fed > ends[got]) {
+					return fmt.Errorf("message %d: Pending=%v with %d fed", got, hr.Pending(), fed)
+				}
+				got++
+			}
+			if n == 0 && len(rec) > 0 {
+				return fmt.Errorf("stuck at %d bytes fed", fed)
+			}
+		}
+	}
+	if got != len(ends) {
+		return fmt.Errorf("got %d messages, want %d", got, len(ends))
+	}
+	return nil
+}
+
+// TestHandshakeReaderDiscard drops messages of one type across chunks without a buffer, as a
+// client does with NewSessionTicket after the handshake; any other type must be reported.
+func TestHandshakeReaderDiscard(t *testing.T) {
+	const ticket, keyUpdate = HandshakeTypeNewSessionTicket, HandshakeTypeKeyUpdate
+	tests := []struct {
+		name         string
+		types        []HandshakeType
+		bodies       []int
+		chunk        int
+		wantMismatch HandshakeType // Reported with ErrMismatch.
+		wantErr      error
+	}{
+		{name: "one ticket", types: []HandshakeType{ticket}, bodies: []int{100}},
+		{name: "tickets byte at a time", types: []HandshakeType{ticket, ticket}, bodies: []int{3, 0}, chunk: 1},
+		{name: "header split", types: []HandshakeType{ticket, ticket}, bodies: []int{5, 9}, chunk: 7},
+		{name: "KeyUpdate", types: []HandshakeType{ticket, keyUpdate}, bodies: []int{5, 1}, chunk: 3,
+			wantMismatch: keyUpdate, wantErr: lneto.ErrMismatch},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var stream []byte
+			for i, typ := range tt.types {
+				stream = append(stream, rawMessage(typ, tt.bodies[i])...)
+			}
+			var hr HandshakeReader
+			hr.Reset(nil)
+			var mismatch HandshakeType
+			var err error
+			for rec := range slices.Chunk(stream, cmp.Or(tt.chunk, len(stream))) {
+				if mismatch, err = hr.Discard(rec, ticket); err != nil {
+					break
+				}
+			}
+			if err != tt.wantErr || mismatch != tt.wantMismatch {
+				t.Errorf("want %v %v, got %v %v", tt.wantMismatch, tt.wantErr, mismatch, err)
+			}
+		})
+	}
+}
+
+// rawMessage encodes a handshake message of typ with a body of n bytes counting up.
+func rawMessage(typ HandshakeType, n int) []byte {
+	msg := []byte{byte(typ), byte(n >> 16), byte(n >> 8), byte(n)}
+	for i := range n {
+		msg = append(msg, byte(i))
+	}
+	return msg
+}
 
 // TestHalfConn checks SetAEAD validation, Overhead, and Seal and Open against a
 // record built by a peer with the raw AEAD. The peer record exists even when
