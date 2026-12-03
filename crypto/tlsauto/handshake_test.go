@@ -5,7 +5,6 @@ import (
 	"cmp"
 	"crypto/aes"
 	"crypto/cipher"
-	"crypto/ecdh"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha1"
@@ -18,6 +17,7 @@ import (
 	"testing"
 
 	"github.com/soypat/lneto"
+	"github.com/soypat/lneto/crypto/internal/rfc8448"
 	"github.com/soypat/lneto/crypto/tlsraw"
 )
 
@@ -195,7 +195,7 @@ func TestHandshakeCommonConfigure(t *testing.T) {
 			x25519.Exchanger = uncomparableExchanger{Exchanger: x25519.Exchanger}
 			x448 := x25519
 			x448.ID = uint16(tlsraw.GroupX448)
-			x448.Exchanger = uncomparableExchanger{Exchanger: &testECDH{curve: ecdh.X25519()}}
+			x448.Exchanger = uncomparableExchanger{Exchanger: rfc8448.NewX25519()}
 			r.KeyExchanges = []KeyExchange{x25519, x448}
 		}},
 		{name: "uncomparable AEAD aliased", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) {
@@ -229,7 +229,7 @@ func TestHandshakeCommonConfigure(t *testing.T) {
 		{name: "zero group ID", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) { r.KeyExchanges[0].ID = 0 }},
 		{name: "duplicate group ID", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) {
 			g := r.KeyExchanges[0]
-			g.Exchanger = &testECDH{curve: ecdh.X25519()}
+			g.Exchanger = rfc8448.NewX25519()
 			r.KeyExchanges = append(r.KeyExchanges, g)
 		}},
 		{name: "nil Exchanger", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) { r.KeyExchanges[0].Exchanger = nil }},
@@ -480,7 +480,7 @@ func testResources() ConnResources {
 			{ID: suiteAES256, KeyLen: 32, AEAD: aeads, Hash: [2]hash.Hash{sha512.New384(), sha512.New384()}},
 		},
 		KeyExchanges: []KeyExchange{
-			{ID: groupX25519, ClientShareLen: 32, ServerShareLen: 32, SharedLen: 32, Exchanger: &testECDH{curve: ecdh.X25519()}},
+			{ID: groupX25519, ClientShareLen: 32, ServerShareLen: 32, SharedLen: 32, Exchanger: rfc8448.NewX25519()},
 		},
 		ReadBuf:      make([]byte, tlsraw.SizeHeaderRecord+tlsraw.MaxPlaintext+recordSlack),
 		WriteBuf:     make([]byte, minWriteBuf),
@@ -593,45 +593,4 @@ func (g *testGCM) Rekey(key []byte) error {
 		g.aead, err = cipher.NewGCM(block)
 	}
 	return err
-}
-
-// testECDH is a crypto/ecdh Exchanger. Unkeyed it fails with lneto.ErrBadState.
-type testECDH struct {
-	curve ecdh.Curve
-	key   *ecdh.PrivateKey
-}
-
-func (x *testECDH) Zeroize() { x.key = nil }
-
-func (x *testECDH) ClientGenerateRekey(dst []byte, rand io.Reader) (int, error) {
-	key, err := x.curve.GenerateKey(rand)
-	if err != nil {
-		return 0, err
-	}
-	x.key = key
-	return copy(dst, key.PublicKey().Bytes()), nil
-}
-
-func (x *testECDH) ClientShared(dst, serverShare []byte) (int, error) {
-	if x.key == nil {
-		return 0, lneto.ErrBadState
-	}
-	peer, err := x.curve.NewPublicKey(serverShare)
-	if err != nil {
-		return 0, err
-	}
-	shared, err := x.key.ECDH(peer)
-	if err != nil {
-		return 0, err
-	}
-	return copy(dst, shared), nil
-}
-
-func (x *testECDH) ServerSharedRekey(dstShare, dstShared, clientShare []byte, rand io.Reader) (int, int, error) {
-	n, err := x.ClientGenerateRekey(dstShare, rand)
-	if err != nil {
-		return 0, 0, err
-	}
-	m, err := x.ClientShared(dstShared, clientShare)
-	return n, m, err
 }
