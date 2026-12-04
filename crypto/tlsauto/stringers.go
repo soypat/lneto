@@ -31,20 +31,21 @@ func _() {
 	var x [1]struct{}
 	_ = x[clientUnconfigured-0]
 	_ = x[clientFailed-1]
-	_ = x[clientReady-2]
-	_ = x[clientWaitServerHello-3]
-	_ = x[clientWaitEncryptedExtensions-4]
-	_ = x[clientWaitCertOrRequest-5]
-	_ = x[clientWaitCertificate-6]
-	_ = x[clientWaitCertVerify-7]
-	_ = x[clientWaitFinished-8]
-	_ = x[clientWantFlight-9]
-	_ = x[clientDone-10]
+	_ = x[clientClosed-2]
+	_ = x[clientReady-3]
+	_ = x[clientWaitServerHello-4]
+	_ = x[clientWaitEncryptedExtensions-5]
+	_ = x[clientWaitCertOrRequest-6]
+	_ = x[clientWaitCertificate-7]
+	_ = x[clientWaitCertVerify-8]
+	_ = x[clientWaitFinished-9]
+	_ = x[clientWantFlight-10]
+	_ = x[clientDone-11]
 }
 
-const _clientState_name = "unconfiguredfailedreadywait ServerHellowait EncryptedExtensionswait Certificate or CertificateRequestwait Certificatewait CertificateVerifywait Finishedwant flightdone"
+const _clientState_name = "unconfiguredfailedclosedreadywait ServerHellowait EncryptedExtensionswait Certificate or CertificateRequestwait Certificatewait CertificateVerifywait Finishedwant flightdone"
 
-var _clientState_index = [...]uint8{0, 12, 18, 23, 39, 63, 101, 117, 139, 152, 163, 167}
+var _clientState_index = [...]uint8{0, 12, 18, 24, 29, 45, 69, 107, 123, 145, 158, 169, 173}
 
 func (i clientState) String() string {
 	idx := int(i) - 0

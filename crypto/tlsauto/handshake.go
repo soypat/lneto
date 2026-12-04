@@ -53,7 +53,9 @@ type handshakeCommon struct {
 	cv            [tlsraw.SizeCVContentPrefix + maxHashSize]byte
 	shared        [maxShared]byte
 	ownHS, peerHS [maxHashSize]byte // Handshake traffic secrets.
-	ownAP, peerAP [maxHashSize]byte // Application traffic secrets.
+	// Current application traffic secrets, kept for KeyUpdate until their direction closes.
+	// Updated in place, RFC 8446 7.2: no past generation is kept.
+	ownAP, peerAP [maxHashSize]byte
 }
 
 // reset wipes record keys, every instance and the handshake for a new handshake.
@@ -62,13 +64,14 @@ func (common *handshakeCommon) reset(rk *recordKeys) {
 	rk.zeroize()
 	common.res.zeroize()
 	common.wipeHandshake()
+	common.wipeApp()
 	common.alpnOK = false
 	common.nPeerScheme = 0
 	common.localErr = nil
 }
 
 // wipeHandshake wipes what only the handshake needs: key schedule, secrets, key shares and
-// the peer chain. Record keys stay live, and so do the negotiated Suite's AEADs.
+// the peer chain. Record keys and application secrets stay live, and so do the negotiated Suite's AEADs.
 func (common *handshakeCommon) wipeHandshake() {
 	common.ks.Zeroize()
 	common.res.zeroizeExchangers()
@@ -76,10 +79,14 @@ func (common *handshakeCommon) wipeHandshake() {
 	clear(common.shared[:])
 	clear(common.ownHS[:])
 	clear(common.peerHS[:])
-	clear(common.ownAP[:])
-	clear(common.peerAP[:])
 	clear(common.res.certBuf())
 	common.chain = peerChain{}
+}
+
+// wipeApp wipes the application traffic secrets of both directions.
+func (common *handshakeCommon) wipeApp() {
+	clear(common.ownAP[:])
+	clear(common.peerAP[:])
 }
 
 // configure validates cfg and res and starts over with them. It drops references to the
@@ -195,18 +202,40 @@ func (common *handshakeCommon) deriveMaster() {
 	common.ks.Master(common.clientServer(common.ownAP[:size], common.peerAP[:size]))
 }
 
-// installOwnApp keys rk.out with this side's application traffic secret, then wipes it.
+// installOwnApp keys rk.out with this side's application traffic secret.
 func (common *handshakeCommon) installOwnApp(rk *recordKeys) (tlsraw.AlertDescription, AlertSide) {
-	alert, side := common.installOut(rk, common.ownAP[:common.ks.Size()])
-	clear(common.ownAP[:])
-	return alert, side
+	return common.installOut(rk, common.ownAP[:common.ks.Size()])
 }
 
-// installPeerApp keys rk.in with the peer's application traffic secret, then wipes it.
+// installPeerApp keys rk.in with the peer's application traffic secret.
 func (common *handshakeCommon) installPeerApp(rk *recordKeys) (tlsraw.AlertDescription, AlertSide) {
-	alert, side := common.installIn(rk, common.peerAP[:common.ks.Size()])
+	return common.installIn(rk, common.peerAP[:common.ks.Size()])
+}
+
+// updateOwn replaces this side's application traffic secret with the next generation, RFC 8446 7.2,
+// and keys rk.out with it.
+func (common *handshakeCommon) updateOwn(rk *recordKeys) (tlsraw.AlertDescription, AlertSide) {
+	common.ks.UpdateTrafficSecret(common.ownAP[:common.ks.Size()])
+	return common.installOwnApp(rk)
+}
+
+// updatePeer replaces the peer's application traffic secret with the next generation, RFC 8446 7.2,
+// and keys rk.in with it.
+func (common *handshakeCommon) updatePeer(rk *recordKeys) (tlsraw.AlertDescription, AlertSide) {
+	common.ks.UpdateTrafficSecret(common.peerAP[:common.ks.Size()])
+	return common.installPeerApp(rk)
+}
+
+// closeOwn wipes rk.out and this side's application secret: nothing more is sent.
+func (common *handshakeCommon) closeOwn(rk *recordKeys) {
+	rk.out.Zeroize()
+	clear(common.ownAP[:])
+}
+
+// closePeer wipes rk.in and the peer's application secret: nothing more is read.
+func (common *handshakeCommon) closePeer(rk *recordKeys) {
+	rk.in.Zeroize()
 	clear(common.peerAP[:])
-	return alert, side
 }
 
 // installIn keys rk.in with secret on the negotiated Suite's opening AEAD.
@@ -288,7 +317,8 @@ var (
 func (common *handshakeCommon) readCertificate(msg []byte) (tlsraw.AlertDescription, AlertSide) {
 	body := msg[tlsraw.SizeHeaderHandshake:]
 	certBuf := common.res.certBuf()
-	if len(body) > len(certBuf) {
+	if len(msg) > len(certBuf) {
+		// The whole message, as the reassembly half bounds it: both halves take the same Certificates.
 		return common.fault(errMessageTooLarge, tlsraw.AlertInternalError)
 	}
 	// Copied out because HandshakeReader.Next moves its buffer before CertificateVerify arrives.

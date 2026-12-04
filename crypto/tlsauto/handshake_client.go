@@ -20,8 +20,10 @@ type clientState uint8
 const (
 	// Zero value. configure next.
 	clientUnconfigured clientState = iota // unconfigured
-	// Handshake wiped, record keys kept to seal the alert. Only reset leaves.
+	// Handshake and application secrets wiped, record keys kept to seal the alert until end. Only reset leaves.
 	clientFailed // failed
+	// Ended without failure: every key and instance wiped. Only reset leaves.
+	clientClosed // closed
 	// Configured, instances zeroed. writeHello next.
 	clientReady // ready
 
@@ -36,7 +38,8 @@ const (
 	// Server Finished verified. writeFlight next.
 	clientWantFlight // want flight
 
-	// Handshake wiped, record keys kept for application data. Only reset leaves.
+	// Handshake wiped, record keys and application secrets kept for application data and KeyUpdate.
+	// handlePost and writeKeyUpdate next; end or both closeWrite and closeRead leave.
 	clientDone // done
 )
 
@@ -84,15 +87,33 @@ func (hs *clientHandshake) mustState(lo, hi clientState) {
 	}
 }
 
-// fail wipes the handshake and leaves hs failed until reset.
+// fail wipes the handshake and application secrets and leaves hs failed until reset.
 // Record keys stay to seal the alert, localErr for the handler to read.
 func (hs *clientHandshake) fail() {
 	hs.common.wipeHandshake()
+	hs.common.wipeApp()
 	hs.helloLen = 0
 	hs.state = clientFailed
 }
 
+// end wipes record keys, application secrets and every instance. A failed hs stays failed, any
+// other becomes closed; only reset leaves. It clears localErr too: the handler reads it first.
+// Valid configured.
+func (hs *clientHandshake) end(rk *recordKeys) {
+	if !hs.configured() {
+		panic("tlsauto: client end unconfigured")
+	}
+	hs.common.reset(rk)
+	hs.helloLen = 0
+	if hs.state != clientFailed {
+		hs.state = clientClosed
+	}
+}
+
 func (hs *clientHandshake) failed() bool { return hs.state == clientFailed }
+
+// ended reports hs failed or closed: only reset leaves.
+func (hs *clientHandshake) ended() bool { return hs.state == clientFailed || hs.state == clientClosed }
 
 // writeHello appends the ClientHello record to e: one key share per KeyExchange, all keyed now.
 // Valid ready.
@@ -201,6 +222,79 @@ func (hs *clientHandshake) writeFlight(rk *recordKeys, e *tlsraw.Encoder) (tlsra
 	c.wipeHandshake()
 	hs.state = clientDone
 	return 0, SideOK
+}
+
+// handlePost consumes one whole message the server sends after its Finished, RFC 8446 4.6:
+// NewSessionTicket is ignored, never resumed from, even before the client Finished (4.6.1 Note);
+// KeyUpdate updates rk.in and reports whether the server requested the client's. pending reports
+// handshake bytes behind msg, which 5.1 forbids at KeyUpdate. Valid while wanting the flight or
+// done: the handler checks first.
+func (hs *clientHandshake) handlePost(rk *recordKeys, msg []byte, pending bool) (updateRequested bool, alert tlsraw.AlertDescription, side AlertSide) {
+	if hs.state != clientWantFlight && hs.state != clientDone {
+		panic("tlsauto: client called handlePost before the server Finished")
+	} else if len(msg) < tlsraw.SizeHeaderHandshake {
+		hs.fail()
+		return false, tlsraw.AlertDecodeError, SideSent
+	}
+	body := msg[tlsraw.SizeHeaderHandshake:]
+	switch tlsraw.HandshakeType(msg[0]) {
+	case tlsraw.HandshakeTypeNewSessionTicket:
+		return false, 0, SideOK
+	case tlsraw.HandshakeTypeKeyUpdate:
+		if len(body) != 1 {
+			alert, side = tlsraw.AlertDecodeError, SideSent
+		} else if body[0] > 1 {
+			alert, side = tlsraw.AlertIllegalParameter, SideSent // RFC 8446 4.6.3: update_not_requested or update_requested.
+		} else if pending {
+			alert, side = tlsraw.AlertUnexpectedMessage, SideSent
+		} else if alert, side = hs.common.updatePeer(rk); side == SideOK {
+			return body[0] == 1, 0, SideOK
+		}
+	default:
+		alert, side = tlsraw.AlertUnexpectedMessage, SideSent // Post-handshake authentication is never offered.
+	}
+	hs.fail()
+	return false, alert, side
+}
+
+// writeKeyUpdate appends a KeyUpdate record not requesting the server's, sealed with the current
+// rk.out, then updates the client's application secret and rk.out, RFC 8446 4.6.3. Valid done.
+func (hs *clientHandshake) writeKeyUpdate(rk *recordKeys, e *tlsraw.Encoder) (tlsraw.AlertDescription, AlertSide) {
+	hs.mustState(clientDone, clientDone)
+	c := &hs.common
+	rec := e.StartRecord(tlsraw.ContentTypeApplicationData)
+	msg := e.StartMessage(tlsraw.HandshakeTypeKeyUpdate)
+	e.Uint8(0) // update_not_requested.
+	e.EndMessage(msg)
+	e.SealRecord(&rk.out, rec, tlsraw.ContentTypeHandshake)
+	alert, side := c.encoded(e)
+	if side == SideOK {
+		alert, side = c.updateOwn(rk)
+	}
+	if side != SideOK {
+		hs.fail()
+	}
+	return alert, side
+}
+
+// closeWrite wipes rk.out and the client's application secret once close_notify is sealed.
+// hs ends once the read half is closed too. Valid done.
+func (hs *clientHandshake) closeWrite(rk *recordKeys) {
+	hs.mustState(clientDone, clientDone)
+	hs.common.closeOwn(rk)
+	if !rk.in.HasKeys() {
+		hs.end(rk)
+	}
+}
+
+// closeRead wipes rk.in and the server's application secret after its close_notify.
+// hs ends once the write half is closed too. Valid done.
+func (hs *clientHandshake) closeRead(rk *recordKeys) {
+	hs.mustState(clientDone, clientDone)
+	hs.common.closePeer(rk)
+	if !rk.out.HasKeys() {
+		hs.end(rk)
+	}
 }
 
 func (hs *clientHandshake) wantFlight() bool { return hs.state == clientWantFlight }
