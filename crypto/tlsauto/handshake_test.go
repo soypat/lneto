@@ -94,7 +94,7 @@ func TestHandshakeCommon(t *testing.T) {
 		{name: "Verifier close_notify", clientCfg: func(cfg *Config) { cfg.Verifier = alertVerifier(tlsraw.AlertCloseNotify) }, wantErr: tlsraw.AlertBadCertificate},
 	}
 	cres, sres := testResources(), testResources()
-	baseCfg, scfg := testConfig(nil), testConfig(newTestCred(t, 's'))
+	baseCfg, scfg := testConfig(nil), testServerConfig(newTestCred(t, 's'))
 	clientCred := newTestCred(t, 'c')
 	var client, server handshakeCommon
 	var crk, srk recordKeys
@@ -132,9 +132,6 @@ func TestHandshakeCommon(t *testing.T) {
 	}
 }
 
-// TestHandshakeCommonConfigure breaks one thing of a valid Config and ConnResources per row:
-// configure must refuse what a handshake could not run on safely, so the baseline passing
-// pins each row's error on its own mutation.
 // TestCheckExtDuplicates feeds one extension block to checkExt: every extension but the
 // last must pass, the last fails with wantErr. RFC 8446 4.2 forbids repeated types.
 func TestCheckExtDuplicates(t *testing.T) {
@@ -184,14 +181,19 @@ func TestCheckExtDuplicates(t *testing.T) {
 	}
 }
 
+// TestHandshakeCommonConfigure breaks one thing of a valid Config and ConnResources per row:
+// configure must refuse what a handshake could not run on safely, so the baseline passing
+// pins each row's error on its own mutation.
 func TestHandshakeCommonConfigure(t *testing.T) {
 	type res = ConnResources
 	tests := []struct {
 		name    string
+		server  bool                                  // Configures a server from testServerConfig, else a client from testConfig.
 		mutate  func(cfg *Config, res *ConnResources) // nil for the valid baseline.
 		wantErr error
 	}{
 		{name: "baseline"},
+		{name: "server baseline", server: true},
 		// Suites.
 		{name: "AEAD aliased", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) { r.Suites[0].AEAD[1] = r.Suites[0].AEAD[0] }},
 		{name: "Hash aliased", wantErr: lneto.ErrInvalidConfig, mutate: func(_ *Config, r *res) { r.Suites[0].Hash[1] = r.Suites[0].Hash[0] }},
@@ -261,10 +263,26 @@ func TestHandshakeCommonConfigure(t *testing.T) {
 		{name: "SendServerName too long", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, _ *res) { cfg.SendServerName = string(make([]byte, 256)) }},
 		{name: "SendServerName IPv4", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, _ *res) { cfg.SendServerName = "10.0.0.1" }},
 		{name: "SendServerName IPv6", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, _ *res) { cfg.SendServerName = "fe80::1" }},
+		{name: "SendServerName IPv6 zone", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, _ *res) { cfg.SendServerName = "fe80::1%eth0" }},
 		{name: "SendServerName empty", mutate: func(cfg *Config, _ *res) { cfg.SendServerName = "" }},
+		// RFC 6066 3: a DNS host name. A Verifier on crypto/x509 reads "[::1]" as an address, so it is never sent as one.
+		{name: "SendServerName bracketed IPv6", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, _ *res) { cfg.SendServerName = "[::1]" }},
+		{name: "SendServerName trailing dot", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, _ *res) { cfg.SendServerName = "server.test." }},
+		{name: "SendServerName leading dot", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, _ *res) { cfg.SendServerName = ".test" }},
+		{name: "SendServerName empty label", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, _ *res) { cfg.SendServerName = "a..test" }},
+		{name: "SendServerName space", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, _ *res) { cfg.SendServerName = "server test" }},
+		{name: "SendServerName numeric last label", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, _ *res) { cfg.SendServerName = "host.123" }},
+		{name: "SendServerName label too long", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, _ *res) {
+			cfg.SendServerName = string(bytes.Repeat([]byte{'a'}, 64)) + ".test"
+		}},
+		{name: "SendServerName label at limit", mutate: func(cfg *Config, _ *res) { cfg.SendServerName = string(bytes.Repeat([]byte{'a'}, 63)) + ".test" }},
+		{name: "SendServerName underscore and hyphen", mutate: func(cfg *Config, _ *res) { cfg.SendServerName = "my_service-1.test" }},
 		{name: "ExpectName empty", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, _ *res) { cfg.ExpectName = "" }},
 		{name: "ExpectName too long", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, _ *res) { cfg.ExpectName = string(make([]byte, 256)) }},
 		{name: "ExpectName IP without SNI", mutate: func(cfg *Config, _ *res) { cfg.SendServerName, cfg.ExpectName = "", "10.0.0.1" }},
+		// A server neither sends SNI nor checks the client's name: its Verifier holds any identity it expects.
+		{name: "server SendServerName", server: true, wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, _ *res) { cfg.SendServerName = testServerName }},
+		{name: "server ExpectName", server: true, wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, _ *res) { cfg.ExpectName = testServerName }},
 		{name: "MaxRecord negative", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, _ *res) { cfg.MaxRecord = -1 }},
 		{name: "MaxRecord too small", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, _ *res) { cfg.MaxRecord = 511 }},
 		{name: "MaxRecord too large", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, _ *res) { cfg.MaxRecord = tlsraw.MaxPlaintext + 1 }},
@@ -272,14 +290,29 @@ func TestHandshakeCommonConfigure(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			cfg, res := testConfig(nil), testResources()
+			if test.server {
+				cfg = testServerConfig(nil)
+			}
 			if test.mutate != nil {
 				test.mutate(&cfg, &res)
 			}
 			var common handshakeCommon
-			if err := common.configure(&cfg, res, true); err != test.wantErr {
+			if err := common.configure(&cfg, res, !test.server); err != test.wantErr {
 				t.Errorf("want error %v, got %v", test.wantErr, err)
 			}
 		})
+	}
+}
+
+// TestConfigValidateAllocs checks validate runs heap free on a client Config that sends SNI.
+func TestConfigValidateAllocs(t *testing.T) {
+	cfg := testConfig(nil)
+	var err error
+	allocs := testing.AllocsPerRun(10, func() { err = cfg.validate(true) })
+	if err != nil {
+		t.Fatal(err)
+	} else if allocs != 0 {
+		t.Errorf("validate allocates %v times, want 0", allocs)
 	}
 }
 
@@ -510,10 +543,19 @@ func testConfig(cred Credential) Config {
 	}
 }
 
-// testCred is an Ed25519 credential whose certificate is its role byte and public key.
+// testServerConfig is testConfig for the server role, which neither sends nor expects a name.
+func testServerConfig(cred Credential) Config {
+	cfg := testConfig(cred)
+	cfg.SendServerName, cfg.ExpectName = "", ""
+	return cfg
+}
+
+// testCred is an Ed25519 credential whose certificate is its role byte and public key, then any
+// padding. Its chain repeats the certificate n times.
 type testCred struct {
 	cert []byte
 	key  ed25519.PrivateKey
+	n    int // Certificates in the chain; 0 for one.
 }
 
 func newTestCred(t *testing.T, role byte) *testCred {
@@ -524,7 +566,7 @@ func newTestCred(t *testing.T, role byte) *testCred {
 	return &testCred{cert: append([]byte{role}, pub...), key: key}
 }
 
-func (c *testCred) NumCerts() int                  { return 1 }
+func (c *testCred) NumCerts() int                  { return max(1, c.n) }
 func (c *testCred) CertView(i int) ([]byte, error) { return c.cert, nil }
 
 func (c *testCred) Cert(dst []byte, i int) (int, error) {
@@ -548,21 +590,26 @@ func (c *testCred) Sign(sig, msg []byte, scheme uint16) (int, error) {
 	return copy(sig, ed25519.Sign(c.key, msg)), nil
 }
 
-// testVerifier accepts a one certificate testCred chain of the peer's role, signing
-// the CertificateVerify context of that role, when the client checks the server's name.
+// testVerifier accepts a testCred chain of the peer's role, signing the CertificateVerify
+// context of that role, when the client checks the server's name.
 type testVerifier struct{}
 
-func (testVerifier) VerifyPeer(chain CertChain, scheme uint16, peerIsServer bool, expectName, msg, sig []byte) error {
+func (testVerifier) VerifyPeer(chain CertChain, scheme uint16, peerIsServer bool, expectName string, msg, sig []byte) error {
 	role, name := byte('c'), ""
 	if peerIsServer {
 		role, name = 's', testServerName
 	}
 	var prefix [tlsraw.SizeCVContentPrefix]byte
 	leaf, err := chain.CertView(0)
-	if err != nil || chain.NumCerts() != 1 || scheme != schemeEd25519 || string(expectName) != name ||
+	if err != nil || scheme != schemeEd25519 || expectName != name ||
 		!bytes.HasPrefix(msg, tlsraw.CertificateVerifyContent(prefix[:], peerIsServer, nil)) ||
-		len(leaf) != 1+ed25519.PublicKeySize || leaf[0] != role || !ed25519.Verify(leaf[1:], msg, sig) {
+		len(leaf) < 1+ed25519.PublicKeySize || leaf[0] != role || !ed25519.Verify(leaf[1:1+ed25519.PublicKeySize], msg, sig) {
 		return errBadSig
+	}
+	for i := 1; i < chain.NumCerts(); i++ { // testCred chains repeat the leaf.
+		if cert, err := chain.CertView(i); err != nil || !bytes.Equal(cert, leaf) {
+			return errBadSig
+		}
 	}
 	return nil
 }
@@ -570,7 +617,7 @@ func (testVerifier) VerifyPeer(chain CertChain, scheme uint16, peerIsServer bool
 // alertVerifier rejects every peer with its alert.
 type alertVerifier tlsraw.AlertDescription
 
-func (v alertVerifier) VerifyPeer(CertChain, uint16, bool, []byte, []byte, []byte) error {
+func (v alertVerifier) VerifyPeer(CertChain, uint16, bool, string, []byte, []byte) error {
 	return tlsraw.AlertDescription(v)
 }
 

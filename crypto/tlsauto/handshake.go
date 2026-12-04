@@ -35,10 +35,6 @@ type handshakeCommon struct {
 	// res holds the connection's instances and buffers, and which Suite and KeyExchange were negotiated.
 	res ConnResources
 	rd  entropyReader // Over cfg.Entropy, for Exchangers.
-	// sni is sent over the wire if non-empty.
-	sni []byte
-	// expectName is the identity Verifier checks the peer's leaf against.
-	expectName []byte
 	// localErr is the local cause behind the last alert sent, never an alert. nil when the alert says it all. Diagnostic only.
 	localErr error
 	// peerIsServer==true for clients. Defines key schedule mapping, CertificateVerify contexts and Verifier's role.
@@ -99,12 +95,6 @@ func (common *handshakeCommon) configure(cfg *Config, res ConnResources, peerIsS
 		res:          res,
 		rd:           entropyReader{fn: cfg.Entropy},
 		peerIsServer: peerIsServer,
-		sni:          common.sni[:0],
-		expectName:   common.expectName[:0],
-	}
-	if peerIsServer {
-		common.sni = append(common.sni, cfg.SendServerName...)
-		common.expectName = append(common.expectName, cfg.ExpectName...)
 	}
 	common.res.zeroize()
 	clear(common.res.HandshakeBuf)
@@ -342,7 +332,7 @@ func (common *handshakeCommon) readCertificateVerify(msg []byte) (tlsraw.AlertDe
 		return tlsraw.AlertIllegalParameter, SideSent
 	}
 	signed := common.cvContent(common.peerIsServer)
-	err = common.cfg.Verifier.VerifyPeer(&common.chain, scheme, common.peerIsServer, common.expectName, signed, sig)
+	err = common.cfg.Verifier.VerifyPeer(&common.chain, scheme, common.peerIsServer, common.cfg.ExpectName, signed, sig) // TODO: expectName on verifier should be string?
 	if err != nil {
 		return common.fault(err, ensureFatal(err, tlsraw.AlertBadCertificate))
 	}

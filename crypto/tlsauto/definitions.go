@@ -3,8 +3,8 @@ package tlsauto
 import (
 	"hash"
 	"io"
-	"net/netip"
 	"slices"
+	"strings"
 
 	"github.com/soypat/lneto"
 	"github.com/soypat/lneto/crypto/internal/lcrypto"
@@ -12,7 +12,7 @@ import (
 	"github.com/soypat/lneto/internal"
 )
 
-//go:generate stringer -type=AlertSide -linecomment -output stringers.go .
+//go:generate stringer -type=AlertSide,clientState -linecomment -output stringers.go .
 
 // AlertSide tells who sent the alert behind a failure. Any side but SideOK is a failure.
 // It goes beside the alert because the zero alert, close_notify, is an alert too.
@@ -67,9 +67,10 @@ type Config struct {
 	// close_notify and user_canceled included, sends bad_certificate.
 	Verifier Verifier
 	// SendServerName is sent as SNI when non-empty so the server can pick its certificate. DNS host
-	// name only, RFC 6066 3: no IP literal nor trailing dot. Leave empty when dialing an IP.
+	// name only, RFC 6066 3: labels of letters, digits, '-' or '_', no IP literal nor trailing dot.
+	// Leave empty when dialing an IP. Not used for servers.
 	SendServerName string
-	// ExpectName is the DNS name or IP literal [Verifier] checks the server's leaf against. Never sent over wire. Required.
+	// ExpectName is the DNS name or IP literal [Verifier] checks the server's leaf against. Never sent over wire. Required for clients.
 	ExpectName string
 	// ALPN is the one protocol offered. The server must select it.
 	ALPN string
@@ -87,14 +88,41 @@ func (cfg *Config) validate(peerIsServer bool) error {
 		return lneto.ErrInvalidConfig
 	} else if cfg.MaxRecord < 0 || cfg.MaxRecord > tlsraw.MaxPlaintext || (cfg.MaxRecord > 0 && cfg.MaxRecord < 512) {
 		return lneto.ErrInvalidConfig
-	} else if peerIsServer && cfg.ExpectName == "" {
+	} else if peerIsServer != (len(cfg.ExpectName) > 0) {
 		return lneto.ErrInvalidConfig
-	} else if cfg.SendServerName != "" && cfg.SendServerName[len(cfg.SendServerName)-1] == '.' {
-		return lneto.ErrInvalidConfig // RFC 6066 3: HostName has no trailing dot.
-	} else if _, err := netip.ParseAddr(cfg.SendServerName); err == nil {
-		return lneto.ErrInvalidConfig // RFC 6066 3: HostName is never an IP literal.
+	} else if !peerIsServer && cfg.SendServerName != "" {
+		return lneto.ErrInvalidConfig // A server sends no SNI.
+	} else if cfg.SendServerName != "" && !isHostName(cfg.SendServerName) {
+		return lneto.ErrInvalidConfig // RFC 6066 3: HostName is a DNS host name, never an IP literal.
 	}
 	return nil
+}
+
+// notHostChar matches every byte but those of a host name: LDH, RFC 1123 2.1, '_' as crypto/x509 accepts, and '.'.
+var notHostChar = func() (set internal.ByteSet) {
+	set.AddRange('a', 'z')
+	set.AddRange('A', 'Z')
+	set.AddRange('0', '9')
+	set.Add("-_.")
+	set.Invert()
+	return set
+}()
+
+// isHostName reports name is dot separated labels of 1..63 host name bytes, RFC 1035 2.3.4, the last
+// not all digits, RFC 3696 2. No IP literal passes: IPv4 ends in digits, IPv6 holds ':', '[' or '%'.
+func isHostName(name string) bool {
+	if notHostChar.IndexAny(name) >= 0 {
+		return false
+	}
+	for {
+		label, rest, more := strings.Cut(name, ".")
+		if len(label) == 0 || len(label) > 63 {
+			return false // Also a leading, doubled or trailing dot.
+		} else if !more {
+			return strings.TrimLeft(label, "0123456789") != ""
+		}
+		name = rest
+	}
 }
 
 // maxRecord returns the received record plaintext bound.
