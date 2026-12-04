@@ -644,25 +644,33 @@ func TestHeaderV1RejectsUnsupportedVersion(t *testing.T) {
 	}
 }
 
-// Both HTTP/1 versions stay supported: only non-1.x is refused.
+// Every HTTP/1 minor is accepted: only non-1.x is refused. Only 1.0 closes by
+// default; higher minors are processed as HTTP/1.1, RFC 9110 6.2.
 func TestHeaderV1AcceptsV1Versions(t *testing.T) {
 	for _, test := range []struct {
 		raw        string
 		asResponse bool
+		wantClose  bool
 	}{
 		{raw: "GET / HTTP/1.1\r\nHost: h\r\n\r\n"},
-		{raw: "GET / HTTP/1.0\r\nHost: h\r\n\r\n"},
-		{raw: "GET / HTTP/1.2\r\nHost: h\r\n\r\n"}, // Higher minor is processed as HTTP/1.1, RFC 9110 6.2.
+		{raw: "GET / HTTP/1.0\r\nHost: h\r\n\r\n", wantClose: true},
+		{raw: "GET / HTTP/1.2\r\nHost: h\r\n\r\n"},
+		{raw: "GET / HTTP/1.9\r\nHost: h\r\n\r\n"},
 		{raw: "HTTP/1.1 200 OK\r\nServer: s\r\n\r\n", asResponse: true},
-		{raw: "HTTP/1.0 200 OK\r\nServer: s\r\n\r\n", asResponse: true},
+		{raw: "HTTP/1.0 200 OK\r\nServer: s\r\n\r\n", asResponse: true, wantClose: true},
+		{raw: "HTTP/1.2 200 OK\r\nServer: s\r\n\r\n", asResponse: true},
 	} {
-		t.Run(test.raw[:12], func(t *testing.T) {
+		firstLine, _, _ := strings.Cut(test.raw, "\r")
+		t.Run(firstLine, func(t *testing.T) {
 			var h HeaderV1
 			if err := h.ParseBytes(test.asResponse, []byte(test.raw)); err != nil {
 				t.Fatalf("want parsed, got %v", err)
 			}
 			if !h.ParsingSuccess() {
 				t.Error("want a successful parse")
+			}
+			if got := h.ConnectionClose(); got != test.wantClose {
+				t.Errorf("want ConnectionClose=%v, got %v", test.wantClose, got)
 			}
 		})
 	}
