@@ -68,9 +68,9 @@ type Config struct {
 	Verifier Verifier
 	// SendServerName is sent as SNI when non-empty so the server can pick its certificate. DNS host
 	// name only, RFC 6066 3: labels of letters, digits, '-' or '_', no IP literal nor trailing dot.
-	// Leave empty when dialing an IP.
+	// Leave empty when dialing an IP. Not used for servers.
 	SendServerName string
-	// ExpectName is the DNS name or IP literal [Verifier] checks the server's leaf against. Never sent over wire. Required.
+	// ExpectName is the DNS name or IP literal [Verifier] checks the server's leaf against. Never sent over wire. Required for clients.
 	ExpectName string
 	// ALPN is the one protocol offered. The server must select it.
 	ALPN string

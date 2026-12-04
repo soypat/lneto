@@ -332,7 +332,7 @@ func (common *handshakeCommon) readCertificateVerify(msg []byte) (tlsraw.AlertDe
 		return tlsraw.AlertIllegalParameter, SideSent
 	}
 	signed := common.cvContent(common.peerIsServer)
-	err = common.cfg.Verifier.VerifyPeer(&common.chain, scheme, common.peerIsServer, []byte(common.cfg.ExpectName), signed, sig) // TODO: expectName on verifier should be string?
+	err = common.cfg.Verifier.VerifyPeer(&common.chain, scheme, common.peerIsServer, common.cfg.ExpectName, signed, sig) // TODO: expectName on verifier should be string?
 	if err != nil {
 		return common.fault(err, ensureFatal(err, tlsraw.AlertBadCertificate))
 	}

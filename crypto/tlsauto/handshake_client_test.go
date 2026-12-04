@@ -36,7 +36,7 @@ type clientTest struct {
 	crCtx        []byte                                // certificate_request_context of the CertificateRequest.
 	drop         []tlsraw.ExtensionType                // Extensions the server leaves out; each lives in one server message.
 	extraIn      tlsraw.HandshakeType                  // Message the server appends extra to.
-	extra        []byte                                // Encoded extension appended to extraIn's extensions.
+	extra        []byte                                // Encoded extensions appended to extraIn's extensions.
 	skip         tlsraw.HandshakeType                  // Message the server never sends.
 	pending      tlsraw.HandshakeType                  // Message handed to the client with handshake bytes pending behind it.
 	tamper       tlsraw.HandshakeType                  // Message the server flips one byte of, after adding it to its transcript.
@@ -87,6 +87,10 @@ func TestClientHandshake(t *testing.T) {
 		{name: "suite switched", saySuite: suiteAES256, wantErr: tlsraw.AlertBadRecordMAC},
 		{name: "group not offered", sayGroup: hybrid.ID, wantErr: tlsraw.AlertIllegalParameter},
 		{name: "HelloRetryRequest", hrr: true, wantErr: errHelloRetry, wantAlert: tlsraw.AlertHandshakeFailure},
+		// RFC 8446 4.1.4: a real one names only the group in key_share, often with a cookie.
+		{name: "HelloRetryRequest group only", hrr: true, drop: []tlsraw.ExtensionType{tlsraw.ExtKeyShare}, extraIn: sh,
+			extra: slices.Concat(rawExt(tlsraw.ExtKeyShare, 0, 0x1d), rawExt(tlsraw.ExtCookie, 0, 1, 9)),
+			wantErr: errHelloRetry, wantAlert: tlsraw.AlertHandshakeFailure},
 		{name: "no supported_versions", drop: []tlsraw.ExtensionType{tlsraw.ExtSupportedVersions}, wantErr: tlsraw.AlertProtocolVersion},
 		// RFC 8446 4.2.1: a version the client did not offer.
 		{name: "TLS 1.2 selected", drop: []tlsraw.ExtensionType{tlsraw.ExtSupportedVersions}, extraIn: sh, extra: rawExt(tlsraw.ExtSupportedVersions, 3, 3),

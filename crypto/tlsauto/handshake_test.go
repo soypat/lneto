@@ -594,14 +594,14 @@ func (c *testCred) Sign(sig, msg []byte, scheme uint16) (int, error) {
 // context of that role, when the client checks the server's name.
 type testVerifier struct{}
 
-func (testVerifier) VerifyPeer(chain CertChain, scheme uint16, peerIsServer bool, expectName, msg, sig []byte) error {
+func (testVerifier) VerifyPeer(chain CertChain, scheme uint16, peerIsServer bool, expectName string, msg, sig []byte) error {
 	role, name := byte('c'), ""
 	if peerIsServer {
 		role, name = 's', testServerName
 	}
 	var prefix [tlsraw.SizeCVContentPrefix]byte
 	leaf, err := chain.CertView(0)
-	if err != nil || scheme != schemeEd25519 || string(expectName) != name ||
+	if err != nil || scheme != schemeEd25519 || expectName != name ||
 		!bytes.HasPrefix(msg, tlsraw.CertificateVerifyContent(prefix[:], peerIsServer, nil)) ||
 		len(leaf) < 1+ed25519.PublicKeySize || leaf[0] != role || !ed25519.Verify(leaf[1:1+ed25519.PublicKeySize], msg, sig) {
 		return errBadSig
@@ -617,7 +617,7 @@ func (testVerifier) VerifyPeer(chain CertChain, scheme uint16, peerIsServer bool
 // alertVerifier rejects every peer with its alert.
 type alertVerifier tlsraw.AlertDescription
 
-func (v alertVerifier) VerifyPeer(CertChain, uint16, bool, []byte, []byte, []byte) error {
+func (v alertVerifier) VerifyPeer(CertChain, uint16, bool, string, []byte, []byte) error {
 	return tlsraw.AlertDescription(v)
 }
 
