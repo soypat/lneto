@@ -84,7 +84,7 @@ func TestClientHandshake(t *testing.T) {
 		{name: "HelloRetryRequest", hrr: true, wantErr: errHelloRetry, wantAlert: tlsraw.AlertHandshakeFailure},
 		// RFC 8446 4.1.4: a real one names only the group in key_share, often with a cookie.
 		{name: "HelloRetryRequest group only", hrr: true, drop: []tlsraw.ExtensionType{tlsraw.ExtKeyShare}, extraIn: sh,
-			extra: slices.Concat(rawExt(tlsraw.ExtKeyShare, 0, 0x1d), rawExt(tlsraw.ExtCookie, 0, 1, 9)),
+			extra:   slices.Concat(rawExt(tlsraw.ExtKeyShare, 0, 0x1d), rawExt(tlsraw.ExtCookie, 0, 1, 9)),
 			wantErr: errHelloRetry, wantAlert: tlsraw.AlertHandshakeFailure},
 		{name: "no supported_versions", drop: []tlsraw.ExtensionType{tlsraw.ExtSupportedVersions}, wantErr: tlsraw.AlertProtocolVersion},
 		// RFC 8446 4.2.1: a version the client did not offer.
