@@ -82,7 +82,8 @@ var (
 )
 
 func protoIsV1(s string) bool {
-	return s[:min(len(strHTTP1), len(s))] == strHTTP1
+	// HTTP-version = "HTTP/" DIGIT "." DIGIT, RFC 9112 2.3; any 1.x minor is processed as 1.1, RFC 9110 6.2.
+	return len(s) == len(strHTTP1)+1 && s[:len(strHTTP1)] == strHTTP1 && s[len(strHTTP1)] >= '0' && s[len(strHTTP1)] <= '9'
 }
 
 type headerv1Buf struct {
@@ -239,8 +240,8 @@ func (hb *headerv1Buf) parseFirstLineRequest(initFlags Flags) (method, uri, prot
 			// does not speak. proto is set so the caller can name it, i.e: 505.
 			method = hb.kv.view(b[:methodEnd])
 			return method, uri, proto, flags | flagNoHTTP11, lneto.ErrUnsupported
-		} else if protoText != strHTTP11 {
-			flags |= flagNoHTTP11 // HTTP/1.0, which defaults to closing the connection.
+		} else if protoText == strHTTP10 {
+			flags |= flagNoHTTP11 // HTTP/1.0 defaults to closing; higher minors are 1.1, RFC 9110 6.2.
 		}
 	} else if reqURIEnd == 0 {
 		return method, uri, proto, flags, errEmptyURI
@@ -291,8 +292,8 @@ func (hb *headerv1Buf) parseFirstLineResponse(initFlags Flags) (statusCode, stat
 		// Refused before the fields, as on the request side: a response naming
 		// another version is not one this type can read.
 		return statusCode, statusText, flags | flagNoHTTP11, lneto.ErrUnsupported
-	} else if b2s(b[:protoEnd]) != strHTTP11 {
-		flags |= flagNoHTTP11
+	} else if b2s(b[:protoEnd]) == strHTTP10 {
+		flags |= flagNoHTTP11 // HTTP/1.0 defaults to closing; higher minors are 1.1, RFC 9110 6.2.
 	}
 	b = b[protoEnd+1:] // Advance past protocol and space.
 
