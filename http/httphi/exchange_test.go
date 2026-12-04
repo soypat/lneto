@@ -306,15 +306,19 @@ func TestHandleUnsupportedProtocol(t *testing.T) {
 	}
 }
 
-// HTTP/1.0 predates HTTP/1.1 but is still served: only the connection is not
-// kept alive. It must not be swept up by the 505 gate.
-func TestHandleHTTP10Served(t *testing.T) {
-	var sm MuxSlice
-	sm.Handle("/", func(ex *Exchange) { ex.WriteHeader(200) })
-	conn := serve(t, "GET / HTTP/1.0\r\nHost: h\r\n\r\n", &sm)
-	const want = "HTTP/1.1 200 OK\r\n\r\n"
-	if got := conn.ViewWritten(); got != want {
-		t.Errorf("want %q, got %q", want, got)
+// Every HTTP/1 minor is served: 505 refuses a major version, RFC 9110 15.6.6.
+// 1.0 only loses keep-alive; higher minors are processed as 1.1, RFC 9110 6.2.
+func TestHandleHTTP1xServed(t *testing.T) {
+	for _, proto := range []string{"HTTP/1.0", "HTTP/1.2", "HTTP/1.9"} {
+		t.Run(proto, func(t *testing.T) {
+			var sm MuxSlice
+			sm.Handle("/", func(ex *Exchange) { ex.WriteHeader(200) })
+			conn := serve(t, "GET / "+proto+"\r\nHost: h\r\n\r\n", &sm)
+			const want = "HTTP/1.1 200 OK\r\n\r\n"
+			if got := conn.ViewWritten(); got != want {
+				t.Errorf("want %q, got %q", want, got)
+			}
+		})
 	}
 }
 

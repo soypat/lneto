@@ -72,7 +72,7 @@ func TestHeaderV1ReadParse_table(t *testing.T) {
 		{name: "bad req version 2.0", header: "GET / HTTP/2.0\r\n\r\n", wantParseErr: lneto.ErrUnsupported},
 		{name: "bad req version 1.10", header: "GET / HTTP/1.10\r\n\r\n", wantParseErr: lneto.ErrUnsupported},
 		{name: "bad resp version 2.0", header: "HTTP/2.0 200 OK\r\n\r\n", asResponse: true, wantParseErr: lneto.ErrUnsupported},
-		{name: "bad resp version 2.0", header: "HTTP/2.0 200 OK\r\n\r\n", asResponse: true, wantParseErr: lneto.ErrUnsupported},
+		{name: "bad resp version 1.10", header: "HTTP/1.10 200 OK\r\n\r\n", asResponse: true, wantParseErr: lneto.ErrUnsupported},
 	}
 	var header, incremental HeaderV1
 	header.Reset(make([]byte, 256), maxNumHeaders)
