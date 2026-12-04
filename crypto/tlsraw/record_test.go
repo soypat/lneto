@@ -169,44 +169,98 @@ func runHandshakeReader(buf, stream []byte, ends []int, chunk int) error {
 	return nil
 }
 
-// TestHandshakeReaderDiscard drops messages of one type across chunks without a buffer, as a
-// client does with NewSessionTicket after the handshake; any other type must be reported.
-func TestHandshakeReaderDiscard(t *testing.T) {
+// TestHandshakeReaderSkip reads post-handshake messages as a client does: a NewSessionTicket past
+// the buffer is skipped across chunks, every other message comes back whole, a split KeyUpdate
+// included. A message past the buffer that is not a ticket keeps ErrBufferFull.
+func TestHandshakeReaderSkip(t *testing.T) {
 	const ticket, keyUpdate = HandshakeTypeNewSessionTicket, HandshakeTypeKeyUpdate
 	tests := []struct {
-		name         string
-		types        []HandshakeType
-		bodies       []int
-		chunk        int
-		wantMismatch HandshakeType // Reported with ErrMismatch.
-		wantErr      error
+		name    string
+		types   []HandshakeType
+		bodies  []int // Body lengths; a ticket past buf is skipped, every other message returned.
+		chunk   int   // Bytes per Fill call; 0 for the whole stream at once.
+		wantErr error
 	}{
-		{name: "one ticket", types: []HandshakeType{ticket}, bodies: []int{100}},
-		{name: "tickets byte at a time", types: []HandshakeType{ticket, ticket}, bodies: []int{3, 0}, chunk: 1},
-		{name: "header split", types: []HandshakeType{ticket, ticket}, bodies: []int{5, 9}, chunk: 7},
-		{name: "KeyUpdate", types: []HandshakeType{ticket, keyUpdate}, bodies: []int{5, 1}, chunk: 3,
-			wantMismatch: keyUpdate, wantErr: lneto.ErrMismatch},
+		{name: "small ticket returned", types: []HandshakeType{ticket}, bodies: []int{5}},
+		{name: "big ticket", types: []HandshakeType{ticket}, bodies: []int{100}},
+		{name: "big ticket then KeyUpdate in one record", types: []HandshakeType{ticket, keyUpdate}, bodies: []int{80, 1}},
+		{name: "byte at a time", types: []HandshakeType{ticket, keyUpdate}, bodies: []int{100, 1}, chunk: 1},
+		{name: "KeyUpdate split 3+2", types: []HandshakeType{ticket, keyUpdate}, bodies: []int{195, 1}, chunk: 101}, // KeyUpdate at 199..204.
+		{name: "headers split", types: []HandshakeType{ticket, ticket, keyUpdate}, bodies: []int{70, 90, 1}, chunk: 7},
+		{name: "big ticket between KeyUpdates", types: []HandshakeType{keyUpdate, ticket, keyUpdate}, bodies: []int{1, 300, 1}, chunk: 64},
+		{name: "big tickets back to back", types: []HandshakeType{ticket, ticket}, bodies: []int{65, 65}, chunk: 30},
+		{name: "big KeyUpdate", types: []HandshakeType{keyUpdate}, bodies: []int{100}, wantErr: lneto.ErrBufferFull},
+		{name: "big KeyUpdate after ticket", types: []HandshakeType{ticket, keyUpdate}, bodies: []int{100, 100}, chunk: 9, wantErr: lneto.ErrBufferFull},
 	}
+	const bufLen = 64
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var stream []byte
+			var ends []int
 			for i, typ := range tt.types {
 				stream = append(stream, rawMessage(typ, tt.bodies[i])...)
+				ends = append(ends, len(stream))
 			}
-			var hr HandshakeReader
-			hr.Reset(nil)
-			var mismatch HandshakeType
-			var err error
-			for rec := range slices.Chunk(stream, cmp.Or(tt.chunk, len(stream))) {
-				if mismatch, err = hr.Discard(rec, ticket); err != nil {
-					break
-				}
-			}
-			if err != tt.wantErr || mismatch != tt.wantMismatch {
-				t.Errorf("want %v %v, got %v %v", tt.wantMismatch, tt.wantErr, mismatch, err)
+			if err := runHandshakeReaderSkip(make([]byte, bufLen), stream, ends, cmp.Or(tt.chunk, len(stream))); err != tt.wantErr {
+				t.Errorf("want error %v, got %v", tt.wantErr, err)
 			}
 		})
 	}
+}
+
+// runHandshakeReaderSkip fills a HandshakeReader over buf with stream, chunk bytes per record,
+// skipping NewSessionTickets Next refuses with ErrBufferFull. stream's messages end at ends. It
+// returns Next's error or what the reader got wrong.
+func runHandshakeReaderSkip(buf, stream []byte, ends []int, chunk int) error {
+	var hr HandshakeReader
+	hr.Reset(buf)
+	fed, at := 0, 0 // at indexes the next message due, returned or skipped.
+	start := func() int {
+		if at == 0 {
+			return 0
+		}
+		return ends[at-1]
+	}
+	for rec := range slices.Chunk(stream, chunk) {
+		for len(rec) > 0 {
+			n := hr.Fill(rec)
+			rec = rec[n:]
+			fed += n
+			for {
+				msg, err := hr.Next()
+				if err == lneto.ErrBufferFull {
+					if !hr.Skip(HandshakeTypeNewSessionTicket) {
+						return err
+					} else if hr.Pending() != (fed != ends[at]) {
+						return fmt.Errorf("message %d skipped: Pending=%v with %d fed", at, hr.Pending(), fed)
+					}
+					at++
+					continue
+				} else if err != nil {
+					return err
+				} else if msg == nil {
+					break
+				}
+				if !bytes.Equal(msg, stream[start():ends[at]]) {
+					return fmt.Errorf("message %d: got % x", at, msg)
+				} else if hr.Pending() != (fed > ends[at]) {
+					return fmt.Errorf("message %d: Pending=%v with %d fed", at, hr.Pending(), fed)
+				}
+				at++
+			}
+			if n == 0 && len(rec) > 0 {
+				return fmt.Errorf("stuck at %d bytes fed", fed)
+			}
+		}
+	}
+	if at != len(ends) {
+		return fmt.Errorf("got through %d messages, want %d", at, len(ends))
+	} else if hr.Pending() {
+		return errors.New("Pending after the last message")
+	} else if hr.Skip(HandshakeTypeNewSessionTicket) {
+		return errors.New("Skip with nothing buffered")
+	}
+	return nil
 }
 
 // rawMessage encodes a handshake message of typ with a body of n bytes counting up.
@@ -314,6 +368,40 @@ func TestHalfConn(t *testing.T) {
 				t.Errorf("content length=%d, want %d", len(got), len(content))
 			}
 		})
+	}
+}
+
+// TestHalfConnSeq checks Seq counts the records sealed or opened since SetAEAD, refused ones
+// not, and restarts at SetAEAD and Zeroize.
+func TestHalfConnSeq(t *testing.T) {
+	key := bytes.Repeat([]byte{3}, 16)
+	var iv [12]byte
+	var sealer, opener HalfConn
+	if err := sealer.SetAEAD(newGCM(t, key), &iv); err != nil {
+		t.Fatal(err)
+	} else if err = opener.SetAEAD(newGCM(t, key), &iv); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, SizeHeaderRecord+1+sealer.Overhead())
+	for i := range uint64(3) {
+		if sealer.Seq() != i || opener.Seq() != i {
+			t.Fatalf("record %d: Seq sealer=%d opener=%d", i, sealer.Seq(), opener.Seq())
+		}
+		rec, err := sealer.Seal(buf[:SizeHeaderRecord+1], ContentTypeApplicationData)
+		if err != nil {
+			t.Fatal(err)
+		} else if _, _, err = opener.Open(rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := sealer.Seal(buf[:SizeHeaderRecord+1:SizeHeaderRecord+1], ContentTypeApplicationData); err != lneto.ErrShortBuffer {
+		t.Fatalf("Seal without room err=%v", err)
+	} else if sealer.Seq() != 3 {
+		t.Errorf("refused Seal moved Seq to %d", sealer.Seq())
+	}
+	sealer.Zeroize()
+	if sealer.Seq() != 0 {
+		t.Errorf("Seq=%d after Zeroize", sealer.Seq())
 	}
 }
 

@@ -117,6 +117,9 @@ func (hc *HalfConn) Overhead() int {
 	return 1 + hc.aead.Overhead()
 }
 
+// Seq returns the records sealed or opened since SetAEAD: the sequence number of the next.
+func (hc *HalfConn) Seq() uint64 { return hc.seq }
+
 // HasKeys reports whether SetAEAD installed keys since the last Zeroize.
 func (hc *HalfConn) HasKeys() bool { return hc.aead != nil }
 
@@ -147,31 +150,34 @@ func NextRecord(b []byte) (ct ContentType, content []byte, n int, err error) {
 }
 
 // HandshakeReader reassembles handshake messages from record content, RFC 8446 5.1: a message
-// may span records and a record may carry several. With a buffer, Fill and Next return whole
-// messages; only a message, not a record's content, must fit the buffer. Without one, Discard
-// drops messages of one type, as a client does with NewSessionTicket after the handshake.
+// may span records and a record may carry several. Fill and Next return whole messages; only a
+// message, not a record's content, must fit the buffer. Skip drops one that does not, as a
+// client does with a large NewSessionTicket after the handshake.
 type HandshakeReader struct {
 	buf      []byte
 	off, end int // buf[off:end] is filled and not yet released.
 	held     int // Length of the message the last Next returned, still valid; 0 if none.
-	// Discard state.
-	hdr  [SizeHeaderHandshake]byte
-	hdrN uint8
-	skip int // Body bytes of the current message left to drop.
+	skip     int // Body bytes of a skipped message Fill still drops.
 }
 
-// Reset sets the reassembly buffer and drops all state. A nil buf leaves only Discard usable.
+// Reset sets the reassembly buffer and drops all state.
 func (hr *HandshakeReader) Reset(buf []byte) { *hr = HandshakeReader{buf: buf} }
 
-// Fill copies as much of content as fits and returns how much. Drain messages with Next until
-// it returns nil to make room for the rest. Callers reject empty handshake records, RFC 8446 5.1.
+// Fill drops what is left of a skipped message, then copies as much of content as fits. It
+// returns the bytes taken, dropped included. Drain messages with Next until it returns nil to
+// make room for the rest. Callers reject empty handshake records, RFC 8446 5.1.
 func (hr *HandshakeReader) Fill(content []byte) (n int) {
+	if hr.skip > 0 {
+		n = min(hr.skip, len(content))
+		hr.skip -= n
+		content = content[n:]
+	}
 	if hr.held == 0 && hr.off > 0 {
 		hr.compact() // Bytes move only while no message is held.
 	}
-	n = copy(hr.buf[hr.end:], content)
-	hr.end += n
-	return n
+	copied := copy(hr.buf[hr.end:], content)
+	hr.end += copied
+	return n + copied
 }
 
 // Next releases the message it returned last and returns the next whole one, header included,
@@ -194,31 +200,27 @@ func (hr *HandshakeReader) Next() (msg []byte, err error) {
 	return nil, nil
 }
 
-// Pending reports bytes filled after the message Next returned last, which RFC 8446 5.1
-// forbids across a key change. Bytes not yet filled are the caller's to account.
-func (hr *HandshakeReader) Pending() bool { return hr.end > hr.off+hr.held }
+// Pending reports bytes filled after the message Next returned last, or a skipped message not
+// yet dropped whole: RFC 8446 5.1 forbids both across a key change and before a record of another
+// type. Bytes not yet filled are the caller's to account.
+func (hr *HandshakeReader) Pending() bool { return hr.end > hr.off+hr.held || hr.skip > 0 }
 
-// Discard drops whole messages of type allow from content, across calls and without a buffer.
-// Any other type returns it with [lneto.ErrMismatch].
-func (hr *HandshakeReader) Discard(content []byte, allow HandshakeType) (mismatch HandshakeType, err error) {
-	for len(content) > 0 {
-		if hr.skip > 0 {
-			n := min(hr.skip, len(content))
-			hr.skip -= n
-			content = content[n:]
-			continue
-		}
-		n := copy(hr.hdr[hr.hdrN:], content)
-		hr.hdrN += uint8(n)
-		content = content[n:]
-		if int(hr.hdrN) < len(hr.hdr) {
-			return 0, nil
-		} else if typ := HandshakeType(hr.hdr[0]); typ != allow {
-			return typ, lneto.ErrMismatch
-		}
-		hr.hdrN, hr.skip = 0, uint24(hr.hdr[1:])
+// Skip releases the message Next returned last, then drops the next one, buffered whole or in
+// part, if its header is in and its type is allow. Fill drops the rest of its body as it
+// arrives. It reports whether a message was skipped; meant after Next returns [lneto.ErrBufferFull].
+func (hr *HandshakeReader) Skip(allow HandshakeType) bool {
+	hr.off += hr.held
+	hr.held = 0
+	filled := hr.buf[hr.off:hr.end]
+	if len(filled) < SizeHeaderHandshake || HandshakeType(filled[0]) != allow {
+		return false
 	}
-	return 0, nil
+	n := SizeHeaderHandshake + uint24(filled[1:])
+	drop := min(n, len(filled))
+	clear(filled[:drop])
+	hr.off += drop
+	hr.skip = n - drop
+	return true
 }
 
 func (hr *HandshakeReader) compact() {

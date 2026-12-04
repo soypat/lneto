@@ -41,6 +41,8 @@ type clientTest struct {
 	pending      tlsraw.HandshakeType                  // Message handed to the client with handshake bytes pending behind it.
 	tamper       tlsraw.HandshakeType                  // Message the server flips one byte of, after adding it to its transcript.
 	tamperAt     int                                   // Body offset of the flipped byte, from the end when negative.
+	post         []byte                                // Messages the server seals in one record after its Finished; nil for a KeyUpdate requesting the client's.
+	postEarly    bool                                  // post reaches the client before its flight, while it owes it.
 	wantErr      error                                 // First error of the client, nil for a handshake it completes.
 	wantAlert    tlsraw.AlertDescription               // Alert a failed client sends when wantErr is not an alert itself.
 }
@@ -48,6 +50,18 @@ type clientTest struct {
 // TestClientHandshake runs a client against a server made of handshakeCommon's server side and
 // test glue that answers the client's real flights. Each row breaks one thing a server sends.
 func TestClientHandshake(t *testing.T) {
+	tests, scfg := clientTests(t)
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if err := test.run(&scfg); err != test.wantErr {
+				t.Errorf("want error %v, got %v", test.wantErr, err)
+			}
+		})
+	}
+}
+
+// clientTests are TestClientHandshake's rows and the server Config they run against.
+func clientTests(t *testing.T) ([]clientTest, Config) {
 	const (
 		sh   = tlsraw.HandshakeTypeServerHello
 		ee   = tlsraw.HandshakeTypeEncryptedExtensions
@@ -55,7 +69,10 @@ func TestClientHandshake(t *testing.T) {
 		cert = tlsraw.HandshakeTypeCertificate
 		cv   = tlsraw.HandshakeTypeCertificateVerify
 		fin  = tlsraw.HandshakeTypeFinished
+		nst  = tlsraw.HandshakeTypeNewSessionTicket
+		ku   = tlsraw.HandshakeTypeKeyUpdate
 	)
+	ticket := rawMsg(nst, make([]byte, 20)...) // Contents are never read.
 	scred, ccred := newTestCred(t, 's'), newTestCred(t, 'c')
 	hybrid := testHybrid()
 	withALPN := func(cfg *Config, _ *ConnResources) { cfg.ALPN = "h2" }
@@ -69,9 +86,10 @@ func TestClientHandshake(t *testing.T) {
 			cfg.Credential = &testCred{cert: append(bytes.Clone(scred.cert), make([]byte, pad)...), key: scred.key, n: n}
 		}
 	}
-	// certBufPad pads a one certificate chain so the Certificate body fills the client's certBuf:
-	// context, list length, then one entry of length, leaf and empty extensions.
-	certBufPad := len(testResources().HandshakeBuf)/2 - (1 + 3 + 3 + len(scred.cert) + 2)
+	// certBufPad pads a one certificate chain so the Certificate message fills the client's certBuf,
+	// as it does the reassembly half: header, context, list length, then one entry of length, leaf
+	// and empty extensions.
+	certBufPad := len(testResources().HandshakeBuf)/2 - (tlsraw.SizeHeaderHandshake + 1 + 3 + 3 + len(scred.cert) + 2)
 	// noSNI sends no server_name. The Verifier still checks ExpectName.
 	noSNI := func(cfg *Config, _ *ConnResources) { cfg.SendServerName = "" }
 	share := []byte{0, 0x1d, 0, 1, 9} // A well formed server KeyShareEntry, for where none belongs.
@@ -162,6 +180,19 @@ func TestClientHandshake(t *testing.T) {
 		{name: "server Finished", tamper: fin, tamperAt: -1, wantErr: tlsraw.AlertDecryptError},
 		{name: "pending at Finished", pending: fin, wantErr: tlsraw.AlertUnexpectedMessage},
 		{name: "Finished skipped", skip: fin, wantErr: errStillWaiting}, // The client never writes its flight.
+		// Post-handshake, RFC 8446 4.6. Rows without post round-trip a requested KeyUpdate.
+		{name: "KeyUpdate not requested", post: rawMsg(ku, 0)},
+		{name: "KeyUpdate before client flight", post: rawMsg(ku, 1), postEarly: true}, // 4.6.3: after the server's Finished.
+		{name: "NewSessionTicket", post: ticket},
+		{name: "NewSessionTicket then KeyUpdate", post: slices.Concat(ticket, rawMsg(ku, 1))},
+		// 4.6.1 Note: a server not requesting client authentication may send tickets with its Finished, as crypto/tls does.
+		{name: "NewSessionTicket before client Finished", post: ticket, postEarly: true},
+		{name: "pending at KeyUpdate", post: rawMsg(ku, 1), pending: ku, wantErr: tlsraw.AlertUnexpectedMessage}, // 5.1.
+		{name: "KeyUpdate empty", post: rawMsg(ku), wantErr: tlsraw.AlertDecodeError},
+		{name: "KeyUpdate long", post: rawMsg(ku, 1, 0), wantErr: tlsraw.AlertDecodeError},
+		{name: "KeyUpdate value", post: rawMsg(ku, 2), wantErr: tlsraw.AlertIllegalParameter},
+		// Post-handshake authentication is never offered.
+		{name: "post-handshake CertificateRequest", post: rawMsg(cr, 0, 0, 0), wantErr: tlsraw.AlertUnexpectedMessage},
 		// Client authentication, checked by the server.
 		{name: "mutual ALPN", certReq: true, alpn: "h2", client: func(cfg *Config, res *ConnResources) {
 			withCred(cfg, res)
@@ -173,14 +204,7 @@ func TestClientHandshake(t *testing.T) {
 		{name: "server rejects client", certReq: true, client: withCred, wantErr: tlsraw.AlertBadCertificate,
 			server: func(cfg *Config) { cfg.Verifier = alertVerifier(tlsraw.AlertBadCertificate) }},
 	}
-	scfg := testServerConfig(scred)
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			if err := test.run(&scfg); err != test.wantErr {
-				t.Errorf("want error %v, got %v", test.wantErr, err)
-			}
-		})
-	}
+	return tests, testServerConfig(scred)
 }
 
 // run has a client from the valid baseline, changed by test.client, handshake with a server
@@ -234,6 +258,12 @@ func (test *clientTest) run(scfg *Config) error {
 	} else if !client.wantFlight() {
 		return errStillWaiting
 	}
+	var requested bool
+	if test.postEarly {
+		if requested, err = test.deliverPost(&client, cres, &crk, &server, buf); err != nil {
+			return err
+		}
+	}
 	e.Reset(out, 0)
 	if alert, side := client.writeFlight(&crk, &e); side != SideOK {
 		return test.clientFailed(&client, cres, alert, side)
@@ -246,7 +276,73 @@ func (test *clientTest) run(scfg *Config) error {
 	} else if err = sealOpen(buf, &crk.out, &server.rk.in); err != nil {
 		return err
 	}
-	return sealOpen(buf, &server.rk.out, &crk.in)
+	if !test.postEarly {
+		if requested, err = test.deliverPost(&client, cres, &crk, &server, buf); err != nil {
+			return err
+		}
+	}
+	if requested {
+		e.Reset(out, 0)
+		if err = client.errReason(client.writeKeyUpdate(&crk, &e)); err != nil {
+			return fmt.Errorf("client KeyUpdate: %w", err)
+		} else if err = server.readKeyUpdate(out[:e.Len()]); err != nil {
+			return err
+		}
+	}
+	if err = sealOpen(buf, &crk.out, &server.rk.in); err != nil {
+		return err
+	} else if err = sealOpen(buf, &server.rk.out, &crk.in); err != nil {
+		return err
+	}
+	// Half-close each way: the client ends once both are closed, its keys wiped.
+	client.closeWrite(&crk)
+	if client.ended() || crk.out.HasKeys() || !crk.in.HasKeys() {
+		return errors.New("closeWrite closed more than the write half")
+	}
+	client.closeRead(&crk)
+	if !client.ended() || client.failed() || crk.in.HasKeys() {
+		return errors.New("client not closed once both halves are")
+	}
+	return nil
+}
+
+// deliverPost seals test.post, or a KeyUpdate requesting the client's, into one record with the
+// server's application key, which it updates after each KeyUpdate. The client handles each
+// message with what follows it pending. It reports whether the client owes a KeyUpdate.
+func (test *clientTest) deliverPost(client *clientHandshake, cres ConnResources, crk *recordKeys, server *testServer, buf []byte) (requested bool, err error) {
+	post := test.post
+	if post == nil {
+		post = rawMsg(tlsraw.HandshakeTypeKeyUpdate, 1)
+	}
+	var e tlsraw.Encoder
+	e.Reset(buf, 0)
+	rec := e.StartRecord(tlsraw.ContentTypeApplicationData)
+	e.Bytes(post)
+	e.SealRecord(&server.rk.out, rec, tlsraw.ContentTypeHandshake)
+	if err = e.Err(); err != nil {
+		return false, err
+	}
+	for msgs := post; len(msgs) > 0; {
+		if tlsraw.HandshakeType(nextMessage(&msgs)[0]) == tlsraw.HandshakeTypeKeyUpdate {
+			if err = server.common.asError(server.common.updateOwn(&server.rk)); err != nil {
+				return false, err
+			}
+		}
+	}
+	content, ct, err := crk.in.Open(buf[:e.Len()])
+	if err != nil || ct != tlsraw.ContentTypeHandshake {
+		return false, tlsraw.AlertBadRecordMAC
+	}
+	for len(content) > 0 {
+		msg := nextMessage(&content)
+		pending := len(content) > 0 || test.pending == tlsraw.HandshakeType(msg[0])
+		req, alert, side := client.handlePost(crk, msg, pending)
+		if side != SideOK {
+			return false, test.clientFailed(client, cres, alert, side)
+		}
+		requested = requested || req
+	}
+	return requested, nil
 }
 
 // testServer is the server TestClientHandshake runs against: handshakeCommon's server side plus
@@ -457,6 +553,24 @@ func (s *testServer) read(rec []byte) error {
 		return fmt.Errorf("client flight ends before %v", want)
 	}
 	return s.common.asError(s.common.installPeerApp(&s.rk))
+}
+
+// readKeyUpdate opens the client's KeyUpdate record, which must not request the server's, and
+// updates the server's read key.
+func (s *testServer) readKeyUpdate(rec []byte) error {
+	content, ct, err := s.rk.in.Open(rec)
+	if err != nil || ct != tlsraw.ContentTypeHandshake {
+		return tlsraw.AlertBadRecordMAC
+	} else if want := rawMsg(tlsraw.HandshakeTypeKeyUpdate, 0); !bytes.Equal(content, want) {
+		return fmt.Errorf("client KeyUpdate % x, want % x", content, want)
+	}
+	return s.common.asError(s.common.updatePeer(&s.rk))
+}
+
+// rawMsg encodes a handshake message of typ with body.
+func rawMsg(typ tlsraw.HandshakeType, body ...byte) []byte {
+	n := len(body)
+	return append([]byte{byte(typ), byte(n >> 16), byte(n >> 8), byte(n)}, body...)
 }
 
 // deliver seals the server's flight into one record with srk.out after test.tamper, and has
@@ -827,10 +941,11 @@ const (
 	opReset
 	opHello
 	opHandleBad // A Finished where a ServerHello is due.
+	opEnd
 )
 
 func (op lifeOp) String() string {
-	return [...]string{opConfigure: "configure", opReset: "reset", opHello: "hello", opHandleBad: "handleBad"}[op]
+	return [...]string{opConfigure: "configure", opReset: "reset", opHello: "hello", opHandleBad: "handleBad", opEnd: "end"}[op]
 }
 
 type lifeStep struct {
@@ -856,6 +971,14 @@ func TestClientHandshakeLifecycle(t *testing.T) {
 			{opConfigure, nil}, {opHello, nil}, {opHandleBad, tlsraw.AlertUnexpectedMessage}, {opConfigure, lneto.ErrBadState},
 			{opReset, nil}, {opHello, nil},
 		}},
+		// end closes a running handshake and keeps a failed one failed; either way only reset leaves.
+		{name: "end mid handshake", steps: []lifeStep{
+			{opConfigure, nil}, {opHello, nil}, {opEnd, nil}, {opConfigure, lneto.ErrBadState}, {opReset, nil}, {opHello, nil},
+		}},
+		{name: "end after failure", steps: []lifeStep{
+			{opConfigure, nil}, {opHello, nil}, {opHandleBad, tlsraw.AlertUnexpectedMessage}, {opEnd, nil},
+			{opConfigure, lneto.ErrBadState}, {opReset, nil}, {opConfigure, nil}, {opHello, nil},
+		}},
 	}
 	cfg := testConfig(nil)
 	finished := []byte{byte(tlsraw.HandshakeTypeFinished), 0, 0, 0}
@@ -869,6 +992,7 @@ func TestClientHandshakeLifecycle(t *testing.T) {
 				var e tlsraw.Encoder
 				e.Reset(buf, 0)
 				var err error
+				wasFailed := hs.failed()
 				switch step.op {
 				case opConfigure:
 					err = hs.configure(&cfg, res)
@@ -878,14 +1002,20 @@ func TestClientHandshakeLifecycle(t *testing.T) {
 					err = hs.errReason(hs.writeHello(&e))
 				case opHandleBad:
 					err = hs.errReason(hs.handle(&rk, finished, false))
+				case opEnd:
+					hs.end(&rk)
+					if !hs.ended() || hs.failed() != wasFailed {
+						t.Fatalf("step %d %v: ended=%v failed=%v, was failed %v", i, step.op, hs.ended(), hs.failed(), wasFailed)
+					}
 				}
 				if err != step.wantErr {
 					t.Fatalf("step %d %v: want error %v, got %v", i, step.op, step.wantErr, err)
 				}
 				failed := err != nil && err != lneto.ErrBadState
-				if (failed || step.op == opReset) && keyed(res) {
+				wiping := step.op == opReset || step.op == opEnd
+				if (failed || wiping) && keyed(res) {
 					t.Fatalf("step %d %v: key shares survived", i, step.op)
-				} else if step.op == opReset && (rk.in.HasKeys() || rk.out.HasKeys()) {
+				} else if wiping && (rk.in.HasKeys() || rk.out.HasKeys()) {
 					t.Fatalf("step %d %v: record keys survived", i, step.op)
 				}
 			}
