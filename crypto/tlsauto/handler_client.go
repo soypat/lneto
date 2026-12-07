@@ -23,7 +23,7 @@ const (
 type HandlerClient struct {
 	hs   clientHandshake        // Handshake, ConnResources' instances and HandshakeBuf.
 	keys recordKeys             // Record protection, both directions. A wiped half is a closed one.
-	hr   tlsraw.HandshakeReader // HandshakeBuf's first half: handshake messages, then post-handshake ones.
+	hr   tlsraw.HandshakeReader // hs.recvBuf: handshake messages, then post-handshake ones.
 	// The first failure, until Reset. nil when h ended without failure.
 	err   error
 	alert tlsraw.AlertDescription // Alert behind err, sent or received per side.
@@ -40,7 +40,7 @@ type HandlerClient struct {
 // ready to Open when configured. Valid in any state.
 func (h *HandlerClient) Reset() {
 	h.hs.reset(&h.keys)
-	buf := h.hs.common.res.reassemblyBuf()
+	buf := h.hs.recvBuf()
 	clear(buf)
 	h.hr.Reset(buf)
 	h.err, h.alert, h.side, h.oweKeyUpdate = nil, 0, SideOK, false
@@ -53,7 +53,7 @@ func (h *HandlerClient) Configure(cfg *Config, res ConnResources) error {
 	if err := h.hs.configure(cfg, res); err != nil {
 		return err
 	}
-	h.hr.Reset(h.hs.common.res.reassemblyBuf())
+	h.hr.Reset(h.hs.recvBuf())
 	return nil
 }
 
@@ -71,6 +71,7 @@ func (h *HandlerClient) Open(dst []byte) (n int, err error) {
 		clear(dst)
 		return 0, h.fail(alert, SideUnsent, side.error(alert, h.hs.localErr())) // Nothing reached the peer.
 	}
+	h.hr.Reset(h.hs.recvBuf()) // Behind the ClientHello copy until the ServerHello.
 	return e.Len(), nil
 }
 
@@ -181,11 +182,16 @@ func (h *HandlerClient) recvHandshake(content []byte) error {
 					return h.failStep(alert, side)
 				}
 				h.oweKeyUpdate = h.oweKeyUpdate || requested
-			} else if alert, side := h.hs.handle(&h.keys, msg, pending); side != SideOK {
+				continue
+			} else if tlsraw.HandshakeType(msg[0]) == tlsraw.HandshakeTypeCertificate {
+				msg = h.hr.Hold() // Its chain is read in place until CertificateVerify.
+			}
+			if alert, side := h.hs.handle(&h.keys, msg, pending); side != SideOK {
 				return h.failStep(alert, side)
-			} else if h.hs.wantFlight() {
-				// Server Finished, ending its record: post-handshake messages follow in a clear buffer.
-				buf := h.hs.common.res.reassemblyBuf()
+			} else if h.hs.keyChanged() {
+				// ServerHello or server Finished, ending its record: what follows goes to a clear
+				// buffer, all of HandshakeBuf.
+				buf := h.hs.recvBuf()
 				clear(buf)
 				h.hr.Reset(buf)
 			}
@@ -383,10 +389,10 @@ func (h *HandlerClient) fail(alert tlsraw.AlertDescription, side AlertSide, err 
 	return h.err
 }
 
-// release wipes the reassembly half of HandshakeBuf once h ended.
+// release wipes HandshakeBuf once h ended.
 func (h *HandlerClient) release() {
 	if h.hs.ended() {
-		buf := h.hs.common.res.reassemblyBuf()
+		buf := h.hs.recvBuf()
 		clear(buf)
 		h.hr.Reset(buf)
 	}

@@ -98,6 +98,7 @@ func TestHandshakeReader(t *testing.T) {
 		bodies  []int // Body lengths of the messages written back to back.
 		chunk   int   // Bytes per Fill call, one record's content; 0 for the whole stream at once.
 		buf     int   // HandshakeReader buffer length.
+		hold    int   // 1-based message Held until the stream ends; 0 for none.
 		wantErr error
 	}{
 		{name: "one message", bodies: []int{10}, buf: 64},
@@ -110,6 +111,14 @@ func TestHandshakeReader(t *testing.T) {
 		{name: "message fills buffer", bodies: []int{60, 60}, chunk: 13, buf: 64},
 		{name: "message past buffer", bodies: []int{61}, buf: 64, wantErr: lneto.ErrBufferFull},
 		{name: "message past buffer after others", bodies: []int{3, 200}, chunk: 5, buf: 64, wantErr: lneto.ErrBufferFull},
+		// Hold keeps a message, as a Certificate until CertificateVerify: each later one fits behind it.
+		{name: "hold with messages behind", bodies: []int{7, 30, 2, 11}, chunk: 9, buf: 64, hold: 2},
+		{name: "hold byte at a time", bodies: []int{5, 20, 3, 9}, chunk: 1, buf: 64, hold: 2},
+		{name: "hold record past buffer", bodies: []int{3, 40, 16}, buf: 64, hold: 2},
+		{name: "hold and next fill buffer", bodies: []int{3, 40, 16}, chunk: 5, buf: 64, hold: 2},
+		{name: "hold last", bodies: []int{3, 56}, chunk: 5, buf: 64, hold: 2},
+		{name: "hold and next past buffer", bodies: []int{3, 40, 17}, chunk: 5, buf: 64, hold: 2, wantErr: lneto.ErrBufferFull},
+		{name: "hold and next past buffer at once", bodies: []int{40, 17}, buf: 64, hold: 1, wantErr: lneto.ErrBufferFull},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -120,7 +129,7 @@ func TestHandshakeReader(t *testing.T) {
 				ends = append(ends, len(stream))
 			}
 			chunk := cmp.Or(tt.chunk, len(stream))
-			if err := runHandshakeReader(make([]byte, tt.buf), stream, ends, chunk); err != tt.wantErr {
+			if err := runHandshakeReader(make([]byte, tt.buf), stream, ends, chunk, tt.hold); err != tt.wantErr {
 				t.Errorf("want error %v, got %v", tt.wantErr, err)
 			}
 		})
@@ -128,11 +137,15 @@ func TestHandshakeReader(t *testing.T) {
 }
 
 // runHandshakeReader fills a HandshakeReader over buf with stream, chunk bytes per record, and
-// drains messages after every Fill. stream's messages end at ends. It returns Next's error or
-// what the reader got wrong.
-func runHandshakeReader(buf, stream []byte, ends []int, chunk int) error {
+// drains messages after every Fill, holding the 1-based message hold. stream's messages end at
+// ends. It returns Next's error or what the reader got wrong.
+func runHandshakeReader(buf, stream []byte, ends []int, chunk, hold int) error {
 	var hr HandshakeReader
 	hr.Reset(buf)
+	if hr.Hold() != nil {
+		return errors.New("Hold with no message")
+	}
+	var held []byte
 	fed, got := 0, 0
 	for rec := range slices.Chunk(stream, chunk) {
 		for len(rec) > 0 {
@@ -150,6 +163,13 @@ func runHandshakeReader(buf, stream []byte, ends []int, chunk int) error {
 				if got > 0 {
 					start = ends[got-1]
 				}
+				if got+1 == hold {
+					pending := hr.Pending()
+					if msg = hr.Hold(); hr.Pending() != pending {
+						return fmt.Errorf("message %d: Hold changed Pending to %v", got, !pending)
+					}
+					held = msg
+				}
 				hr.Fill(nil) // msg stays valid until the next Next, whatever Fill does.
 				if !bytes.Equal(msg, stream[start:ends[got]]) || cap(msg) != len(msg) {
 					return fmt.Errorf("message %d: got % x", got, msg)
@@ -165,6 +185,8 @@ func runHandshakeReader(buf, stream []byte, ends []int, chunk int) error {
 	}
 	if got != len(ends) {
 		return fmt.Errorf("got %d messages, want %d", got, len(ends))
+	} else if hold > 0 && !bytes.Equal(held, stream[ends[hold-1]-len(held):ends[hold-1]]) {
+		return fmt.Errorf("held message %d overwritten: % x", hold-1, held)
 	}
 	return nil
 }

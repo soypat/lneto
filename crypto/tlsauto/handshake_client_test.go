@@ -86,10 +86,6 @@ func clientTests(t *testing.T) ([]clientTest, Config) {
 			cfg.Credential = &testCred{cert: append(bytes.Clone(scred.cert), make([]byte, pad)...), key: scred.key, n: n}
 		}
 	}
-	// certBufPad pads a one certificate chain so the Certificate message fills the client's certBuf,
-	// as it does the reassembly half: header, context, list length, then one entry of length, leaf
-	// and empty extensions.
-	certBufPad := len(testResources().HandshakeBuf)/2 - (tlsraw.SizeHeaderHandshake + 1 + 3 + 3 + len(scred.cert) + 2)
 	// noSNI sends no server_name. The Verifier still checks ExpectName.
 	noSNI := func(cfg *Config, _ *ConnResources) { cfg.SendServerName = "" }
 	share := []byte{0, 0x1d, 0, 1, 9} // A well formed server KeyShareEntry, for where none belongs.
@@ -99,6 +95,11 @@ func clientTests(t *testing.T) ([]clientTest, Config) {
 		// Every length differs from X25519's: the client must use the selected group's.
 		{name: "second group", group: hybrid.ID, client: func(_ *Config, res *ConnResources) {
 			res.KeyExchanges = append(res.KeyExchanges, testHybrid())
+		}},
+		// The ServerHello is received behind the ClientHello copy kept for the transcript.
+		{name: "hello and ServerHello fill HandshakeBuf", group: hybrid.ID, client: func(cfg *Config, res *ConnResources) {
+			res.KeyExchanges = append(res.KeyExchanges, testHybrid())
+			res.HandshakeBuf = make([]byte, clientHelloLen(cfg, res)+serverHelloLen(res))
 		}},
 		// ServerHello.
 		{name: "suite not offered", saySuite: uint16(tlsraw.SuiteChaCha20Poly1305SHA256), wantErr: tlsraw.AlertIllegalParameter},
@@ -166,8 +167,6 @@ func clientTests(t *testing.T) ([]clientTest, Config) {
 			wantErr: tlsraw.AlertUnsupportedExtension},
 		{name: "chain at limit", server: chain(maxPeerCerts, 0)},
 		{name: "chain too long", server: chain(maxPeerCerts+1, 0), wantErr: errChainTooLong, wantAlert: tlsraw.AlertInternalError},
-		{name: "Certificate fills certBuf", server: chain(1, certBufPad)},
-		{name: "Certificate past certBuf", server: chain(1, certBufPad+1), wantErr: errMessageTooLarge, wantAlert: tlsraw.AlertInternalError},
 		{name: "Certificate skipped", skip: cert, wantErr: tlsraw.AlertUnexpectedMessage},
 		// Server CertificateVerify.
 		{name: "server scheme", tamper: cv, tamperAt: 0, wantErr: tlsraw.AlertIllegalParameter},
@@ -747,7 +746,7 @@ func (h *x25519MLKEM768) Zeroize() {
 
 // TestClientHello configures a client from a mutated valid baseline and checks the ClientHello
 // it writes offers exactly what its Config and ConnResources describe, or that configure refuses
-// a hello certBuf or a record could not fit, or a client flight a record could not fit.
+// a hello HandshakeBuf or a record could not fit, or a client flight a record could not fit.
 func TestClientHello(t *testing.T) {
 	errEntropy := errors.New("test: no entropy")
 	// big makes a hello of about 700 bytes.
@@ -775,14 +774,16 @@ func TestClientHello(t *testing.T) {
 			big(cfg)
 			cfg.SendServerName, cfg.ALPN = "", ""
 		}},
-		// The hello is kept in certBuf for the transcript until ServerHello.
-		{name: "hello fills certBuf", mutate: func(cfg *Config, res *ConnResources) {
+		// The hello is kept in HandshakeBuf for the transcript, the largest ServerHello received behind it.
+		{name: "hello and ServerHello fill HandshakeBuf", mutate: func(cfg *Config, res *ConnResources) {
 			big(cfg)
-			res.HandshakeBuf = make([]byte, 2*clientHelloLen(cfg, res))
+			res.KeyExchanges = append(res.KeyExchanges, testHybrid())
+			res.HandshakeBuf = make([]byte, clientHelloLen(cfg, res)+serverHelloLen(res))
 		}},
-		{name: "hello past certBuf", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, res *ConnResources) {
+		{name: "hello and ServerHello past HandshakeBuf", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, res *ConnResources) {
 			big(cfg)
-			res.HandshakeBuf = make([]byte, 2*clientHelloLen(cfg, res)-2)
+			res.KeyExchanges = append(res.KeyExchanges, testHybrid())
+			res.HandshakeBuf = make([]byte, clientHelloLen(cfg, res)+serverHelloLen(res)-1)
 		}},
 		// The client flight is one record: Certificate with the chain, a CertificateVerify and Finished.
 		{name: "flight past record", wantErr: lneto.ErrInvalidConfig, mutate: func(cfg *Config, _ *ConnResources) {

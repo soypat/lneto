@@ -163,7 +163,7 @@ func errReason(client *HandlerClient) string {
 // x509Verifier trusts one pinned self-signed Ed25519 leaf for the name it holds.
 type x509Verifier struct{ leaf []byte }
 
-func (v x509Verifier) VerifyPeer(chain CertChain, scheme uint16, peerIsServer bool, expectName, msg, sig []byte) error {
+func (v x509Verifier) VerifyPeer(chain CertChain, scheme uint16, peerIsServer bool, expectName string, msg, sig []byte) error {
 	der, err := chain.CertView(0)
 	if err != nil || !peerIsServer || scheme != schemeEd25519 || !bytes.Equal(der, v.leaf) {
 		return errBadSig

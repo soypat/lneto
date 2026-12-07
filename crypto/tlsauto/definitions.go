@@ -145,10 +145,11 @@ type ConnResources struct {
 	// Required [1..4] with distinct IDs and Exchanger instances, since all are keyed at once.
 	// Each share is a key generation per handshake, slow for P-256 on MCUs: offer one group when the server's is known.
 	KeyExchanges []KeyExchange
-	// HandshakeBuf is split in two halves: the first reassembles handshake messages, then the
-	// server's post-handshake ones; the second keeps the peer Certificate until CertificateVerify
-	// and is wiped after the handshake. Required [>= 1024]; each half must fit the whole
-	// Certificate message, so public server chains of 2.5-4 KB need 8192-10240.
+	// HandshakeBuf reassembles received handshake messages, then the server's post-handshake ones.
+	// It keeps a ClientHello copy until the ServerHello and the peer Certificate in place until
+	// CertificateVerify. Required [>= 1024]; must fit the ClientHello and the largest ServerHello
+	// together, then the Certificate message and up to 520 bytes of CertificateVerify, so public
+	// server chains of 2.5-4 KB need 3072-4608.
 	HandshakeBuf []byte
 
 	// suite and kex are 1+index of the negotiated Suite and KeyExchange, 0 before negotiation.
@@ -312,7 +313,7 @@ func (res *ConnResources) zeroizeExchangers() {
 }
 
 // zeroize wipes every instance, not only the negotiated ones, and forgets the negotiation.
-// HandshakeBuf is left to the handshake, which wipes it by halves.
+// HandshakeBuf is left to the handshake and the handler, which wipe what each wrote.
 func (res *ConnResources) zeroize() {
 	res.zeroizeExchangers()
 	for i := range res.Suites {
@@ -324,12 +325,6 @@ func (res *ConnResources) zeroize() {
 	}
 	res.suite, res.kex = 0, 0
 }
-
-// certBuf is the half of HandshakeBuf that keeps the peer's Certificate until CertificateVerify.
-func (res *ConnResources) certBuf() []byte { return res.HandshakeBuf[len(res.HandshakeBuf)/2:] }
-
-// reassemblyBuf is the half of HandshakeBuf that reassembles received handshake messages.
-func (res *ConnResources) reassemblyBuf() []byte { return res.HandshakeBuf[:len(res.HandshakeBuf)/2] }
 
 // recordKeys is the record protection of both directions. The AEADs belong to the negotiated Suite.
 type recordKeys struct {

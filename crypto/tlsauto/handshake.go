@@ -46,8 +46,7 @@ type handshakeCommon struct {
 	// peerSchemes is the peer's signature_algorithms: what it accepts in our CertificateVerify.
 	peerSchemes [maxOfferedScheme]uint16
 	nPeerScheme uint8
-	// chain views the peer's Certificate kept in res.certBuf, since the
-	// HandshakeReader moves its bytes before CertificateVerify arrives.
+	// chain views the peer's Certificate message in place, which the handler holds until CertificateVerify.
 	chain peerChain
 
 	cv            [tlsraw.SizeCVContentPrefix + maxHashSize]byte
@@ -72,6 +71,7 @@ func (common *handshakeCommon) reset(rk *recordKeys) {
 
 // wipeHandshake wipes what only the handshake needs: key schedule, secrets, key shares and
 // the peer chain. Record keys and application secrets stay live, and so do the negotiated Suite's AEADs.
+// HandshakeBuf is not touched: the handler may hold post-handshake messages in it.
 func (common *handshakeCommon) wipeHandshake() {
 	common.ks.Zeroize()
 	common.res.zeroizeExchangers()
@@ -79,7 +79,6 @@ func (common *handshakeCommon) wipeHandshake() {
 	clear(common.shared[:])
 	clear(common.ownHS[:])
 	clear(common.peerHS[:])
-	clear(common.res.certBuf())
 	common.chain = peerChain{}
 }
 
@@ -311,19 +310,11 @@ var (
 	errChainTooLong    = errors.New("tlsauto: cert chain too long")
 )
 
-// readCertificate copies the peer's Certificate message, RFC 8446 4.4.2, into
-// certBuf and views its chain. Its certificate_request_context must be empty,
-// as RFC 8446 4.3.2 requires outside post-handshake authentication.
+// readCertificate views the chain of the peer's Certificate message, RFC 8446 4.4.2, in place:
+// msg must stay valid until readCertificateVerify. Its certificate_request_context must be
+// empty, as RFC 8446 4.3.2 requires outside post-handshake authentication.
 func (common *handshakeCommon) readCertificate(msg []byte) (tlsraw.AlertDescription, AlertSide) {
-	body := msg[tlsraw.SizeHeaderHandshake:]
-	certBuf := common.res.certBuf()
-	if len(msg) > len(certBuf) {
-		// The whole message, as the reassembly half bounds it: both halves take the same Certificates.
-		return common.fault(errMessageTooLarge, tlsraw.AlertInternalError)
-	}
-	// Copied out because HandshakeReader.Next moves its buffer before CertificateVerify arrives.
-	body = certBuf[:copy(certBuf, body)]
-	reqCtx, list, err := tlsraw.DecodeCertificate(body)
+	reqCtx, list, err := tlsraw.DecodeCertificate(msg[tlsraw.SizeHeaderHandshake:])
 	if err != nil || len(reqCtx) != 0 {
 		return tlsraw.AlertDecodeError, SideSent
 	}

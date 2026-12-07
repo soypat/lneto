@@ -49,8 +49,8 @@ const (
 type clientHandshake struct {
 	common handshakeCommon // Named, not embedded: common steps are reachable only through the state machine.
 	state  clientState
-	// helloLen is the length of the ClientHello copied to the start of common.res.certBuf()
-	// until ServerHello picks the transcript hash. The server Certificate later overwrites it.
+	// helloLen is the length of the ClientHello copied to the start of HandshakeBuf until
+	// ServerHello picks the transcript hash. Received messages go behind it, see recvBuf.
 	helloLen uint16
 }
 
@@ -74,7 +74,7 @@ func (hs *clientHandshake) configure(cfg *Config, res ConnResources) error {
 // reset wipes record keys, every instance and the handshake, leaving a configured hs ready. Valid in any state.
 func (hs *clientHandshake) reset(rk *recordKeys) {
 	hs.common.reset(rk)
-	hs.helloLen = 0
+	hs.dropHello()
 	if hs.state != clientUnconfigured {
 		hs.state = clientReady
 	}
@@ -92,7 +92,7 @@ func (hs *clientHandshake) mustState(lo, hi clientState) {
 func (hs *clientHandshake) fail() {
 	hs.common.wipeHandshake()
 	hs.common.wipeApp()
-	hs.helloLen = 0
+	hs.dropHello()
 	hs.state = clientFailed
 }
 
@@ -104,11 +104,21 @@ func (hs *clientHandshake) end(rk *recordKeys) {
 		panic("tlsauto: client end unconfigured")
 	}
 	hs.common.reset(rk)
-	hs.helloLen = 0
+	hs.dropHello()
 	if hs.state != clientFailed {
 		hs.state = clientClosed
 	}
 }
+
+// dropHello wipes the ClientHello copy, freeing all of HandshakeBuf for received messages.
+func (hs *clientHandshake) dropHello() {
+	clear(hs.common.res.HandshakeBuf[:hs.helloLen])
+	hs.helloLen = 0
+}
+
+// recvBuf is the part of HandshakeBuf received messages may use: behind the ClientHello copy
+// until the ServerHello, then all of it.
+func (hs *clientHandshake) recvBuf() []byte { return hs.common.res.HandshakeBuf[hs.helloLen:] }
 
 func (hs *clientHandshake) failed() bool { return hs.state == clientFailed }
 
@@ -298,6 +308,12 @@ func (hs *clientHandshake) closeRead(rk *recordKeys) {
 }
 
 func (hs *clientHandshake) wantFlight() bool { return hs.state == clientWantFlight }
+
+// keyChanged reports the message handled last changed the read key: the ServerHello or the
+// server Finished. RFC 8446 5.1 leaves no handshake bytes behind either.
+func (hs *clientHandshake) keyChanged() bool {
+	return hs.state == clientWaitEncryptedExtensions || hs.state == clientWantFlight
+}
 func (hs *clientHandshake) done() bool       { return hs.state == clientDone }
 func (hs *clientHandshake) configured() bool { return hs.state != clientUnconfigured }
 
@@ -344,7 +360,7 @@ func (hs *clientHandshake) alpn() bool { return hs.common.alpnOK }
 // with at least one scheme.
 func (hs *clientHandshake) certRequested() bool { return hs.common.nPeerScheme > 0 }
 
-// encodeHello writes the ClientHello record and keeps a copy of the message in certBuf.
+// encodeHello writes the ClientHello record and keeps a copy of the message at the start of HandshakeBuf.
 // Extensions are written in the order clientHelloLen counts them.
 func (hs *clientHandshake) encodeHello(e *tlsraw.Encoder) (tlsraw.AlertDescription, AlertSide) {
 	c := &hs.common
@@ -403,19 +419,18 @@ func (hs *clientHandshake) encodeHello(e *tlsraw.Encoder) (tlsraw.AlertDescripti
 	if alert, side := c.encoded(e); side != SideOK {
 		return alert, side
 	}
-	certBuf := c.res.certBuf()
-	if len(hello) > len(certBuf) {
+	if len(hello) > len(c.res.HandshakeBuf) {
 		// configure checked this; refuse rather than keep a partial transcript.
 		return c.fault(lneto.ErrInvalidConfig, tlsraw.AlertInternalError)
 	}
-	hs.helloLen = uint16(copy(certBuf, hello))
+	hs.helloLen = uint16(copy(c.res.HandshakeBuf, hello))
 	return 0, SideOK
 }
 
 // readServerHello checks the ServerHello selects TLS 1.3 with a suite and group this client
 // offered, RFC 8446 4.1.3, and installs the handshake traffic keys of both directions.
 // The version is decided first: an older hello is protocol_version, whatever else it holds.
-// The ClientHello copy in certBuf goes to the transcript first; certBuf is free after.
+// The ClientHello copy goes to the transcript first and is wiped after.
 func (hs *clientHandshake) readServerHello(rk *recordKeys, msg []byte) (tlsraw.AlertDescription, AlertSide) {
 	c := &hs.common
 	body := msg[tlsraw.SizeHeaderHandshake:]
@@ -474,8 +489,8 @@ func (hs *clientHandshake) readServerHello(rk *recordKeys, msg []byte) (tlsraw.A
 	} else if alert, side = c.clientShared(group, share); side != SideOK {
 		return alert, side
 	}
-	alert, side := c.handshakeKeys(rk, c.res.certBuf()[:hs.helloLen], msg)
-	hs.helloLen = 0
+	alert, side := c.handshakeKeys(rk, c.res.HandshakeBuf[:hs.helloLen], msg)
+	hs.dropHello()
 	return alert, side
 }
 
@@ -581,17 +596,32 @@ func (hs *clientHandshake) sendsSNI() bool {
 	return hs.common.cfg.SendServerName != ""
 }
 
-// checkClientBounds checks the ClientHello cfg and res make fits one record and certBuf, where it
-// is kept for the transcript, and the largest client flight fits one record.
+// checkClientBounds checks the ClientHello cfg and res make fits one record and, with the
+// largest ServerHello behind it, HandshakeBuf, where it is kept for the transcript. The largest
+// client flight must fit one record.
 func checkClientBounds(cfg *Config, res *ConnResources) error {
 	hello := clientHelloLen(cfg, res)
 	flight, err := clientFlightLen(cfg)
 	if err != nil {
 		return err
-	} else if hello > tlsraw.MaxPlaintext || hello > len(res.certBuf()) || flight > tlsraw.MaxPlaintext {
+	} else if hello > tlsraw.MaxPlaintext || hello+serverHelloLen(res) > len(res.HandshakeBuf) || flight > tlsraw.MaxPlaintext {
 		return lneto.ErrInvalidConfig
 	}
 	return nil
+}
+
+// serverHelloLen is the length of the largest ServerHello message accepted for res: an empty
+// legacy_session_id echo, supported_versions and the largest server key share.
+func serverHelloLen(res *ConnResources) int {
+	share := 0
+	for i := range res.KeyExchanges {
+		share = max(share, res.KeyExchanges[i].ServerShareLen)
+	}
+	// Header, legacy_version, random, legacy_session_id_echo, cipher_suite, legacy_compression_method, extensions length.
+	n := tlsraw.SizeHeaderHandshake + 2 + tlsraw.SizeHelloRandom + 1 + 2 + 1 + 2
+	n += 4 + 2             // supported_versions.
+	n += 4 + 2 + 2 + share // key_share.
+	return n
 }
 
 // clientHelloLen is the exact length of the ClientHello message writeHello encodes for cfg and res.

@@ -152,11 +152,13 @@ func NextRecord(b []byte) (ct ContentType, content []byte, n int, err error) {
 // HandshakeReader reassembles handshake messages from record content, RFC 8446 5.1: a message
 // may span records and a record may carry several. Fill and Next return whole messages; only a
 // message, not a record's content, must fit the buffer. Skip drops one that does not, as a
-// client does with a large NewSessionTicket after the handshake.
+// client does with a large NewSessionTicket after the handshake. Hold keeps one, as a
+// Certificate until CertificateVerify: each later message must fit behind it.
 type HandshakeReader struct {
 	buf      []byte
 	off, end int // buf[off:end] is filled and not yet released.
 	held     int // Length of the message the last Next returned, still valid; 0 if none.
+	kept     int // buf[:kept] holds messages Hold keeps until Reset; Fill and Next use buf[kept:].
 	skip     int // Body bytes of a skipped message Fill still drops.
 }
 
@@ -172,7 +174,7 @@ func (hr *HandshakeReader) Fill(content []byte) (n int) {
 		hr.skip -= n
 		content = content[n:]
 	}
-	if hr.held == 0 && hr.off > 0 {
+	if hr.held == 0 && hr.off > hr.kept {
 		hr.compact() // Bytes move only while no message is held.
 	}
 	copied := copy(hr.buf[hr.end:], content)
@@ -189,7 +191,7 @@ func (hr *HandshakeReader) Next() (msg []byte, err error) {
 	filled := hr.buf[hr.off:hr.end]
 	if len(filled) >= SizeHeaderHandshake {
 		n := SizeHeaderHandshake + uint24(filled[1:])
-		if n > len(hr.buf) {
+		if n > len(hr.buf)-hr.kept {
 			return nil, lneto.ErrBufferFull
 		} else if n <= len(filled) {
 			hr.held = n
@@ -223,9 +225,23 @@ func (hr *HandshakeReader) Skip(allow HandshakeType) bool {
 	return true
 }
 
+// Hold moves the message Next returned last to the front of the free buffer and keeps it there
+// until Reset; later messages fill the buffer behind it. It returns the message's new view, nil if none.
+func (hr *HandshakeReader) Hold() []byte {
+	if hr.held == 0 {
+		return nil
+	}
+	hr.compact()
+	end := hr.kept + hr.held
+	msg := hr.buf[hr.kept:end:end]
+	hr.kept, hr.off, hr.held = end, end, 0
+	return msg
+}
+
+// compact moves the bytes not yet released to the front of the free buffer.
 func (hr *HandshakeReader) compact() {
-	hr.end = copy(hr.buf, hr.buf[hr.off:hr.end])
-	hr.off = 0
+	hr.end = hr.kept + copy(hr.buf[hr.kept:], hr.buf[hr.off:hr.end])
+	hr.off = hr.kept
 }
 
 func uint24(b []byte) int { return int(b[0])<<16 | int(b[1])<<8 | int(b[2]) }

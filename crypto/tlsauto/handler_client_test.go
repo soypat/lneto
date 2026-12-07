@@ -78,7 +78,18 @@ func TestHandlerClient(t *testing.T) {
 	bigLeaf := func(cfg *Config) { // A server flight past 512 bytes.
 		cfg.Credential = &testCred{cert: append(bytes.Clone(scred.cert), make([]byte, 600)...), key: scred.key}
 	}
-	bigTicket := rawMsg(nst, make([]byte, 5000)...) // Past the reassembly half of HandshakeBuf.
+	bigTicket := rawMsg(nst, make([]byte, 5000)...) // Past HandshakeBuf.
+	// padLeaf has the server send its leaf padded by pad bytes.
+	padLeaf := func(pad int) func(*Config) {
+		return func(cfg *Config) {
+			cfg.Credential = &testCred{cert: append(bytes.Clone(scred.cert), make([]byte, pad)...), key: scred.key}
+		}
+	}
+	// fillPad pads the leaf so the Certificate message, held until CertificateVerify, and the
+	// CertificateVerify fill HandshakeBuf: header, context, list length, one entry of length, leaf
+	// and empty extensions, then header, scheme and an Ed25519 signature.
+	fillPad := len(testResources().HandshakeBuf) - (tlsraw.SizeHeaderHandshake + 1 + 3 + 3 + len(scred.cert) + 2) -
+		(tlsraw.SizeHeaderHandshake + 2 + 2 + 64)
 	tests := []handlerTest{
 		{split: 7},
 		{split: 300},
@@ -146,13 +157,20 @@ func TestHandlerClient(t *testing.T) {
 			inject: []testRecord{{at: beforeHello, ct: alert, content: []byte{2, 40, 0}}}},
 		{clientTest: clientTest{name: "alert short", wantErr: tlsraw.AlertDecodeError},
 			inject: []testRecord{{at: beforeHello, ct: alert, content: []byte{2}}}},
-		// Post-handshake messages past the reassembly buffer, RFC 8446 4.6.
+		// Post-handshake messages past HandshakeBuf, RFC 8446 4.6.
 		{clientTest: clientTest{name: "big NewSessionTicket", post: bigTicket}},
 		{clientTest: clientTest{name: "big NewSessionTicket before client Finished", post: bigTicket, postEarly: true}},
 		{clientTest: clientTest{name: "big NewSessionTicket then KeyUpdate", post: slices.Concat(bigTicket, rawMsg(ku, 1))}, split: 1000},
 		{clientTest: clientTest{name: "post-handshake byte at a time", post: slices.Concat(rawMsg(nst, 9), bigTicket, rawMsg(ku, 1))}, split: 1},
 		{clientTest: clientTest{name: "KeyUpdate split 3+2", post: rawMsg(ku, 1)}, split: 3},
-		{clientTest: clientTest{name: "big KeyUpdate", post: rawMsg(ku, make([]byte, 3000)...), wantErr: tlsraw.AlertUnexpectedMessage}},
+		{clientTest: clientTest{name: "big KeyUpdate", post: rawMsg(ku, make([]byte, 5000)...), wantErr: tlsraw.AlertUnexpectedMessage}},
+		// The Certificate is read in place, held while the CertificateVerify fills the buffer behind it.
+		{clientTest: clientTest{name: "Certificate and CertificateVerify fill HandshakeBuf", server: padLeaf(fillPad)}},
+		{clientTest: clientTest{name: "Certificate and CertificateVerify fill HandshakeBuf split", server: padLeaf(fillPad)}, split: 7},
+		{clientTest: clientTest{name: "Certificate past HandshakeBuf", server: padLeaf(fillPad + 1),
+			wantErr: errMessageTooLarge, wantAlert: tlsraw.AlertInternalError}},
+		{clientTest: clientTest{name: "Certificate past HandshakeBuf split", server: padLeaf(fillPad + 1),
+			wantErr: errMessageTooLarge, wantAlert: tlsraw.AlertInternalError}, split: 7},
 	}
 	scfg := testServerConfig(scred)
 	for _, test := range tests {
