@@ -155,6 +155,13 @@ func (ks *KeySchedule) Master(client, server []byte) {
 	ks.trafficSecrets(client, server, "c ap traffic", "s ap traffic")
 }
 
+// UpdateTrafficSecret replaces an application traffic secret with the next generation in place,
+// RFC 8446 7.2: the old one is gone. len(secret)==[KeySchedule.Size].
+func (ks *KeySchedule) UpdateTrafficSecret(secret []byte) {
+	ks.mustSize(secret)
+	ks.expandLabel(secret, secret, "traffic upd", nil) // hmacSum copies the key out before secret is written.
+}
+
 // Keys writes the record protection key and IV of a traffic secret, RFC 8446 7.3.
 //
 // len(key) is the AEAD's key length of the negotiated suite; len(secret)==[KeySchedule.Size]:
