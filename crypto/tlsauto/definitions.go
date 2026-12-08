@@ -3,8 +3,8 @@ package tlsauto
 import (
 	"hash"
 	"io"
-	"net/netip"
 	"slices"
+	"strings"
 
 	"github.com/soypat/lneto"
 	"github.com/soypat/lneto/crypto/internal/lcrypto"
@@ -66,16 +66,18 @@ type Config struct {
 	// [tlsraw.AlertDescription] is the alert sent, e.g. decrypt_error for a bad signature; any other,
 	// close_notify and user_canceled included, sends bad_certificate.
 	Verifier Verifier
-	// SendServerName is sent as SNI when non-empty so the server can pick its certificate. DNS host
-	// name only, RFC 6066 3: no IP literal nor trailing dot. Leave empty when dialing an IP.
+	// SendServerName is sent as SNI when non-empty so the server can pick its certificate. DNS hostname consisting
+	// of labels of letters, digits, '-' and '_'; no IP literal nor trailing dot (RFC 6066 3). Leave empty when dialing IP or as server.
 	SendServerName string
-	// ExpectName is the DNS name or IP literal [Verifier] checks the server's leaf against. Never sent over wire. Required.
+	// ExpectName is the DNS name or IP literal [Verifier] checks the server's leaf against. Never sent over wire. Required for clients.
 	ExpectName string
 	// ALPN is the one protocol offered. The server must select it.
 	ALPN string
 	// MaxRecord bounds received record plaintext, [tlsraw.MaxPlaintext] if zero. RFC 8449 record_size_limit
 	// is not sent yet: below MaxPlaintext the server must be configured to send no larger, or records fail with record_overflow.
 	MaxRecord int
+	// Paranoid set to true enables stricter memory security features at the cost of performance.
+	Paranoid bool
 }
 
 func (cfg *Config) validate(peerIsServer bool) error {
@@ -87,14 +89,41 @@ func (cfg *Config) validate(peerIsServer bool) error {
 		return lneto.ErrInvalidConfig
 	} else if cfg.MaxRecord < 0 || cfg.MaxRecord > tlsraw.MaxPlaintext || (cfg.MaxRecord > 0 && cfg.MaxRecord < 512) {
 		return lneto.ErrInvalidConfig
-	} else if peerIsServer && cfg.ExpectName == "" {
+	} else if peerIsServer != (len(cfg.ExpectName) > 0) {
 		return lneto.ErrInvalidConfig
-	} else if cfg.SendServerName != "" && cfg.SendServerName[len(cfg.SendServerName)-1] == '.' {
-		return lneto.ErrInvalidConfig // RFC 6066 3: HostName has no trailing dot.
-	} else if _, err := netip.ParseAddr(cfg.SendServerName); err == nil {
-		return lneto.ErrInvalidConfig // RFC 6066 3: HostName is never an IP literal.
+	} else if !peerIsServer && cfg.SendServerName != "" {
+		return lneto.ErrInvalidConfig // A server sends no SNI.
+	} else if cfg.SendServerName != "" && !isHostName(cfg.SendServerName) {
+		return lneto.ErrInvalidConfig // RFC 6066 3: HostName is a DNS host name, never an IP literal.
 	}
 	return nil
+}
+
+// notHostChar matches every byte but those of a host name: LDH, RFC 1123 2.1, '_' as crypto/x509 accepts, and '.'.
+var notHostChar = func() (set internal.ByteSet) {
+	set.AddRange('a', 'z')
+	set.AddRange('A', 'Z')
+	set.AddRange('0', '9')
+	set.Add("-_.")
+	set.Invert()
+	return set
+}()
+
+// isHostName reports name is dot separated labels of 1..63 host name bytes, RFC 1035 2.3.4, the last
+// not all digits, RFC 3696 2. No IP literal passes: IPv4 ends in digits, IPv6 holds ':', '[' or '%'.
+func isHostName(name string) bool {
+	if notHostChar.IndexAny(name) >= 0 {
+		return false
+	}
+	for {
+		label, rest, more := strings.Cut(name, ".")
+		if len(label) == 0 || len(label) > 63 {
+			return false // Also a leading, doubled or trailing dot.
+		} else if !more {
+			return strings.TrimLeft(label, "0123456789") != ""
+		}
+		name = rest
+	}
 }
 
 // maxRecord returns the received record plaintext bound.
@@ -121,6 +150,11 @@ type ConnResources struct {
 	// the other keeps the peer Certificate until CertificateVerify. It is
 	// wiped after the handshake. Required [>= 1024]; each half must fit the whole
 	// Certificate message, so public server chains of 2.5-4 KB need 8192-10240.
+
+	// HandshakeBuf required [>= 1024] reassembles received messages.
+	// It keeps ClientHello until ServerHello and peer Certificate until verify.
+	// Must fit ClientHello, largest ServerHello, certificates and up to 520 bytes
+	// of CertificateVerify so public chains of 2.5..4kB need 3082..4608B.
 	HandshakeBuf []byte
 
 	// suite and kex are 1+index of the negotiated Suite and KeyExchange, 0 before negotiation.
@@ -284,7 +318,7 @@ func (res *ConnResources) zeroizeExchangers() {
 }
 
 // zeroize wipes every instance, not only the negotiated ones, and forgets the negotiation.
-// HandshakeBuf is left to the handshake, which wipes it by halves.
+// HandshakeBuf is left to the handshake and handler which wipe what each wrote.
 func (res *ConnResources) zeroize() {
 	res.zeroizeExchangers()
 	for i := range res.Suites {

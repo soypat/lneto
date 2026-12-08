@@ -35,10 +35,6 @@ type handshakeCommon struct {
 	// res holds the connection's instances and buffers, and which Suite and KeyExchange were negotiated.
 	res ConnResources
 	rd  entropyReader // Over cfg.Entropy, for Exchangers.
-	// sni is sent over the wire if non-empty.
-	sni []byte
-	// expectName is the identity Verifier checks the peer's leaf against.
-	expectName []byte
 	// localErr is the local cause behind the last alert sent, never an alert. nil when the alert says it all. Diagnostic only.
 	localErr error
 	// peerIsServer==true for clients. Defines key schedule mapping, CertificateVerify contexts and Verifier's role.
@@ -50,14 +46,15 @@ type handshakeCommon struct {
 	// peerSchemes is the peer's signature_algorithms: what it accepts in our CertificateVerify.
 	peerSchemes [maxOfferedScheme]uint16
 	nPeerScheme uint8
-	// chain views the peer's Certificate kept in res.certBuf, since the
-	// HandshakeReader moves its bytes before CertificateVerify arrives.
+	// chain provides in-place view of peer's certificates which may be held until CertificateVerify.
 	chain peerChain
 
 	cv            [tlsraw.SizeCVContentPrefix + maxHashSize]byte
 	shared        [maxShared]byte
 	ownHS, peerHS [maxHashSize]byte // Handshake traffic secrets.
-	ownAP, peerAP [maxHashSize]byte // Application traffic secrets.
+	// Current application traffic secrets. Kept for KeyUpdate until their direction closes.
+	// Updated in place, RFC 8446 7.2: no past generation is kept.
+	ownAP, peerAP [maxHashSize]byte
 }
 
 // reset wipes record keys, every instance and the handshake for a new handshake.
@@ -65,25 +62,30 @@ type handshakeCommon struct {
 func (common *handshakeCommon) reset(rk *recordKeys) {
 	rk.zeroize()
 	common.res.zeroize()
-	common.wipeHandshake()
+	common.handshakeWipe()
+	common.appWipe()
 	common.alpnOK = false
 	common.nPeerScheme = 0
 	common.localErr = nil
 }
 
-// wipeHandshake wipes what only the handshake needs: key schedule, secrets, key shares and
-// the peer chain. Record keys stay live, and so do the negotiated Suite's AEADs.
-func (common *handshakeCommon) wipeHandshake() {
+// handshakeWipe wipes what only the handshake needs: key schedule, secrets, key shares and the peer chain.
+// Record keys and application secrets stay live and so do negotiated Suite's AEADs. HandshakeBuf untouched since may hold post-handshake messages.
+func (common *handshakeCommon) handshakeWipe() {
 	common.ks.Zeroize()
 	common.res.zeroizeExchangers()
 	clear(common.cv[:])
 	clear(common.shared[:])
 	clear(common.ownHS[:])
 	clear(common.peerHS[:])
-	clear(common.ownAP[:])
-	clear(common.peerAP[:])
 	clear(common.res.certBuf())
 	common.chain = peerChain{}
+}
+
+// appWipe wipes the application traffic secrets of both directions.
+func (common *handshakeCommon) appWipe() {
+	clear(common.ownAP[:])
+	clear(common.peerAP[:])
 }
 
 // configure validates cfg and res and starts over with them. It drops references to the
@@ -99,12 +101,6 @@ func (common *handshakeCommon) configure(cfg *Config, res ConnResources, peerIsS
 		res:          res,
 		rd:           entropyReader{fn: cfg.Entropy},
 		peerIsServer: peerIsServer,
-		sni:          common.sni[:0],
-		expectName:   common.expectName[:0],
-	}
-	if peerIsServer {
-		common.sni = append(common.sni, cfg.SendServerName...)
-		common.expectName = append(common.expectName, cfg.ExpectName...)
 	}
 	common.res.zeroize()
 	clear(common.res.HandshakeBuf)
@@ -137,7 +133,7 @@ func (common *handshakeCommon) useSuite(id uint16) (tlsraw.AlertDescription, Ale
 	if s == nil {
 		return tlsraw.AlertIllegalParameter, SideSent
 	}
-	err := common.ks.Configure(s.hashTranscript(), s.hashMAC(), true)
+	err := common.ks.Configure(s.hashTranscript(), s.hashMAC(), common.cfg.Paranoid)
 	return common.faultOnErr(err, tlsraw.AlertInternalError)
 }
 
@@ -205,18 +201,41 @@ func (common *handshakeCommon) deriveMaster() {
 	common.ks.Master(common.clientServer(common.ownAP[:size], common.peerAP[:size]))
 }
 
-// installOwnApp keys rk.out with this side's application traffic secret, then wipes it.
-func (common *handshakeCommon) installOwnApp(rk *recordKeys) (tlsraw.AlertDescription, AlertSide) {
-	alert, side := common.installOut(rk, common.ownAP[:common.ks.Size()])
-	clear(common.ownAP[:])
-	return alert, side
+// appInstallOwn keys rk.out with this side's application traffic secret.
+func (common *handshakeCommon) appInstallOwn(rk *recordKeys) (tlsraw.AlertDescription, AlertSide) {
+	return common.installOut(rk, common.ownAP[:common.ks.Size()])
 }
 
-// installPeerApp keys rk.in with the peer's application traffic secret, then wipes it.
-func (common *handshakeCommon) installPeerApp(rk *recordKeys) (tlsraw.AlertDescription, AlertSide) {
-	alert, side := common.installIn(rk, common.peerAP[:common.ks.Size()])
+// appInstallPeer keys rk.in with the peer's application traffic secret.
+func (common *handshakeCommon) appInstallPeer(rk *recordKeys) (tlsraw.AlertDescription, AlertSide) {
+	return common.installIn(rk, common.peerAP[:common.ks.Size()])
+}
+
+// updateOwn replaces this side's application traffic secret with the next generation, RFC 8446 7.2,
+// and keys rk.out with it.
+
+func (common *handshakeCommon) appUpdateOwn(rk *recordKeys) (tlsraw.AlertDescription, AlertSide) {
+	common.ks.UpdateTrafficSecret(common.ownAP[:common.ks.Size()])
+	return common.appInstallOwn(rk)
+}
+
+// appUpdatePeer replaces the peer's application traffic secret with the next generation, RFC 8446 7.2,
+// and keys rk.in with it.
+func (common *handshakeCommon) appUpdatePeer(rk *recordKeys) (tlsraw.AlertDescription, AlertSide) {
+	common.ks.UpdateTrafficSecret(common.peerAP[:common.ks.Size()])
+	return common.appInstallPeer(rk)
+}
+
+// closeOwn wipes rk.out and this side's application secret: nothing more is sent.
+func (common *handshakeCommon) closeOwn(rk *recordKeys) {
+	rk.out.Zeroize()
+	clear(common.ownAP[:])
+}
+
+// closePeer wipes rk.in and the peer's application secret: nothing more is read.
+func (common *handshakeCommon) closePeer(rk *recordKeys) {
+	rk.in.Zeroize()
 	clear(common.peerAP[:])
-	return alert, side
 }
 
 // installIn keys rk.in with secret on the negotiated Suite's opening AEAD.
@@ -244,49 +263,6 @@ func (common *handshakeCommon) clientServer(own, peer []byte) (client, server []
 	return peer, own
 }
 
-// checkExt validates the shape of an extension and rejects duplicates.
-func checkExt(ef tlsraw.ExtensionFrame, vld *lneto.Validator, sentByServer bool, seen *extSeen) (tlsraw.AlertDescription, AlertSide) {
-	ef.ValidateType(vld, sentByServer)
-	if vld.HasError() {
-		vld.ResetErr()
-		return tlsraw.AlertDecodeError, SideSent
-	} else if !seen.add(uint16(ef.Type())) {
-		return tlsraw.AlertIllegalParameter, SideSent
-	}
-	return 0, SideOK
-}
-
-// extSeen holds the extension types of one extension block, RFC 8446 4.2 forbids duplicates.
-type extSeen struct {
-	low  uint64             // Bit per type below 64.
-	high [maxHighExt]uint16 // Types from 64 in arrival order, 0 marks a free slot.
-}
-
-// add records typ, returning false if the block already holds it or maxHighExt types from 64.
-func (seen *extSeen) add(typ uint16) bool {
-	if typ < 64 {
-		if seen.low&(1<<typ) != 0 {
-			return false
-		}
-		seen.low |= 1 << typ
-		return true
-	}
-	n := slices.Index(seen.high[:], 0)
-	if n < 0 || slices.Contains(seen.high[:n], typ) {
-		return false // Past maxHighExt typ can't be told apart from a duplicate.
-	}
-	seen.high[n] = typ
-	return true
-}
-
-// has reports whether the block holds typ.
-func (seen *extSeen) has(typ tlsraw.ExtensionType) bool {
-	if typ < 64 {
-		return seen.low&(1<<typ) != 0
-	}
-	return slices.Contains(seen.high[:], uint16(typ)) // Free slots are 0, never a type from 64.
-}
-
 var (
 	errMessageTooLarge = errors.New("tlsauto: cert message too large")
 	errChainTooLong    = errors.New("tlsauto: cert chain too long")
@@ -295,15 +271,11 @@ var (
 // readCertificate copies the peer's Certificate message, RFC 8446 4.4.2, into
 // certBuf and views its chain. Its certificate_request_context must be empty,
 // as RFC 8446 4.3.2 requires outside post-handshake authentication.
-func (common *handshakeCommon) readCertificate(msg []byte) (tlsraw.AlertDescription, AlertSide) {
-	body := msg[tlsraw.SizeHeaderHandshake:]
-	certBuf := common.res.certBuf()
-	if len(body) > len(certBuf) {
-		return common.fault(errMessageTooLarge, tlsraw.AlertInternalError)
-	}
-	// Copied out because HandshakeReader.Next moves its buffer before CertificateVerify arrives.
-	body = certBuf[:copy(certBuf, body)]
-	reqCtx, list, err := tlsraw.DecodeCertificate(body)
+
+// certificateSet sets the chain of the peer's Certificate message. msg must stay valid until certificateVerify.
+// Its certificate_request_contexct must be empty, as RFC 8446 4.3.2 requires outside post-handshake authentication.
+func (common *handshakeCommon) certificateSet(msg []byte) (tlsraw.AlertDescription, AlertSide) {
+	reqCtx, list, err := tlsraw.DecodeCertificate(msg[tlsraw.SizeHeaderHandshake:])
 	if err != nil || len(reqCtx) != 0 {
 		return tlsraw.AlertDecodeError, SideSent
 	}
@@ -332,9 +304,9 @@ func (common *handshakeCommon) readCertificate(msg []byte) (tlsraw.AlertDescript
 	return 0, SideOK
 }
 
-// readCertificateVerify has Verifier check the peer's chain and its signature
+// certificateVerify has Verifier check the peer's chain and its signature
 // over the transcript so far, RFC 8446 4.4.3, made with a scheme this side offered.
-func (common *handshakeCommon) readCertificateVerify(msg []byte) (tlsraw.AlertDescription, AlertSide) {
+func (common *handshakeCommon) certificateVerify(msg []byte) (tlsraw.AlertDescription, AlertSide) {
 	scheme, sig, err := tlsraw.DecodeCertificateVerify(msg[tlsraw.SizeHeaderHandshake:])
 	if err != nil {
 		return tlsraw.AlertDecodeError, SideSent
@@ -342,7 +314,7 @@ func (common *handshakeCommon) readCertificateVerify(msg []byte) (tlsraw.AlertDe
 		return tlsraw.AlertIllegalParameter, SideSent
 	}
 	signed := common.cvContent(common.peerIsServer)
-	err = common.cfg.Verifier.VerifyPeer(&common.chain, scheme, common.peerIsServer, common.expectName, signed, sig)
+	err = common.cfg.Verifier.VerifyPeer(&common.chain, scheme, common.peerIsServer, common.cfg.ExpectName, signed, sig)
 	if err != nil {
 		return common.fault(err, ensureFatal(err, tlsraw.AlertBadCertificate))
 	}
@@ -452,4 +424,47 @@ func ensureFatal(err error, otherwise tlsraw.AlertDescription) (alert tlsraw.Ale
 		return alert
 	}
 	return otherwise
+}
+
+// checkExt validates the shape of an extension and rejects duplicates.
+func checkExt(ef tlsraw.ExtensionFrame, vld *lneto.Validator, sentByServer bool, seen *extSeen) (tlsraw.AlertDescription, AlertSide) {
+	ef.ValidateType(vld, sentByServer)
+	if vld.HasError() {
+		vld.ResetErr()
+		return tlsraw.AlertDecodeError, SideSent
+	} else if !seen.add(uint16(ef.Type())) {
+		return tlsraw.AlertIllegalParameter, SideSent
+	}
+	return 0, SideOK
+}
+
+// extSeen holds the extension types of one extension block, RFC 8446 4.2 forbids duplicates.
+type extSeen struct {
+	low  uint64             // Bit per type below 64.
+	high [maxHighExt]uint16 // Types from 64 in arrival order, 0 marks a free slot.
+}
+
+// add records typ, returning false if the block already holds it or maxHighExt types from 64.
+func (seen *extSeen) add(typ uint16) bool {
+	if typ < 64 {
+		if seen.low&(1<<typ) != 0 {
+			return false
+		}
+		seen.low |= 1 << typ
+		return true
+	}
+	n := slices.Index(seen.high[:], 0)
+	if n < 0 || slices.Contains(seen.high[:n], typ) {
+		return false // Past maxHighExt typ can't be told apart from a duplicate.
+	}
+	seen.high[n] = typ
+	return true
+}
+
+// has reports whether the block holds typ.
+func (seen *extSeen) has(typ tlsraw.ExtensionType) bool {
+	if typ < 64 {
+		return seen.low&(1<<typ) != 0
+	}
+	return slices.Contains(seen.high[:], uint16(typ)) // Free slots are 0, never a type from 64.
 }
