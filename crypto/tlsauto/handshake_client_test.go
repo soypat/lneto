@@ -236,7 +236,7 @@ func (test *clientTest) run(scfg *Config) error {
 	if err != nil {
 		return fmt.Errorf("server hello: %w", err)
 	} else if alert, side := client.handle(&crk, test.tampered(sh, serverHello), test.pending == sh); side != SideOK {
-		return test.clientFailed(&client, cres, alert, side)
+		return test.clientFailed(&client, cres, alert, side, true)
 	} else if keyed(cres) {
 		return errors.New("key shares survived the ServerHello")
 	} else if err = sealOpen(buf, &crk.out, &server.rk.in); err != nil {
@@ -263,7 +263,7 @@ func (test *clientTest) run(scfg *Config) error {
 	}
 	e.Reset(out, 0)
 	if alert, side := client.writeFlight(&crk, &e); side != SideOK {
-		return test.clientFailed(&client, cres, alert, side)
+		return test.clientFailed(&client, cres, alert, side, false)
 	} else if err = server.read(out[:e.Len()]); err != nil {
 		return err
 	} else if !client.done() {
@@ -335,7 +335,7 @@ func (test *clientTest) deliverPost(client *clientHandshake, cres ConnResources,
 		pending := len(content) > 0 || test.pending == tlsraw.HandshakeType(msg[0])
 		req, alert, side := client.handlePost(crk, msg, pending)
 		if side != SideOK {
-			return false, test.clientFailed(client, cres, alert, side)
+			return false, test.clientFailed(client, cres, alert, side, false)
 		}
 		requested = requested || req
 	}
@@ -594,16 +594,16 @@ func (test *clientTest) deliver(client *clientHandshake, cres ConnResources, crk
 		msg := nextMessage(&content)
 		pending := len(content) > 0 || test.pending == tlsraw.HandshakeType(msg[0])
 		if alert, side := client.handle(crk, msg, pending); side != SideOK {
-			return test.clientFailed(client, cres, alert, side)
+			return test.clientFailed(client, cres, alert, side, false)
 		}
 	}
 	return nil
 }
 
 // clientFailed checks a client that failed with alert and side wiped its handshake from res and
-// sends test.wantAlert, or its error itself when an alert and wantAlert is unset. It returns the
-// client's error, or what the client got wrong.
-func (test *clientTest) clientFailed(client *clientHandshake, res ConnResources, alert tlsraw.AlertDescription, side AlertSide) error {
+// sends test.wantAlert, or its error itself when an alert and wantAlert is unset, in plaintext only
+// when plain: it failed before installing write keys. It returns the client's error, or what the client got wrong.
+func (test *clientTest) clientFailed(client *clientHandshake, res ConnResources, alert tlsraw.AlertDescription, side AlertSide, plain bool) error {
 	err := client.errReason(alert, side)
 	want, ok := err.(tlsraw.AlertDescription)
 	if !ok || test.wantAlert != tlsraw.AlertCloseNotify {
@@ -613,6 +613,8 @@ func (test *clientTest) clientFailed(client *clientHandshake, res ConnResources,
 		return fmt.Errorf("client failed with %v sending alert %v (%v), want %v", err, alert, side, want)
 	} else if keyed(res) || !internal.IsZeroed(res.HandshakeBuf...) {
 		return errors.New("handshake survived the client's failure")
+	} else if client.plainAlert() != plain {
+		return fmt.Errorf("client plainAlert=%v after failing, want %v", client.plainAlert(), plain)
 	}
 	return err
 }
@@ -945,10 +947,16 @@ const (
 	opHello
 	opHandleBad // A Finished where a ServerHello is due.
 	opEnd
+	opFail  // fail called directly, as the handler does on a bad record.
+	opPlain // Asks plainAlert: nil when an alert may go plaintext, else errNotPlain.
 )
 
+// errNotPlain is plainAlert refusing a plaintext alert.
+var errNotPlain = errors.New("test: alert must not go plaintext")
+
 func (op lifeOp) String() string {
-	return [...]string{opConfigure: "configure", opReset: "reset", opHello: "hello", opHandleBad: "handleBad", opEnd: "end"}[op]
+	return [...]string{opConfigure: "configure", opReset: "reset", opHello: "hello", opHandleBad: "handleBad", opEnd: "end",
+		opFail: "fail", opPlain: "plain"}[op]
 }
 
 type lifeStep struct {
@@ -965,7 +973,7 @@ func TestClientHandshakeLifecycle(t *testing.T) {
 		name  string
 		steps []lifeStep
 	}{
-		{name: "reset before configure", steps: []lifeStep{{opReset, nil}, {opConfigure, nil}, {opHello, nil}}},
+		{name: "reset before configure", steps: []lifeStep{{opPlain, errNotPlain}, {opReset, nil}, {opConfigure, nil}, {opPlain, nil}, {opHello, nil}}},
 		{name: "configure then hello", steps: []lifeStep{{opConfigure, nil}, {opHello, nil}}},
 		{name: "reconfigure zeroed", steps: []lifeStep{{opConfigure, nil}, {opConfigure, nil}, {opHello, nil}}},
 		{name: "configure mid handshake", steps: []lifeStep{{opConfigure, nil}, {opHello, nil}, {opConfigure, lneto.ErrBadState}}},
@@ -979,8 +987,13 @@ func TestClientHandshakeLifecycle(t *testing.T) {
 			{opConfigure, nil}, {opHello, nil}, {opEnd, nil}, {opConfigure, lneto.ErrBadState}, {opReset, nil}, {opHello, nil},
 		}},
 		{name: "end after failure", steps: []lifeStep{
-			{opConfigure, nil}, {opHello, nil}, {opHandleBad, tlsraw.AlertUnexpectedMessage}, {opEnd, nil},
-			{opConfigure, lneto.ErrBadState}, {opReset, nil}, {opConfigure, nil}, {opHello, nil},
+			{opConfigure, nil}, {opHello, nil}, {opHandleBad, tlsraw.AlertUnexpectedMessage}, {opPlain, nil}, {opEnd, nil},
+			{opPlain, nil}, {opConfigure, lneto.ErrBadState}, {opReset, nil}, {opConfigure, nil}, {opHello, nil},
+		}},
+		// A closed hs failing after must not pass for one that never keyed: end wiped the keys.
+		{name: "fail after end", steps: []lifeStep{
+			{opConfigure, nil}, {opHello, nil}, {opPlain, nil}, {opEnd, nil}, {opPlain, errNotPlain},
+			{opFail, nil}, {opPlain, errNotPlain}, {opReset, nil}, {opPlain, nil}, {opHello, nil},
 		}},
 	}
 	cfg := testConfig(nil)
@@ -1010,11 +1023,17 @@ func TestClientHandshakeLifecycle(t *testing.T) {
 					if !hs.ended() || hs.failed() != wasFailed {
 						t.Fatalf("step %d %v: ended=%v failed=%v, was failed %v", i, step.op, hs.ended(), hs.failed(), wasFailed)
 					}
+				case opFail:
+					hs.fail()
+				case opPlain:
+					if !hs.plainAlert() {
+						err = errNotPlain
+					}
 				}
 				if err != step.wantErr {
 					t.Fatalf("step %d %v: want error %v, got %v", i, step.op, step.wantErr, err)
 				}
-				failed := err != nil && err != lneto.ErrBadState
+				failed := err != nil && err != lneto.ErrBadState && step.op != opPlain
 				wiping := step.op == opReset || step.op == opEnd
 				if (failed || wiping) && keyed(res) {
 					t.Fatalf("step %d %v: key shares survived", i, step.op)
