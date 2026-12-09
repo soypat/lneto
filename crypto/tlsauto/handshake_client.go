@@ -48,7 +48,9 @@ const (
 // passes whole messages in and queues the records written to its Encoder.
 type clientHandshake struct {
 	common handshakeCommon // Named, not embedded: common steps are reachable only through the state machine.
-	state  clientState
+	_state clientState     // access via state method. Only mutated in [clientHandshake.newState]
+	// statePrev is the state before the last transition: once failed, the step that failed.
+	_statePrev clientState
 	// helloLen stores length of ClientHello stored in start of HandshakeBuf until ServerHello picks transcript hash.
 	helloLen uint16
 }
@@ -58,14 +60,14 @@ type clientHandshake struct {
 // It also checks res fits the largest ClientHello and client flight cfg makes,
 // so writeHello and writeFlight never run out of room.
 func (hs *clientHandshake) configure(cfg *Config, res ConnResources) error {
-	if hs.state != clientUnconfigured && hs.state != clientReady {
+	if hs.state() != clientUnconfigured && hs.state() != clientReady {
 		return lneto.ErrBadState
 	} else if err := checkClientBounds(cfg, &res); err != nil {
 		return err
 	} else if err = hs.common.configure(cfg, res, true); err != nil {
 		return err
 	}
-	hs.state = clientReady
+	hs.newState(clientReady)
 	hs.dropHello()
 	return nil
 }
@@ -74,17 +76,27 @@ func (hs *clientHandshake) configure(cfg *Config, res ConnResources) error {
 func (hs *clientHandshake) reset(rk *recordKeys) {
 	hs.common.reset(rk)
 	hs.dropHello()
-	if hs.state != clientUnconfigured {
-		hs.state = clientReady
+	if hs.state() != clientUnconfigured {
+		hs.newState(clientReady)
+	}
+}
+
+// newState moves hs to s, keeping the previous state unless s is the current one.
+func (hs *clientHandshake) newState(s clientState) {
+	if s != hs._state {
+		hs._statePrev, hs._state = hs._state, s
 	}
 }
 
 // mustState panics if client state is outside [lo..hi] inclusive range.
 func (hs *clientHandshake) mustState(lo, hi clientState) {
-	if hs.state < lo || hs.state > hi {
+	if hs.state() < lo || hs.state() > hi {
 		panic("tlsauto: client invalid state")
 	}
 }
+
+func (hs *clientHandshake) state() clientState     { return hs._state }
+func (hs *clientHandshake) statePrev() clientState { return hs._statePrev }
 
 // fail wipes the handshake and application secrets and leaves hs failed until reset.
 // Record keys stay to seal the alert, localErr for the handler to read.
@@ -92,7 +104,7 @@ func (hs *clientHandshake) fail() {
 	hs.common.handshakeWipe()
 	hs.common.appWipe()
 	hs.dropHello()
-	hs.state = clientFailed
+	hs.newState(clientFailed)
 }
 
 // end wipes record+application secrets and every instance. a failed hs stays failed, any other becomes closed.
@@ -103,8 +115,8 @@ func (hs *clientHandshake) end(rk *recordKeys) {
 	}
 	hs.common.reset(rk)
 	hs.dropHello()
-	if hs.state != clientFailed {
-		hs.state = clientClosed
+	if hs.state() != clientFailed {
+		hs.newState(clientClosed)
 	}
 }
 
@@ -121,31 +133,43 @@ func (hs *clientHandshake) sendsSNI() bool {
 // recvBuf is remaining part of HandshakeBuf after the cached ClientHello.
 func (hs *clientHandshake) recvBuf() []byte { return hs.common.res.HandshakeBuf[hs.helloLen:] }
 
-func (hs *clientHandshake) failed() bool { return hs.state == clientFailed }
+func (hs *clientHandshake) failed() bool { return hs.state() == clientFailed }
 
 // ended reports hs failed or closed: only reset leaves.
-func (hs *clientHandshake) ended() bool { return hs.state == clientFailed || hs.state == clientClosed }
+func (hs *clientHandshake) ended() bool {
+	return hs.state() == clientFailed || hs.state() == clientClosed
+}
 
 // keyChanges returns true if last message changed the read key (ServerHello or server finished).
 func (hs *clientHandshake) keyChanged() bool {
-	return hs.state == clientWaitEncryptedExtensions || hs.state == clientWantFlight
+	return hs.state() == clientWaitEncryptedExtensions || hs.state() == clientWantFlight
 }
 
-func (hs *clientHandshake) wantFlight() bool { return hs.state == clientWantFlight }
-func (hs *clientHandshake) done() bool       { return hs.state == clientDone }
-func (hs *clientHandshake) configured() bool { return hs.state != clientUnconfigured }
+// plainAlert reports an alert may go unprotected, RFC 8446 5: hs never installed out keys,
+// as before the ServerHello is handled or when that step failed.
+func (hs *clientHandshake) plainAlert() bool {
+	s := hs.state()
+	if s == clientFailed {
+		s = hs.statePrev()
+	}
+	return s >= clientReady && s <= clientWaitServerHello
+}
+
+func (hs *clientHandshake) wantFlight() bool { return hs.state() == clientWantFlight }
+func (hs *clientHandshake) done() bool       { return hs.state() == clientDone }
+func (hs *clientHandshake) configured() bool { return hs.state() != clientUnconfigured }
 
 // ready reports writeHello is next.
-func (hs *clientHandshake) ready() bool { return hs.state == clientReady }
+func (hs *clientHandshake) ready() bool { return hs.state() == clientReady }
 
 // waiting reports handle is next: hs waits on a server message.
 func (hs *clientHandshake) waiting() bool {
-	return hs.state >= clientWaitServerHello && hs.state <= clientWaitFinished
+	return hs.state() >= clientWaitServerHello && hs.state() <= clientWaitFinished
 }
 
 // running reports the hello is written and the handshake not over: hs waits on the server or owes its flight.
 func (hs *clientHandshake) running() bool {
-	return hs.state >= clientWaitServerHello && hs.state <= clientWantFlight
+	return hs.state() >= clientWaitServerHello && hs.state() <= clientWantFlight
 }
 
 // maxRecord is the plaintext bound of received records.
@@ -204,7 +228,7 @@ func (hs *clientHandshake) writeHello(e *tlsraw.Encoder) (tlsraw.AlertDescriptio
 		hs.fail()
 		return alert, side
 	}
-	hs.state = clientWaitServerHello
+	hs.newState(clientWaitServerHello)
 	return 0, SideOK
 }
 
@@ -220,7 +244,7 @@ func (hs *clientHandshake) handle(rk *recordKeys, msg []byte, pending bool) (ale
 	}
 	typ := tlsraw.HandshakeType(msg[0])
 	var next clientState
-	switch hs.state {
+	switch hs.state() {
 	case clientWaitServerHello:
 		if alert, side = expect(typ, tlsraw.HandshakeTypeServerHello, pending); side == SideOK {
 			alert, side = hs.readServerHello(rk, msg)
@@ -258,7 +282,7 @@ func (hs *clientHandshake) handle(rk *recordKeys, msg []byte, pending bool) (ale
 		hs.fail()
 		return alert, side
 	}
-	hs.state = next
+	hs.newState(next)
 	return 0, SideOK
 }
 
@@ -292,7 +316,7 @@ func (hs *clientHandshake) writeFlight(rk *recordKeys, e *tlsraw.Encoder) (tlsra
 		return alert, side
 	}
 	c.handshakeWipe()
-	hs.state = clientDone
+	hs.newState(clientDone)
 	return 0, SideOK
 }
 
