@@ -2,7 +2,6 @@ package tcp
 
 import (
 	"errors"
-	"io"
 	"log/slog"
 	"net"
 	"net/netip"
@@ -372,44 +371,90 @@ func (conn *Conn) read(handle uint32, b []byte) (int, error) {
 	rport := conn.h.remotePort
 	conn.mu.Unlock()
 	conn.trace("TCPConn.Read:start", slog.Uint64("lport", uint64(lport)), slog.Uint64("rport", uint64(rport)))
-	var backoffs uint
-	n := 0
-	for len(b) > 0 {
-		conn.mu.Lock()
-		if handle != conn.h.handle.Load() {
-			conn.mu.Unlock()
-			return n, net.ErrClosed
-		}
-		avail := conn.h.BufferedInput()
-		if avail > 0 {
-			// Read branch.
-			ngot, err := conn.h.Read(b)
-			conn.mu.Unlock()
-			n += ngot
-			if err != nil {
-				return n, err
-			}
-			b = b[ngot:]
-		} else if n > 0 {
-			conn.mu.Unlock()
-			break
-		} else {
-			state := conn.h.State()
-			rxRefuse := conn.h.shutdownRx
-			aborted := conn.h.isAborted()
-			conn.mu.Unlock()
-			if state.IsClosed() && aborted {
-				return n, net.ErrClosed
-			} else if !state.RxDataOpen() || rxRefuse {
-				return n, io.EOF
-			} else if conn.deadlineExceeded(&conn.rdead) {
-				return n, errDeadlineExceeded
-			}
-			conn.backoff(backoffs)
-			backoffs++
-		}
+	if len(b) == 0 {
+		return 0, nil // io.Reader convention.
+	} else if err := conn.waitInput(handle, 1); err != nil {
+		return 0, err
 	}
-	return n, nil
+	conn.mu.Lock()
+	defer conn.mu.Unlock()
+	if handle != conn.h.handle.Load() {
+		return 0, net.ErrClosed // Ended after waitInput unlocked.
+	}
+	return conn.h.Read(b)
+}
+
+var (
+	_ lneto.ReaderBuffered = (*Conn)(nil) // compile-time check of interface implementation.
+	_ lneto.ReaderBuffered = ConnHandle{}
+)
+
+// ReadDiscard implements [lneto.ReaderBuffered.ReadDiscard].
+func (conn *Conn) ReadDiscard(n int) (int, error) { return conn.readDiscard(conn.currentHandle(), n) }
+
+// SizeInput implements [lneto.ReaderBuffered.SizeInput].
+func (conn *Conn) SizeInput() int {
+	conn.mu.Lock()
+	defer conn.mu.Unlock()
+	return conn.h.SizeInput()
+}
+
+// BufferedData implements [lneto.ReaderBuffered.BufferedData].
+func (conn *Conn) BufferedData() (data0, data1 []byte, err error) {
+	return conn.bufferedData(conn.currentHandle())
+}
+
+// LinearizeInput implements [lneto.ReaderBuffered.LinearizeInput].
+func (conn *Conn) LinearizeInput() bool { return conn.linearizeInput(conn.currentHandle()) }
+
+// WaitInput blocks until n bytes are buffered. io.EOF once no more can arrive; the read deadline applies.
+// Returns [lneto.ErrBufferFull] if n exceeds [Conn.SizeInput].
+func (conn *Conn) WaitInput(n int) error { return conn.waitInput(conn.currentHandle(), n) }
+
+func (conn *Conn) readDiscard(handle uint32, n int) (int, error) {
+	conn.mu.Lock()
+	defer conn.mu.Unlock()
+	if handle != conn.h.handle.Load() {
+		return 0, net.ErrClosed
+	}
+	return conn.h.ReadDiscard(n)
+}
+
+func (conn *Conn) bufferedData(handle uint32) (data0, data1 []byte, err error) {
+	conn.mu.Lock()
+	defer conn.mu.Unlock()
+	if handle != conn.h.handle.Load() {
+		return nil, nil, net.ErrClosed
+	}
+	return conn.h.BufferedData()
+}
+
+func (conn *Conn) linearizeInput(handle uint32) bool {
+	conn.mu.Lock()
+	defer conn.mu.Unlock()
+	return handle == conn.h.handle.Load() && conn.h.LinearizeInput()
+}
+
+func (conn *Conn) waitInput(handle uint32, n int) error {
+	var backoffs uint
+	for {
+		conn.mu.Lock()
+		var err error
+		if handle != conn.h.handle.Load() {
+			err = net.ErrClosed
+		} else if err = conn.h.readCheck(n); err == nil && conn.h.BufferedInput() >= n {
+			conn.mu.Unlock()
+			return nil
+		}
+		conn.mu.Unlock()
+		if err != nil {
+			return err
+		} else if conn.deadlineExceeded(&conn.rdead) {
+			return errDeadlineExceeded
+		}
+		conn.backoff(backoffs)
+		backoffs++
+	}
 }
 
 // currentHandle returns the connection handle of the current connection.
@@ -637,6 +682,23 @@ func (p ConnHandle) Conn() *Conn { return p.c }
 
 // Read is [Conn.Read] bound to the connection handle.
 func (p ConnHandle) Read(b []byte) (int, error) { return p.c.read(p.handle, b) }
+
+// ReadDiscard is [Conn.ReadDiscard] bound to the connection handle.
+func (p ConnHandle) ReadDiscard(n int) (int, error) { return p.c.readDiscard(p.handle, n) }
+
+// SizeInput is [Conn.SizeInput].
+func (p ConnHandle) SizeInput() int { return p.c.SizeInput() }
+
+// BufferedData is [Conn.BufferedData] bound to the connection handle.
+func (p ConnHandle) BufferedData() (data0, data1 []byte, err error) {
+	return p.c.bufferedData(p.handle)
+}
+
+// LinearizeInput is [Conn.LinearizeInput] bound to the connection handle.
+func (p ConnHandle) LinearizeInput() bool { return p.c.linearizeInput(p.handle) }
+
+// WaitInput is [Conn.WaitInput] bound to the connection handle.
+func (p ConnHandle) WaitInput(n int) error { return p.c.waitInput(p.handle, n) }
 
 // Write is [Conn.Write] bound to the connection handle.
 func (p ConnHandle) Write(b []byte) (int, error) { return p.c.write(p.handle, b) }

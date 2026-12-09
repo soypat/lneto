@@ -115,7 +115,7 @@ var _ lneto.ReaderBuffered = (*Handler)(nil) // compile-time check of interface 
 
 // ReadDiscard implements [lneto.ReaderBuffered.ReadDiscard].
 func (h *Handler) ReadDiscard(n int) (int, error) {
-	if err := h.readCheck(); err != nil {
+	if err := h.readCheck(1); err != nil {
 		return 0, err
 	}
 	n, err := h.bufRx.ReadDiscard(n) // Errs only on n<0.
@@ -127,7 +127,7 @@ func (h *Handler) ReadDiscard(n int) (int, error) {
 
 // BufferedData implements [lneto.ReaderBuffered.BufferedData].
 func (h *Handler) BufferedData() (data0, data1 []byte, err error) {
-	if err = h.readCheck(); err != nil {
+	if err = h.readCheck(1); err != nil {
 		return nil, nil, err
 	}
 	data0, data1, _ = h.bufRx.BufferedData() // Ring's io.EOF on empty is not the connection's verdict.
@@ -137,12 +137,11 @@ func (h *Handler) BufferedData() (data0, data1 []byte, err error) {
 // LinearizeInput implements [lneto.ReaderBuffered.LinearizeInput].
 func (h *Handler) LinearizeInput() bool { return h.bufRx.LinearizeInput() }
 
-// readCheck runs before consuming receive buffer returning an error if unable to consume received data.
-// [io.EOF] after [Handler.ShutdownRead] or once peer can send no more; [net.ErrClosed] if aborted.
-func (h *Handler) readCheck() error {
+// readCheck checks if reader can yet receive data. Short circuits to nil return if there are at least `n` bytes buffered (must be less than input buffer size).
+func (h *Handler) readCheck(n int) error {
 	if h.shutdownRx {
 		return io.EOF
-	} else if h.bufRx.Buffered() > 0 {
+	} else if h.bufRx.Buffered() >= n {
 		return nil
 	}
 	state := h.State()
@@ -150,6 +149,8 @@ func (h *Handler) readCheck() error {
 		return net.ErrClosed
 	} else if !state.RxDataOpen() {
 		return io.EOF
+	} else if n > h.bufRx.Size() {
+		return lneto.ErrBufferFull
 	}
 	return nil
 }
@@ -646,7 +647,7 @@ func (h *Handler) Write(b []byte) (int, error) {
 
 // Read implements [io.Reader] by reading received data from remote peer in internal buffer.
 func (h *Handler) Read(b []byte) (int, error) {
-	if err := h.readCheck(); err != nil {
+	if err := h.readCheck(1); err != nil {
 		return 0, err
 	}
 	n, _ := h.bufRx.Read(b) // Ring's io.EOF on empty is not the connection's verdict.
