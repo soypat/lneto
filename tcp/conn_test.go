@@ -225,7 +225,7 @@ func TestConn_PinnedStaleAfterReopen(t *testing.T) {
 	}
 	if got := fresh.LocalPort(); got != 1235 {
 		t.Errorf("fresh LocalPort=%d, want 1235", got)
-	} else if !fresh.Valid() {
+	} else if !fresh.IsValid() {
 		t.Error("fresh handle invalid")
 	}
 }
