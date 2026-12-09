@@ -2,6 +2,7 @@ package tlsauto
 
 import (
 	"io"
+	"net"
 	"sync"
 	"time"
 
@@ -13,6 +14,8 @@ import (
 // in its receive buffer: Conn must be its only reader.
 type Transport interface {
 	lneto.ReaderBuffered
+	// IsValid checks if Transport connection was not reset since instantiation. Views from [lneto.ReaderBuffered.BufferedData] are invalid on false return.
+	IsValid() bool
 	// WaitInput blocks until n bytes are buffered. io.EOF once no more can arrive; the read deadline applies.
 	WaitInput(n int) error
 	io.Writer
@@ -48,7 +51,7 @@ type ConnConfig struct {
 // Read and Write may be called concurrently.
 type Conn struct {
 	mu   sync.Mutex // Guards h, rec and app. Never held while blocked on tr.
-	wmu  sync.Mutex // Serializes writers so records reach tr in sealed order. Taken before mu.
+	wmu  sync.Mutex // Serializes writers so records reach transport in sealed order. Taken before mu.
 	h    Handler
 	tr   Transport // Set by Open and Reset holding both locks.
 	sbuf []byte    // sendBuf of Configure.
@@ -77,8 +80,8 @@ func (c *Conn) Configure(h Handler, sendBuf []byte, cfg *ConnConfig) error {
 	return nil
 }
 
-// Open binds tr and writes the Handler's first flight, a client's ClientHello, to it.
-// A tr buffer smaller than Handler.MinRecvBuffer returns [lneto.ErrShortBuffer]. Valid configured.
+// Open binds transport and writes the Handler's first flight, a client's ClientHello, to it.
+// A transport buffer smaller than Handler.MinRecvBuffer returns [lneto.ErrShortBuffer]. Valid configured.
 func (c *Conn) Open(tr Transport) error {
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
@@ -102,8 +105,8 @@ func (c *Conn) Open(tr Transport) error {
 	return c.write(c.sbuf[:n])
 }
 
-// Reset wipes the record held in the Transport and sendBuf, resets the Handler and unbinds the
-// Transport without closing it, leaving c ready to Open. Valid in any state.
+// Reset wipes sendBuf and the record held in the Transport unless it was reset under it, resets the
+// Handler and unbinds the Transport without closing it, leaving c ready to Open. Valid in any state.
 func (c *Conn) Reset() {
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
@@ -155,7 +158,7 @@ func (c *Conn) Handshake() error {
 }
 
 // Read reads plaintext into p, completing the handshake first. It returns io.EOF after the peer's
-// close_notify and io.ErrUnexpectedEOF when the Transport ends before it.
+// close_notify, io.ErrUnexpectedEOF when the Transport ends before it and [net.ErrClosed] once it is reset.
 func (c *Conn) Read(p []byte) (n int, err error) {
 	if err = c.Handshake(); err != nil || len(p) == 0 {
 		return 0, err
@@ -165,9 +168,14 @@ func (c *Conn) Read(p []byte) (n int, err error) {
 		err = lneto.ErrBadState
 	} else if err = c.fill(true); err == nil {
 		n = copy(p, c.app)
-		c.app = c.app[n:]
-		if len(c.app) == 0 {
-			c.release() // Plaintext wiped and room freed at once.
+		if c.stale() {
+			clear(p[:n]) // Copied from memory reused by another connection.
+			n, err = 0, net.ErrClosed
+		} else {
+			c.app = c.app[n:]
+			if len(c.app) == 0 {
+				c.release() // Plaintext wiped and room freed at once.
+			}
 		}
 	}
 	c.mu.Unlock()
@@ -233,17 +241,23 @@ func (c *Conn) BufferedData() (data0, data1 []byte, err error) {
 	if c.tr == nil {
 		return nil, nil, lneto.ErrBadState
 	}
-	err = c.fill(false)
+	if err = c.fill(false); err == nil && c.stale() {
+		err = net.ErrClosed
+	}
 	return c.app, nil, err
 }
 
 // ReadDiscard consumes up to n bytes of BufferedData. Implements [lneto.ReaderBuffered].
+// [net.ErrClosed] if the Transport was reset under the data: drop what was made of it.
 func (c *Conn) ReadDiscard(n int) (int, error) {
 	if n < 0 {
 		return 0, lneto.ErrInvalidLengthField
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.stale() {
+		return 0, net.ErrClosed
+	}
 	n = min(n, len(c.app))
 	c.app = c.app[n:]
 	if len(c.app) == 0 {
@@ -284,7 +298,9 @@ func (c *Conn) WaitInput(n int) error {
 	var err error
 	if c.tr == nil {
 		err = lneto.ErrBadState
-	} else if err = c.fill(true); err == nil && len(c.app) < n {
+	} else if err = c.fill(true); err == nil && c.stale() {
+		err = net.ErrClosed
+	} else if err == nil && len(c.app) < n {
 		err = lneto.ErrShortBuffer
 	}
 	c.mu.Unlock()
@@ -348,7 +364,7 @@ func (c *Conn) transport() Transport {
 }
 
 // fill has app view plaintext, handling records until one carries application data or, unless
-// wait, until tr holds no whole record. Called holding mu.
+// wait, until transport holds no whole record. Called holding mu.
 func (c *Conn) fill(wait bool) error {
 	for len(c.app) == 0 {
 		c.release()
@@ -360,14 +376,16 @@ func (c *Conn) fill(wait bool) error {
 	return nil
 }
 
-// recv handles tr's next record, left in tr for app to view when it is application data, waiting
-// for it whole when wait. Called holding mu with no record held; mu is released while tr blocks.
+// recv handles tr's next record, left in transport for app to view when it is application data, waiting
+// for it whole when wait. Called holding mu with no record held; mu is released while transport blocks.
 func (c *Conn) recv(wait bool) (handled bool, err error) {
 	tr := c.tr
 	for {
 		d0, d1, _ := tr.BufferedData() // Its error is WaitInput's to report: rings return io.EOF when empty.
 		n, app, err := c.h.Recv(d0)
-		if n > 0 {
+		if !tr.IsValid() {
+			return false, net.ErrClosed // Reset under d0: what Recv made of it is not this connection's.
+		} else if n > 0 {
 			if app != nil {
 				c.rec, c.app = d0[:n], app
 			} else {
@@ -404,14 +422,23 @@ func (c *Conn) recv(wait bool) (handled bool, err error) {
 	}
 }
 
-// release wipes the record app viewed and discards it from tr. Called holding mu.
+// release wipes the record app viewed and discards it from transport. Called holding mu.
 func (c *Conn) release() {
-	if c.rec == nil {
+	if c.rec == nil || c.stale() {
 		return
 	}
 	clear(c.rec)
 	c.tr.ReadDiscard(len(c.rec))
 	c.rec, c.app = nil, nil
+}
+
+// stale reports whether transport was reset or if records in buffer were wiped. Called holding mu.
+func (c *Conn) stale() bool {
+	if c.rec == nil || c.tr.IsValid() {
+		return false
+	}
+	c.rec, c.app = nil, nil
+	return true
 }
 
 // flush writes every record h owes to tr: the flight, a KeyUpdate, an alert. Called holding wmu.
