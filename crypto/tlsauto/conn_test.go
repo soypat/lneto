@@ -19,6 +19,9 @@ import (
 
 var errTestWrite = errors.New("test: transport write failed")
 
+// foreign fills a recycled transport's buffer: another connection's bytes.
+const foreign = 0xee
+
 // testTransport is a Transport over a fixed ring which WaitInput fills from src, at most chunk
 // bytes a read when chunk > 0. It locks like tcp.Conn.
 type testTransport struct {
@@ -30,6 +33,9 @@ type testTransport struct {
 	tmp    []byte
 	closed bool
 	closeW func() error // Close calls it when set, i.e. TCPConn.CloseWrite.
+	reset  bool         // Recycled: reads fail like a stale tcp.ConnHandle.
+	// recycleOnView recycles tr once BufferedData handed out a non-empty view.
+	recycleOnView bool
 }
 
 var _ Transport = (*testTransport)(nil) // compile-time check of interface implementation.
@@ -45,22 +51,46 @@ func newTestTransport(size, skewEnd int, src io.Reader, w io.Writer) *testTransp
 	return tr
 }
 
+// recycle resets tr's connection and has another reuse its buffer, under any view Conn holds. Called holding mu.
+func (tr *testTransport) recycle() {
+	tr.reset = true
+	for i := range tr.ring.Buf {
+		tr.ring.Buf[i] = foreign
+	}
+}
+
+func (tr *testTransport) IsValid() bool {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	return !tr.reset
+}
+
 func (tr *testTransport) BufferedData() (data0, data1 []byte, err error) {
 	tr.mu.Lock()
 	defer tr.mu.Unlock()
-	return tr.ring.BufferedData() // io.EOF when empty: Conn must not take it for the stream's end.
+	if tr.reset {
+		return nil, nil, net.ErrClosed
+	}
+	data0, data1, err = tr.ring.BufferedData() // io.EOF when empty: Conn must not take it for the stream's end.
+	if tr.recycleOnView && len(data0) > 0 {
+		tr.recycle()
+	}
+	return data0, data1, err
 }
 
 func (tr *testTransport) ReadDiscard(n int) (int, error) {
 	tr.mu.Lock()
 	defer tr.mu.Unlock()
+	if tr.reset {
+		return 0, net.ErrClosed
+	}
 	return tr.ring.ReadDiscard(n)
 }
 
 func (tr *testTransport) LinearizeInput() bool {
 	tr.mu.Lock()
 	defer tr.mu.Unlock()
-	return tr.ring.LinearizeInput()
+	return !tr.reset && tr.ring.LinearizeInput()
 }
 
 func (tr *testTransport) SizeInput() int { return tr.ring.Size() }
@@ -71,9 +101,11 @@ func (tr *testTransport) WaitInput(n int) error {
 	}
 	for {
 		tr.mu.Lock()
-		buffered, free := tr.ring.Buffered(), tr.ring.Free()
+		buffered, free, reset := tr.ring.Buffered(), tr.ring.Free(), tr.reset
 		tr.mu.Unlock()
-		if buffered >= n {
+		if reset {
+			return net.ErrClosed
+		} else if buffered >= n {
 			return nil
 		}
 		m := min(free, len(tr.tmp))
@@ -509,25 +541,32 @@ func TestConn(t *testing.T) {
 }
 
 // TestConnTransport breaks the transport under a connected Conn: a stream ending or stalling
-// before or inside a record, a failed write. Reads retry what the transport did not settle.
+// before or inside a record, a failed write, a reset reusing its buffer under a view Conn holds.
+// Reads retry what the transport did not settle; a recycled buffer is neither read nor written.
 func TestConnTransport(t *testing.T) {
 	const (
-		tPong       = iota + 1 // The server seals "pong", not yet sent.
-		tHalf                  // Half of what the server sealed is sent.
-		tRest                  // The rest of it is sent.
-		tEnd                   // The stream ends after what was sent.
-		tRead                  // Read, of "pong" when it succeeds.
-		tWait4                 // WaitInput(4).
-		tWait5                 // WaitInput(5).
-		tWrite                 // Write of one byte.
-		tBreakWrite            // Transport writes fail.
-		tFixWrite              // Transport writes succeed.
+		tPong          = iota + 1 // The server seals "pong", not yet sent.
+		tHalf                     // Half of what the server sealed is sent.
+		tRest                     // The rest of it is sent.
+		tEnd                      // The stream ends after what was sent.
+		tRead                     // Read, of "pong" when it succeeds.
+		tRead1                    // Read of one byte, "p" when it succeeds.
+		tWait4                    // WaitInput(4).
+		tWait5                    // WaitInput(5).
+		tView                     // BufferedData, "pong" when it succeeds.
+		tDiscard                  // ReadDiscard(1).
+		tWrite                    // Write of one byte.
+		tBreakWrite               // Transport writes fail.
+		tFixWrite                 // Transport writes succeed.
+		tRecycle                  // Transport reset, its buffer reused by another connection.
+		tRecycleOnView            // Recycle once the transport hands out its next view.
+		tReset                    // Conn.Reset.
 	)
 	type step struct {
 		op      int
 		wantErr error
 	}
-	deadline, unexpectedEOF := os.ErrDeadlineExceeded, io.ErrUnexpectedEOF
+	deadline, unexpectedEOF, closed := os.ErrDeadlineExceeded, io.ErrUnexpectedEOF, net.ErrClosed
 	tests := []struct {
 		name  string
 		steps []step
@@ -540,6 +579,12 @@ func TestConnTransport(t *testing.T) {
 			{tBreakWrite, nil}, {tWrite, errTestWrite}, {tFixWrite, nil}, {tWrite, errTestWrite}, {tPong, nil}, {tRest, nil}, {tRead, nil},
 		}},
 		{name: "WaitInput past record", steps: []step{{tPong, nil}, {tRest, nil}, {tWait5, lneto.ErrShortBuffer}, {tWait4, nil}, {tRead, nil}}},
+		{name: "recycled under Read", steps: []step{{tPong, nil}, {tRest, nil}, {tRead1, nil}, {tRecycle, nil}, {tRead, closed}, {tRead, closed}}},
+		{name: "recycled under WaitInput", steps: []step{{tPong, nil}, {tRest, nil}, {tRead1, nil}, {tRecycle, nil}, {tWait4, closed}}},
+		{name: "recycled under view", steps: []step{{tPong, nil}, {tRest, nil}, {tWait4, nil}, {tView, nil}, {tRecycle, nil}, {tDiscard, closed}}},
+		{name: "recycled before view", steps: []step{{tPong, nil}, {tRest, nil}, {tWait4, nil}, {tView, nil}, {tRecycle, nil}, {tView, closed}}},
+		{name: "recycled under Recv", steps: []step{{tPong, nil}, {tRest, nil}, {tRecycleOnView, nil}, {tRead, closed}}},
+		{name: "recycled before Reset", steps: []step{{tPong, nil}, {tRest, nil}, {tRead1, nil}, {tRecycle, nil}, {tReset, nil}}},
 	}
 	scfg := testServerConfig(newTestCred(t, 's'))
 	for _, test := range tests {
@@ -567,19 +612,43 @@ func TestConnTransport(t *testing.T) {
 					if n, err = p.c.Read(buf); err == nil && string(buf[:n]) != "pong" {
 						t.Fatalf("step %d: read %q", i, buf[:n])
 					}
+				case tRead1:
+					var n int
+					if n, err = p.c.Read(buf[:1]); err == nil && string(buf[:n]) != "p" {
+						t.Fatalf("step %d: read %q", i, buf[:n])
+					}
 				case tWait4:
 					err = p.c.WaitInput(4)
 				case tWait5:
 					err = p.c.WaitInput(5)
+				case tView:
+					var data []byte
+					if data, _, err = p.c.BufferedData(); err == nil && string(data) != "pong" {
+						t.Fatalf("step %d: view %q", i, data)
+					}
+				case tDiscard:
+					_, err = p.c.ReadDiscard(1)
 				case tWrite:
 					_, err = p.c.Write([]byte("x"))
 				case tBreakWrite:
 					p.tr.w = failWriter{}
 				case tFixWrite:
 					p.tr.w = &p.out
+				case tRecycle:
+					p.tr.mu.Lock()
+					p.tr.recycle()
+					p.tr.mu.Unlock()
+				case tRecycleOnView:
+					p.tr.recycleOnView = true
+				case tReset:
+					p.c.Reset()
 				}
 				if err != step.wantErr {
 					t.Fatalf("step %d op %d: want error %v, got %v", i, step.op, step.wantErr, err)
+				} else if bytes.IndexByte(buf, foreign) >= 0 {
+					t.Fatalf("step %d op %d: read bytes of the connection that reused the transport", i, step.op)
+				} else if p.tr.reset && bytes.Count(p.tr.ring.Buf, []byte{foreign}) != len(p.tr.ring.Buf) {
+					t.Fatalf("step %d op %d: wrote to the buffer of the connection that reused the transport", i, step.op)
 				}
 			}
 		})
