@@ -177,7 +177,7 @@ func TestConn_PinnedStaleAfterReopen(t *testing.T) {
 	stale := conn.HandleWith(nil)
 	if got := stale.RemoteAddrPort(); got != raddrOld {
 		t.Fatalf("pinned RemoteAddrPort=%v, want %v", got, raddrOld)
-	} else if !stale.Valid() {
+	} else if !stale.IsValid() {
 		t.Fatal("pinned handle invalid before reopen")
 	}
 	conn.Abort()
@@ -211,7 +211,7 @@ func TestConn_PinnedStaleAfterReopen(t *testing.T) {
 	if got := stale.RemoteAddrPort(); got.IsValid() {
 		t.Errorf("stale RemoteAddrPort=%v, want zero value", got)
 	}
-	if stale.Valid() {
+	if stale.IsValid() {
 		t.Error("stale handle valid after reopen")
 	}
 
@@ -237,7 +237,7 @@ func TestConn_WaitInput(t *testing.T) {
 	type transport interface {
 		lneto.ReaderBuffered
 		WaitInput(n int) error
-		Valid() bool
+		IsValid() bool
 		io.Writer
 		io.Closer
 		SetDeadline(t time.Time) error
@@ -347,7 +347,7 @@ func TestConn_WaitInput(t *testing.T) {
 				t.Fatalf("WaitInput(%d)=%v, want %v", tt.n, err, tt.wantErr)
 			} else if tr.SizeInput() != sizeRx {
 				t.Fatalf("SizeInput=%d, want %d", tr.SizeInput(), sizeRx)
-			} else if valid := tr.Valid(); valid == tt.abort {
+			} else if valid := tr.IsValid(); valid == tt.abort {
 				t.Fatalf("Valid=%v, want %v: only reset invalidates views", valid, !tt.abort)
 			} else if err != nil {
 				return
