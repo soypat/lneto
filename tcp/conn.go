@@ -384,33 +384,6 @@ func (conn *Conn) read(handle uint32, b []byte) (int, error) {
 	return conn.h.Read(b)
 }
 
-var (
-	_ lneto.ReaderBuffered = (*Conn)(nil) // compile-time check of interface implementation.
-	_ lneto.ReaderBuffered = ConnHandle{}
-)
-
-// ReadDiscard implements [lneto.ReaderBuffered.ReadDiscard].
-func (conn *Conn) ReadDiscard(n int) (int, error) { return conn.readDiscard(conn.currentHandle(), n) }
-
-// SizeInput implements [lneto.ReaderBuffered.SizeInput].
-func (conn *Conn) SizeInput() int {
-	conn.mu.Lock()
-	defer conn.mu.Unlock()
-	return conn.h.SizeInput()
-}
-
-// BufferedData implements [lneto.ReaderBuffered.BufferedData].
-func (conn *Conn) BufferedData() (data0, data1 []byte, err error) {
-	return conn.bufferedData(conn.currentHandle())
-}
-
-// LinearizeInput implements [lneto.ReaderBuffered.LinearizeInput].
-func (conn *Conn) LinearizeInput() bool { return conn.linearizeInput(conn.currentHandle()) }
-
-// WaitInput blocks until n bytes are buffered. io.EOF once no more can arrive; the read deadline applies.
-// Returns [lneto.ErrBufferFull] if n exceeds [Conn.SizeInput].
-func (conn *Conn) WaitInput(n int) error { return conn.waitInput(conn.currentHandle(), n) }
-
 func (conn *Conn) readDiscard(handle uint32, n int) (int, error) {
 	conn.mu.Lock()
 	defer conn.mu.Unlock()
@@ -683,21 +656,30 @@ func (p ConnHandle) Conn() *Conn { return p.c }
 // Read is [Conn.Read] bound to the connection handle.
 func (p ConnHandle) Read(b []byte) (int, error) { return p.c.read(p.handle, b) }
 
-// ReadDiscard is [Conn.ReadDiscard] bound to the connection handle.
+// Not Conn: it follows reuse, so a held view could not be checked against the connection it came from.
+var _ lneto.ReaderBuffered = ConnHandle{} // compile-time check of interface implementation.
+
+// ReadDiscard implements [lneto.ReaderBuffered.ReadDiscard].
 func (p ConnHandle) ReadDiscard(n int) (int, error) { return p.c.readDiscard(p.handle, n) }
 
-// SizeInput is [Conn.SizeInput].
-func (p ConnHandle) SizeInput() int { return p.c.SizeInput() }
+// SizeInput implements [lneto.ReaderBuffered.SizeInput].
+func (p ConnHandle) SizeInput() int {
+	p.c.mu.Lock()
+	defer p.c.mu.Unlock()
+	return p.c.h.SizeInput()
+}
 
-// BufferedData is [Conn.BufferedData] bound to the connection handle.
+// BufferedData implements [lneto.ReaderBuffered.BufferedData]. Once the connection ends its buffer
+// may be reused: a non-nil error invalidates views still held.
 func (p ConnHandle) BufferedData() (data0, data1 []byte, err error) {
 	return p.c.bufferedData(p.handle)
 }
 
-// LinearizeInput is [Conn.LinearizeInput] bound to the connection handle.
+// LinearizeInput implements [lneto.ReaderBuffered.LinearizeInput].
 func (p ConnHandle) LinearizeInput() bool { return p.c.linearizeInput(p.handle) }
 
-// WaitInput is [Conn.WaitInput] bound to the connection handle.
+// WaitInput blocks until n bytes are buffered. io.EOF once no more can arrive; the read deadline applies.
+// Returns [lneto.ErrBufferFull] if n exceeds [ConnHandle.SizeInput].
 func (p ConnHandle) WaitInput(n int) error { return p.c.waitInput(p.handle, n) }
 
 // Write is [Conn.Write] bound to the connection handle.

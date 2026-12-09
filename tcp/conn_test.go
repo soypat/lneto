@@ -223,7 +223,7 @@ func TestConn_PinnedStaleAfterReopen(t *testing.T) {
 	}
 }
 
-// TestConn_WaitInput waits on input the peer sends before or during the wait, then consumes it zero-copy.
+// TestConn_WaitInput waits via ConnHandle on input the peer sends before or during the wait, then consumes it zero-copy.
 func TestConn_WaitInput(t *testing.T) {
 	const sizeRx = 512
 	// transport is the stream shape tlsauto runs over.
@@ -268,97 +268,95 @@ func TestConn_WaitInput(t *testing.T) {
 		{name: "abort", data: "hello", abort: true, n: 5, wantErr: net.ErrClosed},
 		{name: "never opened", unopened: true, n: 1, wantErr: net.ErrClosed},
 	}
+	if _, ok := any(&Conn{}).(lneto.ReaderBuffered); ok {
+		t.Fatal("Conn follows reuse so its views can not be checked: only ConnHandle may be lneto.ReaderBuffered")
+	}
 	for _, tt := range tests {
-		for _, via := range []string{"Conn", "ConnHandle"} {
-			t.Run(tt.name+"/"+via, func(t *testing.T) {
-				var conn Conn
-				var late func() // Run by backoff: peer sends while WaitInput blocks.
-				err := conn.Configure(ConnConfig{
-					RxBuf:             make([]byte, sizeRx),
-					TxBuf:             make([]byte, sizeRx),
-					TxPacketQueueSize: 4,
-					RWBackoff: func(uint) time.Duration {
-						if late != nil {
-							late()
-							late = nil
-						}
-						return lneto.BackoffFlagGosched
-					},
-				})
-				if err != nil {
-					t.Fatal(err)
-				}
-				server := conn.InternalHandler()
-				client := newHandler(t, ethernet.MaxMTU, 3)
-				var buf [ethernet.MaxMTU]byte
-				send := func(data string, fin bool) {
-					if data != "" {
-						if _, err := client.Write([]byte(data)); err != nil {
-							t.Fatal(err)
-						}
+		t.Run(tt.name, func(t *testing.T) {
+			var conn Conn
+			var late func() // Run by backoff: peer sends while WaitInput blocks.
+			err := conn.Configure(ConnConfig{
+				RxBuf:             make([]byte, sizeRx),
+				TxBuf:             make([]byte, sizeRx),
+				TxPacketQueueSize: 4,
+				RWBackoff: func(uint) time.Duration {
+					if late != nil {
+						late()
+						late = nil
 					}
-					if fin {
-						if err := client.Close(); err != nil {
-							t.Fatal(err)
-						}
-					}
-					pumpHandlers(t, client, server, buf[:])
-				}
-				if !tt.unopened {
-					setupClientServer(t, rand.New(rand.NewSource(1)), client, server)
-					establish(t, client, server, buf[:])
-					deadline := time.Now().Add(time.Second) // Bounds a hung WaitInput.
-					if tt.expired {
-						deadline = time.Now().Add(-time.Second)
-					}
-					if err = conn.SetReadDeadline(deadline); err != nil {
+					return lneto.BackoffFlagGosched
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			server := conn.InternalHandler()
+			client := newHandler(t, ethernet.MaxMTU, 3)
+			var buf [ethernet.MaxMTU]byte
+			send := func(data string, fin bool) {
+				if data != "" {
+					if _, err := client.Write([]byte(data)); err != nil {
 						t.Fatal(err)
 					}
-					send(strings.Repeat("x", tt.consumed), false)
-					if n, err := conn.ReadDiscard(tt.consumed); n != tt.consumed || err != nil {
-						t.Fatalf("ReadDiscard(%d)=%d,%v", tt.consumed, n, err)
-					}
-					if tt.late == "" {
-						send(tt.data, tt.fin)
-					} else {
-						send(tt.data, false)
-						late = func() { send(tt.late, tt.fin) }
+				}
+				if fin {
+					if err := client.Close(); err != nil {
+						t.Fatal(err)
 					}
 				}
-				var tr transport = &conn
-				if via == "ConnHandle" {
-					tr = conn.HandleWith(nil)
+				pumpHandlers(t, client, server, buf[:])
+			}
+			if !tt.unopened {
+				setupClientServer(t, rand.New(rand.NewSource(1)), client, server)
+				establish(t, client, server, buf[:])
+				deadline := time.Now().Add(time.Second) // Bounds a hung WaitInput.
+				if tt.expired {
+					deadline = time.Now().Add(-time.Second)
 				}
-				if tt.closeRead {
-					conn.CloseRead()
-				} else if tt.abort {
-					conn.Abort()
+				if err = conn.SetReadDeadline(deadline); err != nil {
+					t.Fatal(err)
 				}
+				send(strings.Repeat("x", tt.consumed), false)
+				if n, err := server.ReadDiscard(tt.consumed); n != tt.consumed || err != nil {
+					t.Fatalf("ReadDiscard(%d)=%d,%v", tt.consumed, n, err)
+				}
+				if tt.late == "" {
+					send(tt.data, tt.fin)
+				} else {
+					send(tt.data, false)
+					late = func() { send(tt.late, tt.fin) }
+				}
+			}
+			var tr transport = conn.HandleWith(nil)
+			if tt.closeRead {
+				conn.CloseRead()
+			} else if tt.abort {
+				conn.Abort()
+			}
 
-				err = tr.WaitInput(tt.n)
-				if err != tt.wantErr {
-					t.Fatalf("WaitInput(%d)=%v, want %v", tt.n, err, tt.wantErr)
-				} else if tr.SizeInput() != sizeRx {
-					t.Fatalf("SizeInput=%d, want %d", tr.SizeInput(), sizeRx)
-				} else if err != nil {
-					return
-				}
-				all := tt.data + tt.late
-				if moved := tr.LinearizeInput(); moved != tt.linearize {
-					t.Fatalf("LinearizeInput=%v, want %v", moved, tt.linearize)
-				}
-				d0, d1, err := tr.BufferedData()
-				if err != nil || len(d1) != 0 || string(d0) != all {
-					t.Fatalf("BufferedData=%q+%q,%v want %q,nil", d0, d1, err, all)
-				} else if n, err := tr.ReadDiscard(tt.n); n != tt.n || err != nil {
-					t.Fatalf("ReadDiscard(%d)=%d,%v", tt.n, n, err)
-				}
-				d0, d1, _ = tr.BufferedData()
-				if string(d0)+string(d1) != all[tt.n:] {
-					t.Fatalf("after ReadDiscard: %q+%q, want %q", d0, d1, all[tt.n:])
-				}
-			})
-		}
+			err = tr.WaitInput(tt.n)
+			if err != tt.wantErr {
+				t.Fatalf("WaitInput(%d)=%v, want %v", tt.n, err, tt.wantErr)
+			} else if tr.SizeInput() != sizeRx {
+				t.Fatalf("SizeInput=%d, want %d", tr.SizeInput(), sizeRx)
+			} else if err != nil {
+				return
+			}
+			all := tt.data + tt.late
+			if moved := tr.LinearizeInput(); moved != tt.linearize {
+				t.Fatalf("LinearizeInput=%v, want %v", moved, tt.linearize)
+			}
+			d0, d1, err := tr.BufferedData()
+			if err != nil || len(d1) != 0 || string(d0) != all {
+				t.Fatalf("BufferedData=%q+%q,%v want %q,nil", d0, d1, err, all)
+			} else if n, err := tr.ReadDiscard(tt.n); n != tt.n || err != nil {
+				t.Fatalf("ReadDiscard(%d)=%d,%v", tt.n, n, err)
+			}
+			d0, d1, _ = tr.BufferedData()
+			if string(d0)+string(d1) != all[tt.n:] {
+				t.Fatalf("after ReadDiscard: %q+%q, want %q", d0, d1, all[tt.n:])
+			}
+		})
 	}
 }
 
