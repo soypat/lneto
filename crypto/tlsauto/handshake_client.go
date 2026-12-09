@@ -114,7 +114,9 @@ func (hs *clientHandshake) dropHello() {
 	hs.helloLen = 0
 }
 
-func (hs *clientHandshake) clientHello() []byte { return hs.common.res.HandshakeBuf[:hs.helloLen] }
+func (hs *clientHandshake) sendsSNI() bool {
+	return hs.common.cfg.SendServerName != ""
+}
 
 // recvBuf is remaining part of HandshakeBuf after the cached ClientHello.
 func (hs *clientHandshake) recvBuf() []byte { return hs.common.res.HandshakeBuf[hs.helloLen:] }
@@ -128,6 +130,71 @@ func (hs *clientHandshake) ended() bool { return hs.state == clientFailed || hs.
 func (hs *clientHandshake) keyChanged() bool {
 	return hs.state == clientWaitEncryptedExtensions || hs.state == clientWantFlight
 }
+
+func (hs *clientHandshake) wantFlight() bool { return hs.state == clientWantFlight }
+func (hs *clientHandshake) done() bool       { return hs.state == clientDone }
+func (hs *clientHandshake) configured() bool { return hs.state != clientUnconfigured }
+
+// ready reports writeHello is next.
+func (hs *clientHandshake) ready() bool { return hs.state == clientReady }
+
+// waiting reports handle is next: hs waits on a server message.
+func (hs *clientHandshake) waiting() bool {
+	return hs.state >= clientWaitServerHello && hs.state <= clientWaitFinished
+}
+
+// running reports the hello is written and the handshake not over: hs waits on the server or owes its flight.
+func (hs *clientHandshake) running() bool {
+	return hs.state >= clientWaitServerHello && hs.state <= clientWantFlight
+}
+
+// maxRecord is the plaintext bound of received records.
+func (hs *clientHandshake) maxRecord() int { return hs.common.cfg.maxRecord() }
+
+// closeWrite wipes rk.out and client application secret once close_notify is sealed. Valid done.
+func (hs *clientHandshake) closeWrite(rk *recordKeys) {
+	hs.mustState(clientDone, clientDone)
+	hs.common.closeOwn(rk)
+	if !rk.in.HasKeys() {
+		hs.end(rk)
+	}
+}
+
+// closeRead wipes rk.in and the server's application secret after its close_notify. Valid done.
+func (hs *clientHandshake) closeRead(rk *recordKeys) {
+	hs.mustState(clientDone, clientDone)
+	hs.common.closePeer(rk)
+	if !rk.out.HasKeys() {
+		hs.end(rk)
+	}
+}
+
+// sendBound is the longest record hs writes: the ClientHello, or its last flight sealed with
+// the largest tag. configure checked both fit a record.
+func (hs *clientHandshake) sendBound() int {
+	c := &hs.common
+	flight, _ := clientFlightLen(&c.cfg)
+	return max(tlsraw.SizeHeaderRecord+clientHelloLen(&c.cfg, &c.res), tlsraw.SizeHeaderRecord+flight+1+tlsraw.SizeAEADTag)
+}
+
+// alpnProtocol returns cfg.ALPN once negotiated, else "".
+func (hs *clientHandshake) alpnProtocol() string {
+	if hs.common.alpnOK {
+		return hs.common.cfg.ALPN
+	}
+	return ""
+}
+
+// localErr returns the local error behind the last failure's alert, nil when the alert says it all.
+// reset clears it: the handler takes it first.
+func (hs *clientHandshake) localErr() error { return hs.common.localErr }
+
+// alpn reports cfg.ALPN was negotiated.
+func (hs *clientHandshake) alpn() bool { return hs.common.alpnOK }
+
+// certRequested reports the server sent a CertificateRequest: only it fills a client's peerSchemes,
+// with at least one scheme.
+func (hs *clientHandshake) certRequested() bool { return hs.common.nPeerScheme > 0 }
 
 // writeHello appends the ClientHello record to e: one key share per KeyExchange, all keyed now.
 // Valid ready.
@@ -195,15 +262,6 @@ func (hs *clientHandshake) handle(rk *recordKeys, msg []byte, pending bool) (ale
 	return 0, SideOK
 }
 
-// expect rejects a message of the wrong type, or one with handshake bytes pending behind it
-// at a key change, RFC 8446 5.1.
-func expect(got, want tlsraw.HandshakeType, pendingAtKeyChange bool) (tlsraw.AlertDescription, AlertSide) {
-	if got != want || pendingAtKeyChange {
-		return tlsraw.AlertUnexpectedMessage, SideSent
-	}
-	return 0, SideOK
-}
-
 // writeFlight appends Certificate, CertificateVerify (when asked to authenticate) and Finished
 // in one record sealed with the client handshake key, then installs the client application key
 // and wipes the handshake. Valid once the server Finished is verified.
@@ -237,71 +295,6 @@ func (hs *clientHandshake) writeFlight(rk *recordKeys, e *tlsraw.Encoder) (tlsra
 	hs.state = clientDone
 	return 0, SideOK
 }
-
-// closeWrite wipes rk.out and client application secret once close_notify is sealed. Valid done.
-func (hs *clientHandshake) closeWrite(rk *recordKeys) {
-	hs.mustState(clientDone, clientDone)
-	hs.common.closeOwn(rk)
-	if !rk.in.HasKeys() {
-		hs.end(rk)
-	}
-}
-
-// closeRead wipes rk.in and the server's application secret after its close_notify. Valid done.
-func (hs *clientHandshake) closeRead(rk *recordKeys) {
-	hs.mustState(clientDone, clientDone)
-	hs.common.closePeer(rk)
-	if !rk.out.HasKeys() {
-		hs.end(rk)
-	}
-}
-
-func (hs *clientHandshake) wantFlight() bool { return hs.state == clientWantFlight }
-func (hs *clientHandshake) done() bool       { return hs.state == clientDone }
-func (hs *clientHandshake) configured() bool { return hs.state != clientUnconfigured }
-
-// ready reports writeHello is next.
-func (hs *clientHandshake) ready() bool { return hs.state == clientReady }
-
-// waiting reports handle is next: hs waits on a server message.
-func (hs *clientHandshake) waiting() bool {
-	return hs.state >= clientWaitServerHello && hs.state <= clientWaitFinished
-}
-
-// running reports the hello is written and the handshake not over: hs waits on the server or owes its flight.
-func (hs *clientHandshake) running() bool {
-	return hs.state >= clientWaitServerHello && hs.state <= clientWantFlight
-}
-
-// maxRecord is the plaintext bound of received records.
-func (hs *clientHandshake) maxRecord() int { return hs.common.cfg.maxRecord() }
-
-// sendBound is the longest record hs writes: the ClientHello, or its last flight sealed with
-// the largest tag. configure checked both fit a record.
-func (hs *clientHandshake) sendBound() int {
-	c := &hs.common
-	flight, _ := clientFlightLen(&c.cfg)
-	return max(tlsraw.SizeHeaderRecord+clientHelloLen(&c.cfg, &c.res), tlsraw.SizeHeaderRecord+flight+1+tlsraw.SizeAEADTag)
-}
-
-// alpnProtocol returns cfg.ALPN once negotiated, else "".
-func (hs *clientHandshake) alpnProtocol() string {
-	if hs.common.alpnOK {
-		return hs.common.cfg.ALPN
-	}
-	return ""
-}
-
-// localErr returns the local error behind the last failure's alert, nil when the alert says it all.
-// reset clears it: the handler takes it first.
-func (hs *clientHandshake) localErr() error { return hs.common.localErr }
-
-// alpn reports cfg.ALPN was negotiated.
-func (hs *clientHandshake) alpn() bool { return hs.common.alpnOK }
-
-// certRequested reports the server sent a CertificateRequest: only it fills a client's peerSchemes,
-// with at least one scheme.
-func (hs *clientHandshake) certRequested() bool { return hs.common.nPeerScheme > 0 }
 
 // encodeHello writes the ClientHello record and keeps a copy of the message at start of HandshakeBuf.
 // Extensions are written in the order clientHelloLen counts them.
@@ -370,6 +363,50 @@ func (hs *clientHandshake) encodeHello(e *tlsraw.Encoder) (tlsraw.AlertDescripti
 	return 0, SideOK
 }
 
+// handlePost consumes one whole server message after its Finished, RFC 8446 4.6: NewSessionTicket is
+// ignored, KeyUpdate rekeys rk.in; pending as in handle. updateRequested owes the server one writeKeyUpdate
+// before the next application data, 4.6.3: after writeFlight, one for any number of requests, none after closeWrite.
+// Valid while wanting the flight or done, before closeRead.
+func (hs *clientHandshake) handlePost(rk *recordKeys, msg []byte, pending bool) (updateRequested bool, alert tlsraw.AlertDescription, side AlertSide) {
+	hs.mustState(clientWantFlight, clientDone)
+	if !rk.in.HasKeys() {
+		panic("tlsauto: client handlePost after closeRead") // prevent publicly derivable key install.
+	} else if len(msg) < tlsraw.SizeHeaderHandshake {
+		alert, side = tlsraw.AlertDecodeError, SideSent // The handler passes whole messages; refuse rather than index past.
+	} else if typ := tlsraw.HandshakeType(msg[0]); typ == tlsraw.HandshakeTypeNewSessionTicket {
+		return false, 0, SideOK // Never resumed from, so never parsed.
+	} else if alert, side = expect(typ, tlsraw.HandshakeTypeKeyUpdate, pending); side == SideOK {
+		updateRequested, alert, side = hs.common.readKeyUpdate(rk, msg) // Post-handshake authentication is never offered.
+	}
+	if side != SideOK {
+		hs.fail()
+	}
+	return updateRequested, alert, side
+}
+
+// writeKeyUpdate appends a KeyUpdate record not requesting the server's, sealed with the current
+// rk.out, then updates the client's application secret and rk.out, RFC 8446 4.6.3. Valid done.
+func (hs *clientHandshake) writeKeyUpdate(rk *recordKeys, e *tlsraw.Encoder) (tlsraw.AlertDescription, AlertSide) {
+	hs.mustState(clientDone, clientDone)
+	if !rk.out.HasKeys() {
+		panic("tlsauto: client writeKeyUpdate after closeWrite")
+	}
+	c := &hs.common
+	rec := e.StartRecord(tlsraw.ContentTypeApplicationData)
+	msg := e.StartMessage(tlsraw.HandshakeTypeKeyUpdate)
+	e.Uint8(0) // update_not_requested.
+	e.EndMessage(msg)
+	e.SealRecord(&rk.out, rec, tlsraw.ContentTypeHandshake)
+	alert, side := c.encoded(e)
+	if side == SideOK {
+		alert, side = c.appUpdateOwn(rk)
+	}
+	if side != SideOK {
+		hs.fail()
+	}
+	return alert, side
+}
+
 // readServerHello checks the ServerHello selects TLS 1.3 with a suite and group this client
 // offered, RFC 8446 4.1.3, and installs the handshake traffic keys of both directions.
 // The version is decided first: an older hello is protocol_version, whatever else it holds.
@@ -432,7 +469,7 @@ func (hs *clientHandshake) readServerHello(rk *recordKeys, msg []byte) (tlsraw.A
 	} else if alert, side = c.clientShared(group, share); side != SideOK {
 		return alert, side
 	}
-	alert, side := c.handshakeKeys(rk, hs.clientHello(), msg)
+	alert, side := c.handshakeKeys(rk, hs.common.res.HandshakeBuf[:hs.helloLen], msg)
 	hs.dropHello()
 	return alert, side
 }
@@ -535,10 +572,6 @@ func (hs *clientHandshake) readServerFinished(rk *recordKeys, msg []byte) (tlsra
 	return c.appInstallPeer(rk)
 }
 
-func (hs *clientHandshake) sendsSNI() bool {
-	return hs.common.cfg.SendServerName != ""
-}
-
 // checkClientBounds checks the ClientHello cfg and res make fits one record and, with the largest
 // ServerHello behind it, HandshakeBuf, and the largest client flight fits one record.
 func checkClientBounds(cfg *Config, res *ConnResources) error {
@@ -601,4 +634,13 @@ func clientFlightLen(cfg *Config) (int, error) {
 		n += tlsraw.SizeHeaderHandshake + 2 + 2 + maxSignatureLen
 	}
 	return n + tlsraw.SizeHeaderHandshake + maxHashSize, nil
+}
+
+// expect rejects a message of the wrong type, or one with handshake bytes pending behind it
+// at a key change, RFC 8446 5.1.
+func expect(got, want tlsraw.HandshakeType, pendingAtKeyChange bool) (tlsraw.AlertDescription, AlertSide) {
+	if got != want || pendingAtKeyChange {
+		return tlsraw.AlertUnexpectedMessage, SideSent
+	}
+	return 0, SideOK
 }
