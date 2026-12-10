@@ -9,7 +9,7 @@ import (
 const (
 	methodGet           = "GET"
 	strHTTP1            = "HTTP/1."
-	strHTTP11           = strHTTP1 + "1"
+	strHTTP10           = strHTTP1 + "0"
 	strCRLF             = "\r\n"
 	headerCookie        = "Cookie"
 	headerHost          = "Host"

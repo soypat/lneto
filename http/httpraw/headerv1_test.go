@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 	"unsafe"
+
+	"github.com/soypat/lneto"
 )
 
 // defaultKVCap is the key/value table size tests hand to Reset. A Reset with 0
@@ -66,6 +68,11 @@ func TestHeaderV1ReadParse_table(t *testing.T) {
 		{name: "read-only obs-fold resp", header: rsp + "X: a\r\n b\r\n\r\n", asResponse: true, readOnly: true, wantParseErr: errObsFold},
 		{name: "read-only obs-fold req", header: req + "X: a\r\n b\r\n\r\n", readOnly: true, wantParseErr: errObsFold},
 		{name: "read-only resp", header: rsp + "X: a\r\n\r\n", asResponse: true, readOnly: true, checkKeys: [][2]string{{"X", "a"}}},
+		// Version.
+		{name: "bad req version 2.0", header: "GET / HTTP/2.0\r\n\r\n", wantParseErr: lneto.ErrUnsupported},
+		{name: "bad req version 1.10", header: "GET / HTTP/1.10\r\n\r\n", wantParseErr: lneto.ErrUnsupported},
+		{name: "bad resp version 2.0", header: "HTTP/2.0 200 OK\r\n\r\n", asResponse: true, wantParseErr: lneto.ErrUnsupported},
+		{name: "bad resp version 1.10", header: "HTTP/1.10 200 OK\r\n\r\n", asResponse: true, wantParseErr: lneto.ErrUnsupported},
 	}
 	var header, incremental HeaderV1
 	header.Reset(make([]byte, 256), maxNumHeaders)
