@@ -30,6 +30,8 @@ var (
 	// answers it with 431, RFC 6585 5: no larger buffer is coming, so reading
 	// the rest of the block would only spend memory on a request already lost.
 	ErrHeaderTooMany = errors.New("httpraw: more header fields than buffer holds")
+	errDuplicateHost = errors.New("httpraw: more than one Host field")
+	errObsFold       = errors.New("httpraw: obs-fold in field value")
 	errDuplicateKey  = errors.New("duplicate key")
 	// Header.Set and Header.Add mangles the buffer.
 	// Call them after retrieving the Body. Do not call them before parsing the header (why would you even do that?).
@@ -56,8 +58,13 @@ func newByteset(searchSet string) (bs internal.ByteSet) {
 }
 
 var (
-	// crlfNull matches \r,\n,\x00
-	crlfNull = newByteset("\r\n\x00")
+	// valueCtl matches the control bytes a field value may not hold, all but HTAB, RFC 9110 5.5.
+	valueCtl = func() (bs internal.ByteSet) {
+		bs.AddRange(0, '\t'-1)
+		bs.AddRange('\t'+1, 0x1f)
+		bs.Add("\x7f")
+		return bs
+	}()
 	// notToken matches every byte that is not an RFC 9110 5.6.2 tchar.
 	notToken = func() (bs internal.ByteSet) {
 		bs.AddRange('0', '9')
@@ -109,6 +116,8 @@ type scannerState struct {
 	nextNewLine int
 
 	initialized bool
+	// asResponse indicates we are parsing a response. Used to deal with obs-fold.
+	asResponse bool
 }
 
 func (h *HeaderV1) parse(asResponse bool) (err error) {
@@ -119,7 +128,7 @@ func (h *HeaderV1) parse(asResponse bool) (err error) {
 		return err
 	}
 	debuglog("http:firstline:done")
-	err = h.parseNextHeaders(h.Flags())
+	err = h.parseNextHeaders(asResponse)
 	debuglog("http:headers:done")
 	return err
 }
@@ -138,9 +147,9 @@ func (h *HeaderV1) parseFirstLine(asResponse bool) (err error) {
 	return err
 }
 
-func (h *HeaderV1) parseNextHeaders(flags Flags) error {
-	var ss scannerState
-	h.hbuf.parseNextHeaders(&ss, flags)
+func (h *HeaderV1) parseNextHeaders(asResponse bool) error {
+	ss := scannerState{asResponse: asResponse}
+	h.hbuf.parseNextHeaders(&ss)
 	if ss.err != nil {
 		h.hbuf.kv.flags |= flagConnClose
 		return ss.err
@@ -151,12 +160,19 @@ func (h *HeaderV1) parseNextHeaders(flags Flags) error {
 
 func (hb *headerv1Buf) free() int { return hb.kv.BufferFree() }
 
-func (hb *headerv1Buf) parseNextHeaders(ss *scannerState, flags Flags) {
+func (hb *headerv1Buf) parseNextHeaders(ss *scannerState) {
 	debuglog("http:nexthdr:loop")
 	for kv := hb.next(ss); kv.isValidHeader(); kv = hb.next(ss) {
 		if !hb.kv.canAddOneKV() {
 			ss.err = ErrHeaderTooMany
 			return
+		} else if internal.EqualFoldASCII(b2s(hb.kv.musttoken(kv.key)), headerHost) {
+			if hb.kv.flags&flagHostSet != 0 {
+				// At most one Host field line, RFC 9112 3.2; responses held to it too, Host means nothing there.
+				ss.err = errDuplicateHost
+				return
+			}
+			hb.kv.flags |= flagHostSet
 		}
 		hb.kv.kvs = append(hb.kv.kvs, kv)
 	}
@@ -290,6 +306,9 @@ func (hb *headerv1Buf) parseFirstLineResponse(initFlags Flags) (statusCode, stat
 	code := b[:codeEnd]
 	if len(code) > 3 {
 		return statusCode, statusText, flags, errLongStatusCode
+	} else if len(code) < 3 {
+		// status-code is 3DIGIT, RFC 9112 4. Empty would also have TryParse reparse the first line.
+		return statusCode, statusText, flags, errBadStatusCode
 	}
 	for i := range code {
 		if code[i] > '9' || code[i] < '0' {
@@ -347,26 +366,23 @@ func (hb *headerv1Buf) next(ss *scannerState) pairKV {
 	var resultKV pairKV
 	resultKV.key = hb.kv.view(buf[:n])
 	n++ // consume colon.
-	for len(buf) > n && buf[n] == ' ' {
-		n++ // Trim leading spaces.
-	}
-	// n now points to start of value.
 	valueStart := n
 
 	// Find end of value. Values may be multiline, in which case we must treat newlines followed by whitespace as part of the value.
 
 	for {
-		i := crlfNull.IndexAny(b2s(buf[n:]))
+		i := valueCtl.IndexAny(b2s(buf[n:]))
 		if i < 0 {
 			ss.err = ErrNeedMoreData
 			return hb.kv.noKV()
 		}
 		n += i
+		eol := n
 		if buf[n] == '\r' {
 			n++ // CR may only precede LF, RFC 9110 5.5.
 		}
 		if n < len(buf) && buf[n] != '\n' {
-			ss.err = errInvalidValue // NUL or bare CR.
+			ss.err = errInvalidValue // CTL or bare CR.
 			return hb.kv.noKV()
 		} else if n+1 >= len(buf) {
 			// CR or LF is last byte: can't know yet if LF or a folded line follows.
@@ -377,12 +393,23 @@ func (hb *headerv1Buf) next(ss *scannerState) pairKV {
 		nextChar := buf[n]
 		if nextChar != ' ' && nextChar != '\t' {
 			break // End of value found.
+		} else if !ss.asResponse || hb.kv.flags.HasAny(flagParseReadOnly) {
+			// obs-fold smuggles CRLF into a value and hides the line after it, i.e: a second Host.
+			ss.err = errObsFold
+			return hb.kv.noKV()
+		}
+		for ; eol < n; eol++ {
+			buf[eol] = ' ' // User agent replaces obs-fold with SP, RFC 9112 5.2.
 		}
 	}
 
 	valueEnd := n - 1 // Trim newline.
 	if valueEnd > valueStart && buf[valueEnd-1] == '\r' {
 		valueEnd-- // Trim \r character if present before value.
+	}
+	for valueStart < valueEnd && buf[valueStart] == ' ' {
+		// Trim leading spaces after unfolding: a resumed parse sees an unfolded obs-fold as SP.
+		valueStart++
 	}
 	resultKV.value = hb.kv.view(buf[valueStart:valueEnd])
 	hb.off += n
