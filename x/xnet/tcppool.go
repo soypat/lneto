@@ -11,29 +11,36 @@ import (
 	"github.com/soypat/lneto/tcp"
 )
 
-// TCPPool implements tcp.pool.
+// TCPPool implements [tcp.Pool] for listeners and dials with all conns and buffers allocated up front.
+// A conn returned with PutTCP is lent again once [tcp.Conn.IsRecyclable].
 type TCPPool struct {
 	mu             sync.Mutex
-	naqcuired      int
+	nacquired      int // Slots not free.
 	conns          []tcp.Conn
 	userData       []any
+	slots          []slotState
 	acquiredAt     []int64
 	closingAt      []int64
 	abortedAt      []int64
-	key            [16]byte // See [tcp.ISN].
 	mono           internal.Monotonic
 	estbTimeout    time.Duration
 	closingTimeout time.Duration
 	logger         *slog.Logger
 }
 
-func _() {
-	var l tcp.Listener
-	l.Reset(0, &TCPPool{}) // compile time guarantee of interface implementation.
-}
+var _ tcp.Pool = (*TCPPool)(nil)
+
+// slotState tracks who owns a [TCPPool] conn.
+type slotState uint8
+
+const (
+	slotFree     slotState = iota // Lendable.
+	slotOwned                     // Lent by GetTCP: caller owns conn until PutTCP.
+	slotReturned                  // PutTCP called: lendable once conn is recyclable.
+)
 
 type TCPPoolConfig struct {
-	// PoolSize determines the maximum number of active incoming TCP connections to the pool.
+	// PoolSize is the maximum number of TCP connections lent at once to listeners and dials.
 	PoolSize  uint16
 	QueueSize int
 	TxBufSize int
@@ -42,8 +49,8 @@ type TCPPoolConfig struct {
 	Logger     *slog.Logger
 	ConnLogger *slog.Logger
 
-	// EstablishedTimeout sets the timeout for a TCP connection since it is acquired until it is established.
-	// If the connection does not establish in this time it will be closed by the pool.
+	// EstablishedTimeout sets the timeout for an incoming TCP connection since it is acquired until it is established.
+	// If the connection does not establish in this time it will be closed by the pool. Dials are bounded by the dialer.
 	EstablishedTimeout time.Duration
 	// ClosingTimeout sets the timeout for a TCP connection to close and be returned to Pool.
 	// If the connection is not closed in this time it will be aborted by the pool.
@@ -53,7 +60,7 @@ type TCPPoolConfig struct {
 	// NewBackoff returns the backoff to use for every newly configured TCP connection. Must be non-nil.
 	// This should always return a static(non-method) function unless you know what you are doing.
 	NewBackoff func() lneto.BackoffStrategy
-	// NewPolicy if non-nil creates a [tcp.Policy] for each [tcp.Conn] used by the configured Listener.
+	// NewPolicy if non-nil creates a [tcp.Policy] for each [tcp.Conn] of the pool.
 	// NewPolicy should not return reused policies unless the algorithm is stateless. See [tcp.Policy] for more information.
 	NewPolicy func() tcp.Policy
 
@@ -62,21 +69,18 @@ type TCPPoolConfig struct {
 	// Retransmission timing is not driven by this clock: a [tcp.Policy] carries
 	// its own. See [TCPPoolConfig.NewPolicy].
 	nanotime func() int64
-	// key used for Initial Sequence Number generation. Should be from a high-entropy source. Cannot be zero.
-	key [16]byte
 }
 
-// NewTCPPool using StackAsync's internal ISN key.
+// NewTCPPool returns a pool timed by StackAsync's clock.
 func (s *StackAsync) NewTCPPool(cfg TCPPoolConfig) (*TCPPool, error) {
 	s.mu.Lock()
-	cfg.key = s.key
 	cfg.nanotime = s.mono.HAL()
 	s.mu.Unlock()
 	return newTCPPool(&cfg)
 }
 
 func newTCPPool(cfg *TCPPoolConfig) (*TCPPool, error) {
-	if cfg.EstablishedTimeout <= 0 || cfg.ClosingTimeout <= 0 || internal.IsZeroed(cfg.key) {
+	if cfg.EstablishedTimeout <= 0 || cfg.ClosingTimeout <= 0 {
 		return nil, lneto.ErrInvalidConfig
 	} else if cfg.NewBackoff == nil {
 		return nil, lneto.ErrMissingHALConfig
@@ -88,10 +92,10 @@ func newTCPPool(cfg *TCPPoolConfig) (*TCPPool, error) {
 		abortedAt:      make([]int64, n),
 		conns:          make([]tcp.Conn, n),
 		userData:       make([]any, n),
+		slots:          make([]slotState, n),
 		estbTimeout:    cfg.EstablishedTimeout,
 		closingTimeout: cfg.ClosingTimeout,
 		logger:         cfg.Logger,
-		key:            cfg.key,
 	}
 	pool.mono.Config(cfg.nanotime)
 	allocPerConn := cfg.TxBufSize + cfg.RxBufSize
@@ -122,69 +126,113 @@ func newTCPPool(cfg *TCPPoolConfig) (*TCPPool, error) {
 	return pool, nil
 }
 
+// NumberOfAcquired returns the number of conns lent or returned but not yet recyclable.
 func (p *TCPPool) NumberOfAcquired() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.naqcuired
+	for i := range p.slots {
+		if p.slots[i] == slotReturned && p.conns[i].IsRecyclable() {
+			p.free(i)
+		}
+	}
+	return p.nacquired
 }
 
-// GetTCP acquires a free connection from the pool and returns its user data and an
-// Initial Sequence Number for the connection identified by laddr, raddr, lport and rport.
-func (p *TCPPool) GetTCP(laddr, raddr []byte, lport, rport uint16) (conn *tcp.Conn, userData any, iss tcp.Value) {
+// GetTCP implements [tcp.Pool]. It lends a free conn, else a returned recyclable one.
+// Pool timeouts are checked before failing with [lneto.ErrExhausted] since dial-only pools have no listener to drive them.
+func (p *TCPPool) GetTCP(req tcp.PoolRequest) (conn *tcp.Conn, userData any, err error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.debug("TCPPool:get")
-	for i := range p.conns {
-		if p.acquiredAt[i] == 0 {
-			now := p.now()
-			p.acquiredAt[i] = now
-			p.naqcuired++
-			return &p.conns[i], p.userData[i], tcp.ISN(&p.key, now, laddr, raddr, lport, rport)
+	i := p.lendable()
+	if i < 0 {
+		p.checkTimeouts()
+		i = p.lendable()
+		if i < 0 {
+			return nil, nil, lneto.ErrExhausted
 		}
 	}
-	return nil, nil, 0
+	if p.slots[i] == slotFree {
+		p.nacquired++
+	}
+	conn = &p.conns[i]
+	conn.Abort() // Returned conns may linger in TIME-WAIT; also ends their handles.
+	p.slots[i] = slotOwned
+	p.acquiredAt[i] = p.now()
+	p.closingAt[i] = 0
+	p.abortedAt[i] = 0
+	return conn, p.userData[i], nil
 }
 
+// lendable returns index of first free slot, else of first returned recyclable slot, else -1.
+func (p *TCPPool) lendable() int {
+	reuse := -1
+	for i := range p.slots {
+		switch {
+		case p.slots[i] == slotFree:
+			return i
+		case reuse < 0 && p.slots[i] == slotReturned && p.conns[i].IsRecyclable():
+			reuse = i
+		}
+	}
+	return reuse
+}
+
+// PutTCP implements [tcp.Pool]. conn is lent again once recyclable; its state is left untouched.
 func (p *TCPPool) PutTCP(conn *tcp.Conn) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.debug("TCPPool:put", slog.Uint64("lport", uint64(conn.LocalPort())))
 	for i := range p.conns {
-		if &p.conns[i] == conn {
-			// p.mu.Lock()
-			p.conns[i].Abort()
-			p.acquiredAt[i] = 0
-			p.abortedAt[i] = 0
-			p.closingAt[i] = 0
-			p.naqcuired--
-			// p.mu.Unlock()
-			return
+		if &p.conns[i] != conn {
+			continue
+		} else if p.slots[i] != slotOwned {
+			panic("TCPPool: PutTCP of conn not lent")
 		}
+		p.slots[i] = slotReturned
+		if conn.IsRecyclable() {
+			p.free(i)
+		}
+		return
 	}
 	panic("conn does not belong to this pool")
 }
 
+func (p *TCPPool) free(i int) {
+	p.slots[i] = slotFree
+	p.acquiredAt[i] = 0
+	p.abortedAt[i] = 0
+	p.closingAt[i] = 0
+	p.nacquired--
+}
+
+// CheckTimeouts implements [tcp.Pool]. Aborts incoming conns not established within EstablishedTimeout
+// and conns not closed within ClosingTimeout.
 func (p *TCPPool) CheckTimeouts() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.debug("TCPPool:checktimeouts", slog.Int("acq", p.naqcuired))
+	p.checkTimeouts()
+}
+
+func (p *TCPPool) checkTimeouts() {
+	p.debug("TCPPool:checktimeouts", slog.Int("acq", p.nacquired))
 	for i := range p.conns {
-		conn := &p.conns[i]
-		st := conn.State()
-		if st == tcp.StateEstablished {
+		if p.slots[i] == slotFree {
 			continue
 		}
-		// p.mu.Lock()
-		acq := p.acquiredAt[i]
-		// p.mu.Unlock()
-		if acq == 0 {
+		conn := &p.conns[i]
+		if p.slots[i] == slotReturned && conn.IsRecyclable() {
+			p.free(i)
 			continue
-		} else if st.IsPreestablished() && p.since(acq) > p.estbTimeout {
-			// Was acquired and did not reach establishment state so we close.
-			// This is part of a syn-flood defense mechanism.
-			conn.Abort()
-		} else if st.IsClosed() || st.IsClosing() {
-			// p.mu.Lock()
+		}
+		st := conn.State()
+		switch {
+		case st == tcp.StateListen || st == tcp.StateSynRcvd:
+			// Incoming conn did not establish in time: syn-flood defense.
+			if p.since(p.acquiredAt[i]) > p.estbTimeout {
+				conn.Abort()
+			}
+		case st.IsClosing() || st.IsClosed() && !conn.AwaitingSynSend():
 			if p.closingAt[i] == 0 {
 				p.closingAt[i] = p.now()
 			} else if p.abortedAt[i] == 0 && p.since(p.closingAt[i]) > p.closingTimeout {
@@ -193,6 +241,11 @@ func (p *TCPPool) CheckTimeouts() {
 			} else if p.abortedAt[i] != 0 && p.since(p.abortedAt[i]) > 10*time.Second {
 				p.debug("TCPPool:aborted-not-returned", slog.Uint64("lport", uint64(conn.LocalPort())), slog.Uint64("rport", uint64(conn.RemotePort())), slog.String("state", st.String()))
 			}
+		default:
+			p.closingAt[i] = 0 // Open, or dial in progress which the dialer bounds.
+		}
+		if p.slots[i] == slotReturned && conn.IsRecyclable() {
+			p.free(i) // Aborted above.
 		}
 	}
 }

@@ -30,17 +30,21 @@ type UDPConfig struct {
 	TxBufSize int
 	RxBufSize int
 	QueueSize int
+	// NewBackoff returns the Read/Write backoff of each UDP socket. nil uses the stack backoff.
+	NewBackoff func() lneto.BackoffStrategy
 }
 
 type StackGoConfig struct {
-	ListenerPoolConfig TCPPoolConfig
-	UDPConfig          UDPConfig
-	TCPDialTimeout     time.Duration
-	TCPDialRetries     int
+	// TCPPool lends conns to every TCP listener and dial of [StackGo]. nil makes TCP sockets unsupported.
+	// See [StackAsync.NewTCPPool].
+	TCPPool        tcp.Pool
+	UDPConfig      UDPConfig
+	TCPDialTimeout time.Duration
+	TCPDialRetries int
 }
 
 func (s *StackAsync) StackGo(stackProtoBackoff lneto.BackoffStrategy, cfg StackGoConfig) StackGo {
-	if stackProtoBackoff == nil || cfg.ListenerPoolConfig.NewBackoff == nil {
+	if stackProtoBackoff == nil {
 		panic("nil backoff to StackGo")
 	}
 	return s.StackBlocking(stackProtoBackoff).StackGo(cfg)
@@ -66,7 +70,7 @@ func (s StackBlocking) StackGo(cfg StackGoConfig) StackGo {
 
 	sg := StackGo{
 		blk:            s,
-		plcfg:          cfg.ListenerPoolConfig,
+		pool:           cfg.TCPPool,
 		udpcfg:         cfg.UDPConfig,
 		tcpDialTimeout: cfg.TCPDialTimeout,
 		tcpDialRetries: cfg.TCPDialRetries,
@@ -76,10 +80,35 @@ func (s StackBlocking) StackGo(cfg StackGoConfig) StackGo {
 
 type StackGo struct {
 	blk            StackBlocking
-	plcfg          TCPPoolConfig
+	pool           tcp.Pool
 	udpcfg         UDPConfig
 	tcpDialTimeout time.Duration
 	tcpDialRetries int
+}
+
+func (s StackGo) udpBackoff() lneto.BackoffStrategy {
+	if s.udpcfg.NewBackoff == nil {
+		return s.blk._backoff
+	}
+	return s.udpcfg.NewBackoff()
+}
+
+// getTCP lends a conn for req, backing off while the pool is exhausted until ctx is done or the dial timeout.
+func (s StackGo) getTCP(ctx context.Context, req tcp.PoolRequest) (*tcp.Conn, any, error) {
+	deadline := s.blk.deadlineTO(s.tcpDialTimeout)
+	var backoffs uint
+	for {
+		conn, userData, err := s.pool.GetTCP(req)
+		if !errors.Is(err, lneto.ErrExhausted) {
+			return conn, userData, err
+		} else if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, nil, ctxErr
+		} else if s.blk.checkDeadline(deadline) != nil {
+			return nil, nil, err
+		}
+		s.blk.backoff(backoffs)
+		backoffs++
+	}
 }
 
 func (s StackGo) Socket(ctx context.Context, network string, family, sotype int, laddr, raddr net.Addr) (c any, err error) {
@@ -149,7 +178,7 @@ func (s StackGo) SocketNetip(ctx context.Context, network string, family, sotype
 				RxBuf:       make([]byte, s.udpcfg.RxBufSize),
 				TxQueueSize: s.udpcfg.QueueSize,
 				RxQueueSize: s.udpcfg.QueueSize,
-				RWBackoff:   s.plcfg.NewBackoff(),
+				RWBackoff:   s.udpBackoff(),
 			})
 			if err != nil {
 				return nil, err
@@ -175,7 +204,7 @@ func (s StackGo) SocketNetip(ctx context.Context, network string, family, sotype
 			RxBuf:       make([]byte, s.udpcfg.RxBufSize),
 			TxQueueSize: s.udpcfg.QueueSize,
 			RxQueueSize: s.udpcfg.QueueSize,
-			RWBackoff:   s.plcfg.NewBackoff(),
+			RWBackoff:   s.udpBackoff(),
 			MTU:         uint16(s.blk.async.MTU()),
 		})
 		if err != nil {
@@ -192,48 +221,34 @@ func (s StackGo) SocketNetip(ctx context.Context, network string, family, sotype
 		}
 		return uc, nil
 	case "tcp", "tcp4", "tcp6":
-		if sotype != sockSTREAM {
+		if sotype != sockSTREAM || s.pool == nil {
 			return nil, lneto.ErrUnsupported
 		}
 
 		if isDial {
-			var conn tcp.Conn
 			// DIAL TCP: active connection a.k.a TCP Client branch.
-			conncfg := tcp.ConnConfig{
-				TxBuf:             make([]byte, s.plcfg.TxBufSize),
-				RxBuf:             make([]byte, s.plcfg.RxBufSize),
-				TxPacketQueueSize: s.plcfg.QueueSize,
-				RWBackoff:         s.plcfg.NewBackoff(),
-			}
-			if s.plcfg.NewPolicy != nil {
-				// A dialed connection needs loss recovery as much as a pooled
-				// one. See [TCPPoolConfig.NewPolicy].
-				conncfg.Policy = s.plcfg.NewPolicy()
-			}
-			err = conn.Configure(conncfg)
+			conn, userData, err := s.getTCP(ctx, tcp.PoolRequest{Local: laddr, Remote: raddr, Active: true})
 			if err != nil {
 				return nil, err
 			}
-			err = s.blk.StackRetrying().DoDialTCP(ctx, &conn, laddr.Port(), raddr, s.tcpDialTimeout, s.tcpDialRetries)
-			if err != nil {
-				return nil, err
-			}
+			err = s.blk.StackRetrying().DoDialTCP(ctx, conn, laddr.Port(), raddr, s.tcpDialTimeout, s.tcpDialRetries)
+			// Handle taken while still owning conn so the pool cannot lend it to another dial first.
 			// Handshake done; peer may already have closed, leaving data to read.
 			tc := tcpconn{
-				ConnHandle: conn.HandleWith(nil),
+				ConnHandle: conn.HandleWith(userData),
 				localAddr:  net.TCPAddrFromAddrPort(laddr),
+			}
+			s.pool.PutTCP(conn) // Lent again once user closed conn and it ended.
+			if err != nil {
+				return nil, err
 			}
 			return tc, nil
 		} else {
 			// LISTEN TCP: passive connection. fulfills net.Listener interface.
-			pool, err := s.blk.async.NewTCPPool(s.plcfg)
-			if err != nil {
-				return nil, err
-			}
 			var l tcplistener
 			l.localAddr = net.TCPAddrFromAddrPort(laddr)
 			l.sleep = s.blk._backoff
-			err = l.l.Reset(laddr.Port(), pool)
+			err = l.l.Reset(laddr.Port(), s.pool, s.blk.async.ListenerISS())
 			if err != nil {
 				return nil, err
 			}

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/soypat/lneto"
+	"github.com/soypat/lneto/tcp"
 	"github.com/soypat/lneto/x/netdev"
 )
 
@@ -21,8 +22,10 @@ var _ netdev.Stack = (*Netstack)(nil)
 
 // NetstackConfig used to configure [Netstack].
 type NetstackConfig struct {
-	StackConfig   StackConfig
-	BackoffStack  lneto.BackoffStrategy
+	StackConfig  StackConfig
+	BackoffStack lneto.BackoffStrategy
+	// TCPPoolConfig configures the [TCPPool] shared by all TCP listeners and dials.
+	// Zero PoolSize makes TCP sockets unsupported.
 	TCPPoolConfig TCPPoolConfig
 	UDPConfig     UDPConfig
 }
@@ -34,9 +37,17 @@ func (netstack *Netstack) Reset(cfg NetstackConfig) error {
 	if err != nil {
 		return err
 	}
+	var pool tcp.Pool
+	if cfg.TCPPoolConfig.PoolSize > 0 {
+		tcppool, err := netstack.stack.NewTCPPool(cfg.TCPPoolConfig)
+		if err != nil {
+			return err
+		}
+		pool = tcppool
+	}
 	netstack.gstack = netstack.stack.StackGo(cfg.BackoffStack, StackGoConfig{
-		ListenerPoolConfig: cfg.TCPPoolConfig,
-		UDPConfig:          cfg.UDPConfig,
+		TCPPool:   pool,
+		UDPConfig: cfg.UDPConfig,
 	})
 	return nil
 }

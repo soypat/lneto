@@ -109,16 +109,20 @@ func run(ctx context.Context, stack *xnet.StackAsync) error {
 			os.Stdout.WriteString(offset.String())
 		}
 	}
+	tcpPool, err := stack.NewTCPPool(xnet.TCPPoolConfig{
+		PoolSize:           tcpConnPoolSize,
+		QueueSize:          tcpPacketQueueSize,
+		TxBufSize:          tcpBufsize,
+		RxBufSize:          tcpBufsize,
+		EstablishedTimeout: tcpEstablishedTimeout,
+		ClosingTimeout:     tcpCloseTimeout,
+		NewBackoff:         func() lneto.BackoffStrategy { return tcpBackoff },
+	})
+	if err != nil {
+		return makeMsgErr("creating TCP pool", err)
+	}
 	gostack := stack.StackBlocking(stackBackoff).StackGo(xnet.StackGoConfig{
-		ListenerPoolConfig: xnet.TCPPoolConfig{
-			PoolSize:           tcpConnPoolSize,
-			QueueSize:          tcpPacketQueueSize,
-			TxBufSize:          tcpBufsize,
-			RxBufSize:          tcpBufsize,
-			EstablishedTimeout: tcpEstablishedTimeout,
-			ClosingTimeout:     tcpCloseTimeout,
-			NewBackoff:         func() lneto.BackoffStrategy { return tcpBackoff },
-		},
+		TCPPool: tcpPool,
 	})
 
 	laddr := net.TCPAddrFromAddrPort(netip.AddrPortFrom(netip.AddrFrom4(results.AssignedAddr4), 80))
