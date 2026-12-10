@@ -3,6 +3,7 @@ package tcp
 import (
 	"log/slog"
 	"net"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 
@@ -10,11 +11,18 @@ import (
 	"github.com/soypat/lneto/internal"
 )
 
-// pool is a [sync.Pool] like
-type pool interface {
-	GetTCP(laddr, raddr []byte, lport, rport uint16) (*Conn, any, Value)
-	PutTCP(*Conn)
-	// CheckTimeouts aborts acquired connections past their deadline; called during listener maintenance.
+// Pool lends configured [Conn]s to [Listener]s and dialers. Must be safe for concurrent use.
+type Pool interface {
+	// GetTCP lends a closed, configured Conn for the connection between local (listening port on
+	// passive open) and remote, owned by caller until PutTCP. active is true for dials (active OPEN),
+	// false for SYNs received by a [Listener] (passive OPEN).
+	// Must not block: Listener calls it under the stack lock. Denied with [lneto.ErrExhausted]
+	// if a Conn may free up later (dialers retry); any other error is final.
+	GetTCP(local, remote netip.AddrPort, active bool) (conn *Conn, userData any, err error)
+	// PutTCP ends caller ownership of conn without changing its state. [ConnHandle]s may
+	// still read conn, so it is lent again only once [Conn.IsRecyclable].
+	PutTCP(conn *Conn)
+	// CheckTimeouts aborts lent Conns past pool deadlines. Called during Listener maintenance.
 	CheckTimeouts()
 }
 
@@ -29,30 +37,29 @@ type Listener struct {
 	// local port. port!=0 means Listener can receive packets. Set only in [Listener.reset]. Cannot encode port==0=>closed since we still need to filter rx packets.
 	port uint16
 	// open==true after Reset. Set to false after Close/Abort. See [Listener.isClosed] for full close state.
-	open       bool
-	poolGet    func(laddr, raddr []byte, lport, rport uint16) (*Conn, any, Value)
-	poolReturn func(*Conn)
-	poolCheck  func()
+	open bool
+	pool Pool
+	// iss returns the initial send sequence number of passive opens. Called under stack lock.
+	iss func(local, remote netip.AddrPort) Value
 	logger
 	// rstQueue stores pending RST responses for rejected segments.
 	// Per RFC 9293 §3.10.7.1 (CLOSED state processing).
 	rstQueue RSTQueue
 }
 
-func (listener *Listener) reset(port uint16, tcppool pool) {
-	if listener.poolReturn != nil {
-		// Conns still held belong to the previous pool: return them before replacing its callbacks.
+func (listener *Listener) reset(port uint16, pool Pool, iss func(local, remote netip.AddrPort) Value) {
+	if listener.pool != nil {
+		// Conns still held belong to the previous pool: return them before replacing it.
 		listener.incoming = listener.returnAll(listener.incoming)
 		listener.accepted = listener.returnAll(listener.accepted)
 	}
 	listener.connID.Add(1)
 	listener.port = port
 	listener.open = port != 0
-	if tcppool != nil {
-		listener.poolGet = tcppool.GetTCP
-		listener.poolReturn = tcppool.PutTCP
-		listener.poolCheck = tcppool.CheckTimeouts
-	} // else: cannot nil pool funcs since active accepted may not have all been returned.
+	if pool != nil {
+		listener.pool = pool
+		listener.iss = iss
+	} // else: cannot nil pool since active accepted may not have all been returned.
 }
 
 func (listener *Listener) SetLogger(logger *slog.Logger) {
@@ -85,7 +92,7 @@ func (listener *Listener) Close() error {
 	// See if no more accepted conns present:
 	listener.accepted = internal.DeleteZeroed(listener.accepted)
 	if len(listener.accepted) == 0 {
-		listener.reset(0, nil) // Fully closed when no accepted conns remain, equivalent to Abort.
+		listener.reset(0, nil, nil) // Fully closed when no accepted conns remain, equivalent to Abort.
 		return nil
 	}
 	// Accepted conns still live: stop accepting, keep port so their packets still demux.
@@ -99,19 +106,22 @@ func (listener *Listener) Abort() {
 	listener.mu.Lock()
 	defer listener.mu.Unlock()
 	listener.debug("listener:abort", slog.Uint64("port", uint64(listener.port)))
-	listener.reset(0, nil)
+	listener.reset(0, nil, nil)
 }
 
-func (listener *Listener) Reset(port uint16, pool pool) error {
+// Reset opens listener on port, lending conns from pool. iss returns the initial send sequence
+// number of each passive open (see [ISN]); it is called under the stack lock so must not take it.
+// Conns held from a previous pool are aborted and returned to it.
+func (listener *Listener) Reset(port uint16, pool Pool, iss func(local, remote netip.AddrPort) Value) error {
 	if port == 0 {
 		return lneto.ErrZeroSource
-	} else if pool == nil {
+	} else if pool == nil || iss == nil {
 		return lneto.ErrInvalidConfig
 	}
 	listener.mu.Lock()
 	defer listener.mu.Unlock()
 	listener.debug("listener:reset", slog.Uint64("port", uint64(port)))
-	listener.reset(port, pool)
+	listener.reset(port, pool, iss)
 	return nil
 }
 
@@ -270,21 +280,24 @@ func (listener *Listener) Demux(carrierData []byte, tcpFrameOffset int) error {
 		return lneto.ErrPacketDrop
 	}
 	listener.maintainConns()
-	conn, userData, iss := listener.poolGet(dstaddr, srcaddr, dst, src)
-	if conn == nil {
-		listener.logerr("tcpListener:no-free-conn")
+	localIP, _ := netip.AddrFromSlice(dstaddr)
+	remoteIP, _ := netip.AddrFromSlice(srcaddr)
+	local, remote := netip.AddrPortFrom(localIP, dst), netip.AddrPortFrom(remoteIP, src)
+	conn, userData, err := listener.pool.GetTCP(local, remote, false)
+	if err != nil {
+		listener.logerr("tcpListener:pool", slog.String("err", err.Error()))
 		listener.rstQueue.Queue(srcaddr, src, listener.port, 0, tfrm.Seq()+1, FlagRST|FlagACK)
 		return lneto.ErrPacketDrop
 	}
-	err = conn.OpenListen(dst, iss)
+	err = conn.OpenListen(dst, listener.iss(local, remote))
 	if err != nil {
-		listener.poolReturn(conn)
+		listener.discard(conn)
 		listener.logerr("Listener:open", slog.String("err", err.Error()))
 		return err // This should not happend
 	}
 	err = conn.Demux(carrierData, tcpFrameOffset)
 	if err != nil {
-		listener.poolReturn(conn)
+		listener.discard(conn)
 		listener.logerr("Listener:demux", slog.String("err", err.Error()))
 		return lneto.ErrPacketDrop
 	}
@@ -316,9 +329,9 @@ func (listener *Listener) isClosed() (listenerClosed, fullyClosed bool) {
 }
 
 func (listener *Listener) maintainConns() {
-	listener.poolCheck() // Timed out conns are aborted and returned below.
+	listener.pool.CheckTimeouts() // Timed out conns are aborted and returned below.
 	for i := range listener.accepted {
-		if conn := listener.accepted[i].c; conn != nil && conn.isRecyclable() {
+		if conn := listener.accepted[i].c; conn != nil && conn.IsRecyclable() {
 			listener.returnAccepted(i) // Released and ended: free slot without awaiting egress poll.
 		}
 	}
@@ -356,9 +369,9 @@ func getConn(conns []ConnHandle, remotePort uint16, remoteAddr []byte) int {
 
 func (listener *Listener) maintainConn(conns []ConnHandle, idx int, err error) error {
 	if err == net.ErrClosed {
-		if conns[idx].c.isRecyclable() {
+		if conns[idx].c.IsRecyclable() {
 			// Hold cleanly ended conns until user is done reading so handle stays valid.
-			listener.poolReturn(conns[idx].c)
+			listener.pool.PutTCP(conns[idx].c)
 			conns[idx] = ConnHandle{}
 		}
 		return nil // avoid closing listener entirely.
@@ -366,25 +379,33 @@ func (listener *Listener) maintainConn(conns []ConnHandle, idx int, err error) e
 	return err
 }
 
+// returnAccepted returns a recyclable or aborted accepted conn to the pool.
 func (listener *Listener) returnAccepted(idx int) {
-	listener.poolReturn(listener.accepted[idx].c)
+	listener.pool.PutTCP(listener.accepted[idx].c)
 	listener.accepted[idx] = ConnHandle{}
 }
 
-// returnAll returns every conn in conns to the pool and empties the list.
+// returnAll aborts and returns every conn in conns to the pool and empties the list.
 func (listener *Listener) returnAll(conns []ConnHandle) []ConnHandle {
 	for i := range conns {
 		if conns[i].c != nil {
-			listener.poolReturn(conns[i].c)
+			listener.discard(conns[i].c)
 		}
 	}
 	clear(conns)
 	return conns[:0]
 }
 
+// returnIncoming aborts and returns an incoming conn whose handshake failed to the pool.
 func (listener *Listener) returnIncoming(idx int) {
-	listener.poolReturn(listener.incoming[idx].c)
+	listener.discard(listener.incoming[idx].c)
 	listener.incoming[idx] = ConnHandle{}
+}
+
+// discard aborts conn and returns it to the pool, which may lend it again right away.
+func (listener *Listener) discard(conn *Conn) {
+	conn.Abort()
+	listener.pool.PutTCP(conn)
 }
 
 const enableDebug = internal.HeapAllocDebugging

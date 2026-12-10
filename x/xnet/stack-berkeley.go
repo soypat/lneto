@@ -196,7 +196,7 @@ func (s *StackBerkeley) Accept(sockfd int) (int, netip.AddrPort, error) {
 		return -1, netip.AddrPort{}, err
 	}
 
-	addrPort, err := netip.ParseAddrPort(conn.RemoteAddr().String())
+	addrPort, err := remoteAddrPort(conn)
 	if err != nil {
 		_ = conn.Close() // Ignore error, more pertinent looking at other error.
 		return -1, netip.AddrPort{}, err
@@ -264,6 +264,17 @@ func (s *StackBerkeley) Close(sockfd int) error {
 	}
 	s.mu.Unlock()
 	return fmt.Errorf("Close: unknown sockfd %d", sockfd)
+}
+
+// remoteAddrPort returns conn's peer address. lneto conns give it from their [tcp.ConnHandle], others via RemoteAddr.
+func remoteAddrPort(conn net.Conn) (netip.AddrPort, error) {
+	if c, ok := conn.(interface{ RemoteAddrPort() netip.AddrPort }); ok {
+		if ap := c.RemoteAddrPort(); ap.IsValid() {
+			return ap, nil
+		}
+		return netip.AddrPort{}, net.ErrClosed // Connection ended before Accept returned.
+	}
+	return netip.ParseAddrPort(conn.RemoteAddr().String())
 }
 
 func (s *StackBerkeley) newFD() int {
