@@ -575,3 +575,18 @@ func ExampleFormatter_dns() {
 	// 	Length=4
 	// 	Data=20.0.22.2
 }
+
+// A capture must not change the packet it dissects: a folded response is left
+// undissected rather than unfolded in place, RFC 9112 5.2.
+func TestCaptureHTTPReadOnly(t *testing.T) {
+	const raw = "HTTP/1.1 200 OK\r\nX: a\r\n b\r\nContent-Length: 0\r\n\r\n"
+	pkt := []byte(raw)
+	var pbreak PacketBreakdown
+	_, err := pbreak.CaptureHTTP(nil, pkt, 0)
+	if string(pkt) != raw {
+		t.Errorf("packet changed by capture:\n%q\nwant\n%q", pkt, raw)
+	}
+	if err == nil {
+		t.Error("folded response dissected, want error")
+	}
+}
