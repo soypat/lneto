@@ -226,10 +226,13 @@ func (s StackBlocking) waitDialTCP(ctx context.Context, conn *tcp.Conn, timeout 
 		if err = ctx.Err(); err != nil {
 			return err
 		}
+		// AwaitingSynSend before State: a SYN sent between the reads then shows as SYN-SENT.
+		// Reversed, a dial could read CLOSED and then no pending SYN, and fail while healthy.
+		awaitingSyn := conn.AwaitingSynSend()
 		state := conn.State()
 		if state == tcp.StateEstablished {
 			return nil
-		} else if state != tcp.StateSynSent && state != tcp.StateSynRcvd && !conn.AwaitingSynSend() {
+		} else if state != tcp.StateSynSent && state != tcp.StateSynRcvd && !awaitingSyn {
 			// Unexpected state, abort and terminate connection.
 			if err = conn.Err(); err != nil {
 				return err

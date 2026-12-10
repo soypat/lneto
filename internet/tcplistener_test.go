@@ -22,7 +22,7 @@ func TestListener_SingleConnection(t *testing.T) {
 	setupClientServer(t, rng, &clientStack, &serverStack, &clientConn, &serverConn)
 	serverConn.Abort()
 	serverPort := uint16(80)
-	if err := listener.Reset(serverPort, pool); err != nil {
+	if err := listener.Reset(serverPort, pool, pool.iss); err != nil {
 		t.Fatal(err)
 	}
 	if err := serverStack.Register4(&listener); err != nil {
@@ -75,7 +75,7 @@ func TestListener_AcceptAfterEstablished(t *testing.T) {
 	setupClientServer(t, rng, &client1Stack, &serverStack, &client1Conn, &serverConn)
 	serverConn.Abort()
 	serverPort := uint16(80)
-	if err := listener.Reset(serverPort, pool); err != nil {
+	if err := listener.Reset(serverPort, pool, pool.iss); err != nil {
 		t.Fatal(err)
 	}
 	if err := serverStack.Register4(&listener); err != nil {
@@ -145,7 +145,7 @@ func TestListener_MultiConn(t *testing.T) {
 	setupClientServer(t, rng, &clientStacks[0], &serverStack, &clientConns[0], &serverConn)
 	serverConn.Abort()
 	serverPort := uint16(80)
-	if err := listener.Reset(serverPort, pool); err != nil {
+	if err := listener.Reset(serverPort, pool, pool.iss); err != nil {
 		t.Fatal(err)
 	}
 	if err := serverStack.Register4(&listener); err != nil {
@@ -322,7 +322,7 @@ func TestListener_RSTOnPoolExhaustion(t *testing.T) {
 	setupClientServer(t, rng, &client1Stack, &serverStack, &client1Conn, &serverConn)
 	serverConn.Abort()
 	serverPort := uint16(80)
-	if err := listener.Reset(serverPort, pool); err != nil {
+	if err := listener.Reset(serverPort, pool, pool.iss); err != nil {
 		t.Fatal(err)
 	}
 	if err := serverStack.Register4(&listener); err != nil {
@@ -398,7 +398,7 @@ func TestListener_RSTOnStalePacket(t *testing.T) {
 	var listener tcp.Listener
 	pool := newMockTCPPool(1, 3, 2048)
 	serverPort := uint16(80)
-	if err := listener.Reset(serverPort, pool); err != nil {
+	if err := listener.Reset(serverPort, pool, pool.iss); err != nil {
 		t.Fatal(err)
 	}
 
@@ -464,7 +464,7 @@ func TestStackPorts_RSTOnUnknownPort(t *testing.T) {
 	if err := sp.ResetTCP(4); err != nil {
 		t.Fatal(err)
 	}
-	if err := listener.Reset(80, pool); err != nil {
+	if err := listener.Reset(80, pool, pool.iss); err != nil {
 		t.Fatal(err)
 	}
 	if err := sp.Register(&listener); err != nil {
@@ -532,7 +532,7 @@ func TestListener_ECN_SYN(t *testing.T) {
 	var listener tcp.Listener
 	pool := newMockTCPPool(1, 3, 2048)
 	serverPort := uint16(80)
-	if err := listener.Reset(serverPort, pool); err != nil {
+	if err := listener.Reset(serverPort, pool, pool.iss); err != nil {
 		t.Fatal(err)
 	}
 
@@ -559,6 +559,82 @@ func TestListener_ECN_SYN(t *testing.T) {
 	}
 }
 
+// Listener requests passive conns with the SYN's 4-tuple and aborts conns it discards before returning them.
+func TestListener_PoolRequest(t *testing.T) {
+	const serverPort, clientPort = 80, 5000
+	clientIP := [4]byte{10, 0, 0, 1}
+	serverIP := [4]byte{10, 0, 0, 2}
+	var listener tcp.Listener
+	pool := newMockTCPPool(1, 3, 2048)
+	var issLocal, issRemote netip.AddrPort
+	iss := func(local, remote netip.AddrPort) tcp.Value {
+		issLocal, issRemote = local, remote
+		return 1000
+	}
+	if err := listener.Reset(serverPort, pool, iss); err != nil {
+		t.Fatal(err)
+	}
+	rawBuf := make([]byte, 40)
+	rawBuf[0] = 0x45 // version=4, IHL=5
+	rawBuf[9] = 6    // protocol=TCP
+	copy(rawBuf[12:16], clientIP[:])
+	copy(rawBuf[16:20], serverIP[:])
+	binary.BigEndian.PutUint16(rawBuf[20:], clientPort)
+	binary.BigEndian.PutUint16(rawBuf[22:], serverPort)
+	binary.BigEndian.PutUint32(rawBuf[24:], 300) // SEQ
+	rawBuf[32] = 0x50                            // offset=5
+	rawBuf[33] = byte(tcp.FlagSYN)
+	if err := listener.Demux(rawBuf, 20); err != nil {
+		t.Fatal("SYN demux:", err)
+	}
+
+	want := tcp.PoolRequest{
+		Local:  netip.AddrPortFrom(netip.AddrFrom4(serverIP), serverPort),
+		Remote: netip.AddrPortFrom(netip.AddrFrom4(clientIP), clientPort),
+		Active: false,
+	}
+	if len(pool.reqs) != 1 || pool.reqs[0] != want {
+		t.Fatalf("pool requests: got %+v, want [%+v]", pool.reqs, want)
+	}
+	if issLocal != want.Local || issRemote != want.Remote {
+		t.Errorf("iss called with local=%v remote=%v, want %v %v", issLocal, issRemote, want.Local, want.Remote)
+	}
+
+	// Mid-handshake conn is discarded on Abort: must be aborted before PutTCP.
+	listener.Abort()
+	if len(pool.recyclableOnPut) != 1 || !pool.recyclableOnPut[0] {
+		t.Errorf("conns put on Abort recyclable: got %v, want [true]", pool.recyclableOnPut)
+	}
+	if pool.NumberOfAcquired() != 0 {
+		t.Errorf("pool acquired after Abort: got %d, want 0", pool.NumberOfAcquired())
+	}
+}
+
+func TestListener_ResetInvalid(t *testing.T) {
+	iss := func(local, remote netip.AddrPort) tcp.Value { return 0 }
+	tests := []struct {
+		name    string
+		port    uint16
+		pool    tcp.Pool
+		iss     func(local, remote netip.AddrPort) tcp.Value
+		wantErr error
+	}{
+		{name: "valid", port: 80, pool: newMockTCPPool(1, 3, 2048), iss: iss},
+		{name: "zero port", port: 0, pool: newMockTCPPool(1, 3, 2048), iss: iss, wantErr: lneto.ErrZeroSource},
+		{name: "nil pool", port: 80, pool: nil, iss: iss, wantErr: lneto.ErrInvalidConfig},
+		{name: "nil iss", port: 80, pool: newMockTCPPool(1, 3, 2048), iss: nil, wantErr: lneto.ErrInvalidConfig},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var listener tcp.Listener
+			err := listener.Reset(tt.port, tt.pool, tt.iss)
+			if err != tt.wantErr {
+				t.Errorf("Reset: got %v, want %v", err, tt.wantErr)
+			}
+		})
+	}
+}
+
 func TestStackPorts_ECN_SYN_RST(t *testing.T) {
 	// Test that StackPorts queues RST for SYN+ECE+CWR to an unknown port.
 	// Currently fails: strict flags == flagSYN check doesn't recognize ECN SYN.
@@ -568,7 +644,7 @@ func TestStackPorts_ECN_SYN_RST(t *testing.T) {
 	if err := sp.ResetTCP(4); err != nil {
 		t.Fatal(err)
 	}
-	if err := listener.Reset(80, pool); err != nil {
+	if err := listener.Reset(80, pool, pool.iss); err != nil {
 		t.Fatal(err)
 	}
 	if err := sp.Register(&listener); err != nil {
@@ -632,12 +708,22 @@ func setupClient(t *testing.T, client *StackIPv4, conn *tcp.Conn, serverAddr net
 	}
 }
 
-// mockTCPPool implements tcpPool for testing.
+// mockTCPPool implements [tcp.Pool] for testing. Frees slots on PutTCP.
 type mockTCPPool struct {
 	naqcuired int
 	conns     []tcp.Conn
 	acquired  []bool
 	nextISS   tcp.Value
+	// reqs records GetTCP requests.
+	reqs []tcp.PoolRequest
+	// recyclableOnPut records [tcp.Conn.IsRecyclable] of each conn on PutTCP.
+	recyclableOnPut []bool
+}
+
+// iss is a [tcp.Listener] ISS func handing out increasing ISS values.
+func (p *mockTCPPool) iss(local, remote netip.AddrPort) tcp.Value {
+	p.nextISS += 1000
+	return p.nextISS
 }
 
 func newMockTCPPool(n, queuesize, bufsize int) *mockTCPPool {
@@ -659,22 +745,23 @@ func newMockTCPPool(n, queuesize, bufsize int) *mockTCPPool {
 	return pool
 }
 
-func (p *mockTCPPool) GetTCP(laddr, raddr []byte, lport, rport uint16) (*tcp.Conn, any, tcp.Value) {
+func (p *mockTCPPool) GetTCP(req tcp.PoolRequest) (*tcp.Conn, any, error) {
+	p.reqs = append(p.reqs, req)
 	for i := range p.conns {
 		if !p.acquired[i] {
 			p.acquired[i] = true
-			p.nextISS += 1000
 			p.naqcuired++
-			return &p.conns[i], nil, p.nextISS
+			p.conns[i].Abort() // Reclaim: PutTCP leaves conn state untouched.
+			return &p.conns[i], nil, nil
 		}
 	}
-	return nil, nil, 0
+	return nil, nil, lneto.ErrExhausted
 }
 
 func (p *mockTCPPool) PutTCP(conn *tcp.Conn) {
+	p.recyclableOnPut = append(p.recyclableOnPut, conn.IsRecyclable())
 	for i := range p.conns {
 		if &p.conns[i] == conn {
-			p.conns[i].Abort()
 			p.acquired[i] = false
 			p.naqcuired--
 			return

@@ -254,8 +254,9 @@ func (conn *Conn) closeRead(handle uint32) error {
 	return nil
 }
 
-// isRecyclable reports whether user released conn and it is done transmitting, so its pool slot may be reused.
-func (conn *Conn) isRecyclable() bool {
+// IsRecyclable reports whether conn was aborted or released by [Conn.CloseRead] and is done transmitting:
+// no handle can observe its data and it may be reopened for another connection. See [Pool].
+func (conn *Conn) IsRecyclable() bool {
 	conn.mu.Lock()
 	defer conn.mu.Unlock()
 	return conn.h.isReleased() && conn.h.IsTxOver()

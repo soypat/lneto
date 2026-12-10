@@ -411,12 +411,7 @@ func TestStackGoUDPBufferSizes(t *testing.T) {
 				tc.wantRx = sv.MTU()
 			}
 			sg := sv.StackBlocking(backoffYield).StackGo(StackGoConfig{
-				ListenerPoolConfig: TCPPoolConfig{
-					QueueSize:  4,
-					TxBufSize:  tcpBufSize,
-					RxBufSize:  tcpBufSize,
-					NewBackoff: newBackoffYield,
-				},
+				TCPPool:   newTestTCPPool(t, sv, TCPPoolConfig{TxBufSize: tcpBufSize, RxBufSize: tcpBufSize}),
 				UDPConfig: tc.cfg,
 			})
 			raddr := netip.AddrPortFrom(netip.AddrFrom4(cl.Addr4()), 9100)

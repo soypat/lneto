@@ -66,7 +66,6 @@ func TestStackAsyncListener_SingleConnection(t *testing.T) {
 
 	// Create pool and listener for server.
 	pool, err := newTCPPool(&TCPPoolConfig{
-		key:                [16]byte{1},
 		PoolSize:           1,
 		QueueSize:          4,
 		TxBufSize:          MTU,
@@ -80,7 +79,7 @@ func TestStackAsyncListener_SingleConnection(t *testing.T) {
 	}
 
 	var listener tcp.Listener
-	err = listener.Reset(svPort, pool)
+	err = listener.Reset(svPort, pool, sv.ListenerISS())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -170,7 +169,7 @@ func TestStackAsyncListener_MultiSequentialConn(t *testing.T) {
 	}
 
 	var listener tcp.Listener
-	err = listener.Reset(svPort, pool)
+	err = listener.Reset(svPort, pool, sv.ListenerISS())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -250,7 +249,6 @@ func TestListener_Close(t *testing.T) {
 	const svPort uint16 = 80
 
 	pool, err := newTCPPool(&TCPPoolConfig{
-		key:                [16]byte{1},
 		PoolSize:           1,
 		QueueSize:          4,
 		TxBufSize:          512,
@@ -264,7 +262,7 @@ func TestListener_Close(t *testing.T) {
 	}
 
 	var listener tcp.Listener
-	err = listener.Reset(svPort, pool)
+	err = listener.Reset(svPort, pool, testISS)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -293,7 +291,6 @@ func TestTCPListener_CloseUnblocksAccept(t *testing.T) {
 	const svPort uint16 = 80
 
 	pool, err := newTCPPool(&TCPPoolConfig{
-		key:                [16]byte{1},
 		PoolSize:           1,
 		QueueSize:          4,
 		TxBufSize:          512,
@@ -318,7 +315,7 @@ func TestTCPListener_CloseUnblocksAccept(t *testing.T) {
 		return time.Millisecond
 	}
 	l.localAddr = net.TCPAddrFromAddrPort(netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, 0, 0, 1}), svPort))
-	err = l.l.Reset(svPort, pool)
+	err = l.l.Reset(svPort, pool, testISS)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -367,7 +364,6 @@ func TestListener_ResetAfterClose(t *testing.T) {
 	const svPort uint16 = 80
 
 	pool, err := newTCPPool(&TCPPoolConfig{
-		key:                [16]byte{1},
 		PoolSize:           1,
 		QueueSize:          4,
 		TxBufSize:          512,
@@ -381,7 +377,7 @@ func TestListener_ResetAfterClose(t *testing.T) {
 	}
 
 	var listener tcp.Listener
-	err = listener.Reset(svPort, pool)
+	err = listener.Reset(svPort, pool, testISS)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -392,7 +388,7 @@ func TestListener_ResetAfterClose(t *testing.T) {
 	}
 
 	// Should be able to Reset after Close.
-	err = listener.Reset(svPort, pool)
+	err = listener.Reset(svPort, pool, testISS)
 	if err != nil {
 		t.Fatalf("Reset after Close failed: %v", err)
 	}
@@ -476,12 +472,12 @@ func TestTCPRetransmitsLostSegment(t *testing.T) {
 		}
 	}
 	svGo := sv.StackBlocking(svGoro.Yield).StackGo(StackGoConfig{
-		ListenerPoolConfig: newPool(svGoro.Yield),
+		TCPPool: newTestTCPPool(t, sv, newPool(svGoro.Yield)),
 	})
 	clGo := client.StackBlocking(clGoro.Yield).StackGo(StackGoConfig{
-		ListenerPoolConfig: newPool(clGoro.Yield),
-		TCPDialTimeout:     60 * time.Second,
-		TCPDialRetries:     1,
+		TCPPool:        newTestTCPPool(t, client, newPool(clGoro.Yield)),
+		TCPDialTimeout: 60 * time.Second,
+		TCPDialRetries: 1,
 	})
 
 	lsAny, err := svGo.SocketNetip(context.Background(), "tcp", syscall.AF_INET, sockSTREAM,
@@ -675,15 +671,13 @@ func TestStackGoListenerHalfOpenTimeout(t *testing.T) {
 	cl.SetGatewayHardwareAddr(sv.HardwareAddr())
 	sv.SetGatewayHardwareAddr(cl.HardwareAddr())
 	sg := sv.StackBlocking(backoffYield).StackGo(StackGoConfig{
-		ListenerPoolConfig: TCPPoolConfig{
+		TCPPool: newTestTCPPool(t, sv, TCPPoolConfig{
 			PoolSize:           poolSize,
-			QueueSize:          4,
 			TxBufSize:          mtu,
 			RxBufSize:          mtu,
 			EstablishedTimeout: estbTimeout,
 			ClosingTimeout:     estbTimeout,
-			NewBackoff:         func() lneto.BackoffStrategy { return backoffYield },
-		},
+		}),
 	})
 	svaddr := netip.AddrPortFrom(netip.AddrFrom4(sv.Addr4()), svPort)
 	sock, err := sg.SocketNetip(context.Background(), "tcp", syscall.AF_INET, sockSTREAM, svaddr, netip.AddrPort{})
@@ -720,6 +714,9 @@ func TestStackGoListenerHalfOpenTimeout(t *testing.T) {
 	}
 }
 
+// testISS is a [tcp.Listener] ISS func for listeners not driven by a stack.
+func testISS(local, remote netip.AddrPort) tcp.Value { return 1 }
+
 func setIfZero[T comparable](a *T, v T) {
 	var z T
 	if *a == z {
@@ -727,11 +724,11 @@ func setIfZero[T comparable](a *T, v T) {
 	}
 }
 
-// newTestListener returns a listener on port backed by a pool built from cfg.
-// Zero RandSeed, QueueSize, buffer sizes, timeouts and NewBackoff take test defaults.
-// The listener is registered on stack when stack is non-nil.
-func newTestListener(t testing.TB, stack *StackAsync, port uint16, cfg TCPPoolConfig) *tcp.Listener {
+// newTestTCPPool returns a pool on stack's clock built from cfg.
+// Zero PoolSize, QueueSize, buffer sizes, timeouts and NewBackoff take test defaults.
+func newTestTCPPool(t testing.TB, stack *StackAsync, cfg TCPPoolConfig) *TCPPool {
 	t.Helper()
+	setIfZero(&cfg.PoolSize, 1)
 	setIfZero(&cfg.QueueSize, 4)
 	setIfZero(&cfg.TxBufSize, ethernet.MaxMTU)
 	setIfZero(&cfg.RxBufSize, ethernet.MaxMTU)
@@ -744,12 +741,20 @@ func newTestListener(t testing.TB, stack *StackAsync, port uint16, cfg TCPPoolCo
 	if err != nil {
 		t.Fatal(err)
 	}
+	return pool
+}
+
+// newTestListener returns a listener on port backed by a pool built from cfg. See [newTestTCPPool] for defaults.
+// The listener is registered on stack when stack is non-nil.
+func newTestListener(t testing.TB, stack *StackAsync, port uint16, cfg TCPPoolConfig) *tcp.Listener {
+	t.Helper()
+	pool := newTestTCPPool(t, stack, cfg)
 	listener := new(tcp.Listener)
-	if err = listener.Reset(port, pool); err != nil {
+	if err := listener.Reset(port, pool, stack.ListenerISS()); err != nil {
 		t.Fatal(err)
 	}
 	if stack != nil {
-		if err = stack.RegisterListenerTCP(listener); err != nil {
+		if err := stack.RegisterListenerTCP(listener); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -865,7 +870,7 @@ func TestListener_ClosedFreesPortAfterLastConn(t *testing.T) {
 		t.Fatal(err)
 	}
 	var relisten tcp.Listener
-	if err = relisten.Reset(svPort, pool); err != nil {
+	if err = relisten.Reset(svPort, pool, sv.ListenerISS()); err != nil {
 		t.Fatal(err)
 	} else if err = sv.RegisterListenerTCP(&relisten); err != nil {
 		t.Errorf("listen on port of closed listener after its last conn released: %v", err)
@@ -962,7 +967,7 @@ func TestListener_ResetReleasesPoolConns(t *testing.T) {
 				t.Fatal(err)
 			}
 			var listener tcp.Listener
-			if err = listener.Reset(svPort, pool); err != nil {
+			if err = listener.Reset(svPort, pool, sv.ListenerISS()); err != nil {
 				t.Fatal(err)
 			} else if err = sv.RegisterListenerTCP(&listener); err != nil {
 				t.Fatal(err)
@@ -990,7 +995,7 @@ func TestListener_ResetReleasesPoolConns(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if err = listener.Reset(svPort, pool); err != nil {
+			if err = listener.Reset(svPort, pool, sv.ListenerISS()); err != nil {
 				t.Fatal("Reset:", err)
 			} else if err = sv.RegisterListenerTCP(&listener); err != nil {
 				t.Fatal("RegisterListenerTCP after Reset:", err)

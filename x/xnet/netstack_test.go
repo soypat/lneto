@@ -18,6 +18,9 @@ func TestNetstackAccessors(t *testing.T) {
 			TxBufSize:  512,
 			RxBufSize:  512,
 			NewBackoff: func() lneto.BackoffStrategy { return backoff },
+			// Pool built on Reset: invalid pool config fails Reset.
+			EstablishedTimeout: time.Second,
+			ClosingTimeout:     time.Second,
 		},
 		BackoffStack: backoff,
 		StackConfig: StackConfig{
