@@ -11,19 +11,14 @@ import (
 	"github.com/soypat/lneto/internal"
 )
 
-// PoolRequest describes the connection a [Pool] lends a [Conn] for.
-type PoolRequest struct {
-	Local  netip.AddrPort // Our address and port. Listening port on passive open.
-	Remote netip.AddrPort // Peer address and port.
-	Active bool           // true: dial (active OPEN). false: SYN received by a [Listener] (passive OPEN).
-}
-
 // Pool lends configured [Conn]s to [Listener]s and dialers. Must be safe for concurrent use.
 type Pool interface {
-	// GetTCP lends a closed, configured Conn for req, owned by caller until PutTCP.
+	// GetTCP lends a closed, configured Conn for the connection between local (listening port on
+	// passive open) and remote, owned by caller until PutTCP. active is true for dials (active OPEN),
+	// false for SYNs received by a [Listener] (passive OPEN).
 	// Must not block: Listener calls it under the stack lock. Denied with [lneto.ErrExhausted]
 	// if a Conn may free up later (dialers retry); any other error is final.
-	GetTCP(req PoolRequest) (conn *Conn, userData any, err error)
+	GetTCP(local, remote netip.AddrPort, active bool) (conn *Conn, userData any, err error)
 	// PutTCP ends caller ownership of conn without changing its state. [ConnHandle]s may
 	// still read conn, so it is lent again only once [Conn.IsRecyclable].
 	PutTCP(conn *Conn)
@@ -287,14 +282,14 @@ func (listener *Listener) Demux(carrierData []byte, tcpFrameOffset int) error {
 	listener.maintainConns()
 	localIP, _ := netip.AddrFromSlice(dstaddr)
 	remoteIP, _ := netip.AddrFromSlice(srcaddr)
-	req := PoolRequest{Local: netip.AddrPortFrom(localIP, dst), Remote: netip.AddrPortFrom(remoteIP, src)}
-	conn, userData, err := listener.pool.GetTCP(req)
+	local, remote := netip.AddrPortFrom(localIP, dst), netip.AddrPortFrom(remoteIP, src)
+	conn, userData, err := listener.pool.GetTCP(local, remote, false)
 	if err != nil {
 		listener.logerr("tcpListener:pool", slog.String("err", err.Error()))
 		listener.rstQueue.Queue(srcaddr, src, listener.port, 0, tfrm.Seq()+1, FlagRST|FlagACK)
 		return lneto.ErrPacketDrop
 	}
-	err = conn.OpenListen(dst, listener.iss(req.Local, req.Remote))
+	err = conn.OpenListen(dst, listener.iss(local, remote))
 	if err != nil {
 		listener.discard(conn)
 		listener.logerr("Listener:open", slog.String("err", err.Error()))

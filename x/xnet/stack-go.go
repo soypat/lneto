@@ -93,12 +93,12 @@ func (s StackGo) udpBackoff() lneto.BackoffStrategy {
 	return s.udpcfg.NewBackoff()
 }
 
-// getTCP lends a conn for req, backing off while the pool is exhausted until ctx is done or the dial timeout.
-func (s StackGo) getTCP(ctx context.Context, req tcp.PoolRequest) (*tcp.Conn, any, error) {
+// getDialTCP lends a conn to dial remote from local, backing off while the pool is exhausted until ctx is done or the dial timeout.
+func (s StackGo) getDialTCP(ctx context.Context, local, remote netip.AddrPort) (*tcp.Conn, any, error) {
 	deadline := s.blk.deadlineTO(s.tcpDialTimeout)
 	var backoffs uint
 	for {
-		conn, userData, err := s.pool.GetTCP(req)
+		conn, userData, err := s.pool.GetTCP(local, remote, true)
 		if !errors.Is(err, lneto.ErrExhausted) {
 			return conn, userData, err
 		} else if ctxErr := ctx.Err(); ctxErr != nil {
@@ -227,7 +227,7 @@ func (s StackGo) SocketNetip(ctx context.Context, network string, family, sotype
 
 		if isDial {
 			// DIAL TCP: active connection a.k.a TCP Client branch.
-			conn, userData, err := s.getTCP(ctx, tcp.PoolRequest{Local: laddr, Remote: raddr, Active: true})
+			conn, userData, err := s.getDialTCP(ctx, laddr, raddr)
 			if err != nil {
 				return nil, err
 			}

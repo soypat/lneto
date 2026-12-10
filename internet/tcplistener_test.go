@@ -560,7 +560,7 @@ func TestListener_ECN_SYN(t *testing.T) {
 }
 
 // Listener requests passive conns with the SYN's 4-tuple and aborts conns it discards before returning them.
-func TestListener_PoolRequest(t *testing.T) {
+func TestListener_PoolGet(t *testing.T) {
 	const serverPort, clientPort = 80, 5000
 	clientIP := [4]byte{10, 0, 0, 1}
 	serverIP := [4]byte{10, 0, 0, 2}
@@ -588,16 +588,16 @@ func TestListener_PoolRequest(t *testing.T) {
 		t.Fatal("SYN demux:", err)
 	}
 
-	want := tcp.PoolRequest{
-		Local:  netip.AddrPortFrom(netip.AddrFrom4(serverIP), serverPort),
-		Remote: netip.AddrPortFrom(netip.AddrFrom4(clientIP), clientPort),
-		Active: false,
+	want := poolReq{
+		local:  netip.AddrPortFrom(netip.AddrFrom4(serverIP), serverPort),
+		remote: netip.AddrPortFrom(netip.AddrFrom4(clientIP), clientPort),
+		active: false,
 	}
 	if len(pool.reqs) != 1 || pool.reqs[0] != want {
-		t.Fatalf("pool requests: got %+v, want [%+v]", pool.reqs, want)
+		t.Fatalf("pool GetTCP calls: got %+v, want [%+v]", pool.reqs, want)
 	}
-	if issLocal != want.Local || issRemote != want.Remote {
-		t.Errorf("iss called with local=%v remote=%v, want %v %v", issLocal, issRemote, want.Local, want.Remote)
+	if issLocal != want.local || issRemote != want.remote {
+		t.Errorf("iss called with local=%v remote=%v, want %v %v", issLocal, issRemote, want.local, want.remote)
 	}
 
 	// Mid-handshake conn is discarded on Abort: must be aborted before PutTCP.
@@ -714,8 +714,8 @@ type mockTCPPool struct {
 	conns     []tcp.Conn
 	acquired  []bool
 	nextISS   tcp.Value
-	// reqs records GetTCP requests.
-	reqs []tcp.PoolRequest
+	// reqs records GetTCP arguments.
+	reqs []poolReq
 	// recyclableOnPut records [tcp.Conn.IsRecyclable] of each conn on PutTCP.
 	recyclableOnPut []bool
 }
@@ -745,8 +745,14 @@ func newMockTCPPool(n, queuesize, bufsize int) *mockTCPPool {
 	return pool
 }
 
-func (p *mockTCPPool) GetTCP(req tcp.PoolRequest) (*tcp.Conn, any, error) {
-	p.reqs = append(p.reqs, req)
+// poolReq records [tcp.Pool.GetTCP] arguments.
+type poolReq struct {
+	local, remote netip.AddrPort
+	active        bool
+}
+
+func (p *mockTCPPool) GetTCP(local, remote netip.AddrPort, active bool) (*tcp.Conn, any, error) {
+	p.reqs = append(p.reqs, poolReq{local: local, remote: remote, active: active})
 	for i := range p.conns {
 		if !p.acquired[i] {
 			p.acquired[i] = true
