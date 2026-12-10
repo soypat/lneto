@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/soypat/lneto"
+	"github.com/soypat/lneto/dns"
 	"github.com/soypat/lneto/tcp"
 	"github.com/soypat/lneto/udp"
 )
@@ -38,10 +39,22 @@ type StackGoConfig struct {
 	// TCPPool lends conns to every TCP listener and dial of [StackGo]. nil makes TCP sockets unsupported.
 	// See [StackAsync.NewTCPPool]. If you need separate pools for different applications consider creating
 	// a [StackGo] for each application with its own specialized [tcp.Pool] implementation or configuration.
-	TCPPool        tcp.Pool
+	TCPPool tcp.Pool
+	// TLSDialer secures conns dialed by [StackGo.DialTLS]. nil makes TLS unsupported.
+	// TCPPool's RxBufSize must fit what it reads in place, i.e. a full TLS record.
+	TLSDialer      TLSDialer
 	UDPConfig      UDPConfig
 	TCPDialTimeout time.Duration
 	TCPDialRetries int
+}
+
+// TLSDialer secures TCP conns dialed by [StackGo.DialTLS] as a TLS client, holding TLS configuration
+// and memory as [tcp.Pool] holds TCP's. Must be safe for concurrent use.
+type TLSDialer interface {
+	// DialTLS completes a client handshake over conn, verifying the server as host: a DNS name, or empty
+	// for conn's remote address. conn has LnetoConn() [tcp.ConnHandle], whose buffer it may read in place.
+	// The returned conn owns conn and closes it on Close. On error the caller closes conn.
+	DialTLS(ctx context.Context, conn net.Conn, host string) (net.Conn, error)
 }
 
 // StackGo returns a [StackGo] based on the receiver's backend with own TCP pool.
@@ -73,6 +86,7 @@ func (s StackBlocking) StackGo(cfg StackGoConfig) StackGo {
 	sg := StackGo{
 		blk:            s,
 		pool:           cfg.TCPPool,
+		tls:            cfg.TLSDialer,
 		udpcfg:         cfg.UDPConfig,
 		tcpDialTimeout: cfg.TCPDialTimeout,
 		tcpDialRetries: cfg.TCPDialRetries,
@@ -83,9 +97,62 @@ func (s StackBlocking) StackGo(cfg StackGoConfig) StackGo {
 type StackGo struct {
 	blk            StackBlocking
 	pool           tcp.Pool
+	tls            TLSDialer
 	udpcfg         UDPConfig
 	tcpDialTimeout time.Duration
 	tcpDialRetries int
+}
+
+// DialTLS dials raddr from laddr as [StackGo.SocketNetip] does and secures the TCP conn with the
+// configured [TLSDialer], which verifies the server as host. [lneto.ErrUnsupported] without one.
+// A zero or unspecified raddr address, as TinyGo's net.DialTLS passes, is resolved from host.
+func (s StackGo) DialTLS(ctx context.Context, laddr, raddr netip.AddrPort, host string) (net.Conn, error) {
+	if s.tls == nil {
+		return nil, lneto.ErrUnsupported
+	}
+	if addr := raddr.Addr(); !addr.IsValid() || addr.IsUnspecified() {
+		addr, err := s.resolve(host)
+		if err != nil {
+			return nil, err
+		} else if !addr.IsValid() || addr.IsUnspecified() {
+			return nil, lneto.ErrInvalidAddr // Would listen instead of dial.
+		}
+		raddr = netip.AddrPortFrom(addr, raddr.Port())
+	}
+	family := syscall.AF_INET
+	if !raddr.Addr().Is4() {
+		family = syscall.AF_INET6
+	}
+	c, err := s.SocketNetip(ctx, "tcp", family, sockSTREAM, laddr, raddr)
+	if err != nil {
+		return nil, err
+	}
+	conn := c.(net.Conn)
+	tc, err := s.tls.DialTLS(ctx, conn, host)
+	if err != nil {
+		conn.Close() // TLSDialer may have closed it already: err is the one that matters.
+		return nil, err
+	}
+	return tc, nil
+}
+
+// resolve returns host as an IP literal, else its first DNS A record looked up within the dial timeout.
+func (s StackGo) resolve(host string) (netip.Addr, error) {
+	if host == "" {
+		return netip.Addr{}, lneto.ErrInvalidAddr
+	} else if addr, err := netip.ParseAddr(host); err == nil { // allocates on err!=nil.
+		return addr, nil
+	}
+	// TODO: evaluate maybe rolling back dns.Name changes so that strings are used up and down the stack
+	// This would mean the dns.Name is created on dns query start, and dns name validated on query start
+	// I think there is a reason we did not go that way, likely lots of redundant work done on name.
+	var name dns.Name
+	if err := name.Parse(host); err != nil {
+		return netip.Addr{}, err
+	}
+	var addrs [1]netip.Addr
+	_, err := s.blk.DoLookupIP(addrs[:], name, s.tcpDialTimeout)
+	return addrs[0], err
 }
 
 func (s StackGo) udpBackoff() lneto.BackoffStrategy {

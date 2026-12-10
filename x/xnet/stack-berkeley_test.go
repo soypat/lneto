@@ -1,6 +1,8 @@
 package xnet
 
 import (
+	"context"
+	"errors"
 	"net"
 	"net/netip"
 	"testing"
@@ -19,7 +21,7 @@ func TestStackBerkeley_AcceptOverStackGo(t *testing.T) {
 	sv.SetGatewayHardwareAddr(cl.HardwareAddr())
 	cl.SetGatewayHardwareAddr(sv.HardwareAddr())
 	tst := testerFrom(t, ethernet.MaxMTU)
-	b := NewBerkeleyStack(newTestStackGo(sv, 1, time.Second, 1).Socket)
+	b := NewBerkeleyStack(newTestStackGo(sv, 1, time.Second, 1).Socket, nil)
 	svaddr := netip.AddrPortFrom(netip.AddrFrom4(sv.Addr4()), svPort)
 
 	lfd, err := b.Socket(AF_INET, SOCK_STREAM, int(lneto.IPProtoTCP))
@@ -53,6 +55,100 @@ func TestStackBerkeley_AcceptOverStackGo(t *testing.T) {
 	n, err := clconn.Read(buf[:])
 	if err != nil || string(buf[:n]) != "hi" {
 		t.Errorf("peer read: got %q, %v; want %q", buf[:n], err, "hi")
+	}
+}
+
+var _ tlsdial = StackGo{}.DialTLS // StackGo dials IPPROTO_TLS sockets.
+
+// sinkConn records what is written to it.
+type sinkConn struct {
+	net.Conn
+	wrote []byte
+}
+
+func (c *sinkConn) SetWriteDeadline(time.Time) error { return nil }
+func (c *sinkConn) Write(b []byte) (int, error)      { c.wrote = append(c.wrote, b...); return len(b), nil }
+
+// Connect dials IPPROTO_TLS sockets only through the TLS dialer, never as plain TCP.
+func TestStackBerkeley_ConnectTLS(t *testing.T) {
+	errDial := errors.New("test: TLS dial failed")
+	bound := netip.MustParseAddrPort("10.0.0.1:1234")
+	raddr := netip.MustParseAddrPort("10.0.0.2:443")
+	const host = "example.com"
+	tests := []struct {
+		name     string
+		proto    int
+		noDialer bool
+		bind     bool
+		dialErr  error
+		wantErr  error
+		wantTLS  bool // Connection made by the TLS dialer, else by gosocket.
+	}{
+		{name: "TLS without dialer", proto: _IPPROTO_TLS, noDialer: true, wantErr: lneto.ErrUnsupported},
+		{name: "TLS", proto: _IPPROTO_TLS, wantTLS: true},
+		{name: "TLS bound", proto: _IPPROTO_TLS, bind: true, wantTLS: true},
+		{name: "TLS dial fails", proto: _IPPROTO_TLS, dialErr: errDial, wantErr: errDial},
+		{name: "TCP with TLS dialer", proto: int(lneto.IPProtoTCP)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var tcpConn, tlsConn sinkConn
+			var nsock, ntls int
+			var gotLaddr, gotRaddr netip.AddrPort
+			var gotHost string
+			gosock := func(ctx context.Context, network string, family, sotype int, laddr, raddr net.Addr) (any, error) {
+				nsock++
+				return &tcpConn, nil
+			}
+			var dial tlsdial
+			if !tt.noDialer {
+				dial = func(ctx context.Context, laddr, raddr netip.AddrPort, host string) (net.Conn, error) {
+					ntls++
+					gotLaddr, gotRaddr, gotHost = laddr, raddr, host
+					if tt.dialErr != nil {
+						return nil, tt.dialErr
+					}
+					return &tlsConn, nil
+				}
+			}
+			b := NewBerkeleyStack(gosock, dial)
+			fd, err := b.Socket(AF_INET, SOCK_STREAM, tt.proto)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var wantLaddr netip.AddrPort
+			if tt.bind {
+				wantLaddr = bound
+				if err = b.Bind(fd, bound); err != nil {
+					t.Fatal(err)
+				}
+			}
+			err = b.Connect(fd, host, raddr)
+			if !errors.Is(err, tt.wantErr) {
+				t.Fatalf("Connect err=%v, want %v", err, tt.wantErr)
+			}
+			isTLS := tt.proto == _IPPROTO_TLS
+			if wantSock := !isTLS; (nsock == 1) != wantSock || nsock > 1 {
+				t.Errorf("gosocket called %d times, want once only for TCP", nsock)
+			}
+			if wantDial := isTLS && !tt.noDialer; (ntls == 1) != wantDial || ntls > 1 {
+				t.Errorf("TLS dialer called %d times, want once only for TLS", ntls)
+			} else if wantDial && (gotLaddr != wantLaddr || gotRaddr != raddr || gotHost != host) {
+				t.Errorf("TLS dialer got %v->%v host %q, want %v->%v host %q", gotLaddr, gotRaddr, gotHost, wantLaddr, raddr, host)
+			}
+
+			_, err = b.Send(fd, []byte("hi"), 0, time.Time{})
+			switch {
+			case tt.wantErr != nil:
+				if err == nil {
+					t.Error("Send on a socket that failed to connect succeeded")
+				}
+			case err != nil:
+				t.Fatal(err)
+			case tt.wantTLS && string(tlsConn.wrote) != "hi", !tt.wantTLS && string(tcpConn.wrote) != "hi":
+				t.Errorf("Send reached TLS %q, TCP %q; want TLS=%v", tlsConn.wrote, tcpConn.wrote, tt.wantTLS)
+			}
+		})
 	}
 }
 
