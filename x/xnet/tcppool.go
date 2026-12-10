@@ -3,6 +3,7 @@ package xnet
 import (
 	"context"
 	"log/slog"
+	"net/netip"
 	"sync"
 	"time"
 
@@ -140,7 +141,7 @@ func (p *TCPPool) NumberOfAcquired() int {
 
 // GetTCP implements [tcp.Pool]. It lends a free conn, else a returned recyclable one.
 // Pool timeouts are checked before failing with [lneto.ErrExhausted] since dial-only pools have no listener to drive them.
-func (p *TCPPool) GetTCP(req tcp.PoolRequest) (conn *tcp.Conn, userData any, err error) {
+func (p *TCPPool) GetTCP(local, remote netip.AddrPort, active bool) (conn *tcp.Conn, userData any, err error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.debug("TCPPool:get")

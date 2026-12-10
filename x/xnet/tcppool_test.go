@@ -173,14 +173,14 @@ func TestTCPPoolLending(t *testing.T) {
 			now.Store(int64(time.Hour))
 			stack := newTestStackClock(t, "s1", 1, ethernet.MaxMTU, 1, 0, now.Load)
 			pool := newTestTCPPool(t, stack, TCPPoolConfig{PoolSize: 1})
-			req := tcp.PoolRequest{Local: netip.AddrPortFrom(netip.AddrFrom4(stack.Addr4()), 1234), Remote: raddr, Active: true}
+			laddr := netip.AddrPortFrom(netip.AddrFrom4(stack.Addr4()), 1234)
 			var conn *tcp.Conn
 			for i, step := range tt.steps {
 				var err error
 				switch step.op {
 				case opGet:
 					var got *tcp.Conn
-					got, _, err = pool.GetTCP(req)
+					got, _, err = pool.GetTCP(laddr, raddr, true)
 					if err != step.wantErr {
 						t.Fatalf("step %d GetTCP: got err %v, want %v", i, err, step.wantErr)
 					} else if err == nil {
@@ -190,13 +190,13 @@ func TestTCPPoolLending(t *testing.T) {
 				case opPut:
 					pool.PutTCP(conn)
 				case opDial:
-					if err = conn.OpenActive(req.Local.Port(), raddr, 100); err == nil {
+					if err = conn.OpenActive(laddr.Port(), raddr, 100); err == nil {
 						var buf [128]byte
 						buf[0] = 0x45 // IPv4 header Encapsulate writes addresses into.
 						_, err = conn.Encapsulate(buf[:], 0, 20)
 					}
 				case opListen:
-					err = conn.OpenListen(req.Local.Port(), 100)
+					err = conn.OpenListen(laddr.Port(), 100)
 				case opCloseRead:
 					err = conn.CloseRead()
 				case opAbort:
@@ -219,14 +219,20 @@ func TestTCPPoolLending(t *testing.T) {
 	}
 }
 
-// recordingPool denies every request with err and records them.
+// recordingPool denies every GetTCP with err and records its arguments.
 type recordingPool struct {
 	err  error
-	reqs []tcp.PoolRequest
+	reqs []poolReq
 }
 
-func (p *recordingPool) GetTCP(req tcp.PoolRequest) (*tcp.Conn, any, error) {
-	p.reqs = append(p.reqs, req)
+// poolReq records [tcp.Pool.GetTCP] arguments.
+type poolReq struct {
+	local, remote netip.AddrPort
+	active        bool
+}
+
+func (p *recordingPool) GetTCP(local, remote netip.AddrPort, active bool) (*tcp.Conn, any, error) {
+	p.reqs = append(p.reqs, poolReq{local: local, remote: remote, active: active})
 	return nil, nil, p.err
 }
 func (p *recordingPool) PutTCP(*tcp.Conn) { panic("PutTCP of conn never lent") }
@@ -272,8 +278,8 @@ func TestStackGoDialPoolErrors(t *testing.T) {
 				t.Fatal("pool not asked for a conn")
 			}
 			req := pool.reqs[0]
-			if !req.Active || req.Remote != raddr || req.Local.Addr() != laddr.Addr() || req.Local.Port() == 0 {
-				t.Errorf("pool request: got %+v, want active from %v (ephemeral port) to %v", req, laddr.Addr(), raddr)
+			if !req.active || req.remote != raddr || req.local.Addr() != laddr.Addr() || req.local.Port() == 0 {
+				t.Errorf("pool GetTCP call: got %+v, want active from %v (ephemeral port) to %v", req, laddr.Addr(), raddr)
 			}
 		})
 	}
