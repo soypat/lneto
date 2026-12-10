@@ -476,7 +476,7 @@ func TestTCPRetransmitsLostSegment(t *testing.T) {
 	})
 	clGo := client.StackBlocking(clGoro.Yield).StackGo(StackGoConfig{
 		TCPPool:        newTestTCPPool(t, client, newPool(clGoro.Yield)),
-		TCPDialTimeout: 60 * time.Second,
+		DialTimeout:    60 * time.Second,
 		TCPDialRetries: 1,
 	})
 
@@ -716,13 +716,6 @@ func TestStackGoListenerHalfOpenTimeout(t *testing.T) {
 
 // testISS is a [tcp.Listener] ISS func for listeners not driven by a stack.
 func testISS(local, remote netip.AddrPort) tcp.Value { return 1 }
-
-func setIfZero[T comparable](a *T, v T) {
-	var z T
-	if *a == z {
-		*a = v
-	}
-}
 
 // newTestTCPPool returns a pool on stack's clock built from cfg.
 // Zero PoolSize, QueueSize, buffer sizes, timeouts and NewBackoff take test defaults.

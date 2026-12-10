@@ -166,7 +166,7 @@ func newAllocTestStack(t testing.TB, record bool) (s *StackAsync, fromPeer [][]b
 
 	var u1, u2 udp.Conn
 	for _, u := range []*udp.Conn{&u1, &u2} {
-		err := u.Configure(udp.ConnConfig{RxBuf: make([]byte, 512), TxBuf: make([]byte, 512), RxQueueSize: 2, TxQueueSize: 2, RWBackoff: backoffYield, MTU: mtu})
+		err := u.Configure(udp.Config{RxBuf: make([]byte, 512), TxBuf: make([]byte, 512), RxQueueSize: 2, TxQueueSize: 2, RWBackoff: backoffYield, MTU: mtu})
 		if err != nil {
 			t.Fatal(err)
 		}

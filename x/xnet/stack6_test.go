@@ -66,7 +66,7 @@ func newUDPConn6(t testing.TB) *udp.Conn {
 	t.Helper()
 	const bufSize = 2048
 	conn := new(udp.Conn)
-	if err := conn.Configure(udp.ConnConfig{
+	if err := conn.Configure(udp.Config{
 		RxBuf:       make([]byte, bufSize),
 		TxBuf:       make([]byte, bufSize),
 		RxQueueSize: 4,

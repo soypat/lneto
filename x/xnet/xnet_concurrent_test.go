@@ -644,7 +644,7 @@ func TestStackGoDialPeerClosesAfterAccept(t *testing.T) {
 	tgoro := tsched.Goro()
 	sg := client.StackBlocking(tgoro.Yield).StackGo(StackGoConfig{
 		TCPPool:        newTestTCPPool(t, client, TCPPoolConfig{TxBufSize: mtu, RxBufSize: mtu}),
-		TCPDialTimeout: time.Minute,
+		DialTimeout:    time.Minute,
 		TCPDialRetries: 1,
 	})
 	laddr := netip.AddrPortFrom(netip.AddrFrom4(client.Addr4()), 1234)

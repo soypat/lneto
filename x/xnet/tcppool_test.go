@@ -59,7 +59,7 @@ func TestStackGoDialKeepsHalfClosedConnReadable(t *testing.T) {
 	// Pool closing timeout (test default) well past dial timeout: c1 is not aborted while held.
 	sg := cl.StackBlocking(backoffYield).StackGo(StackGoConfig{
 		TCPPool:        newTestTCPPool(t, cl, TCPPoolConfig{PoolSize: 1}),
-		TCPDialTimeout: 100 * time.Millisecond,
+		DialTimeout:    100 * time.Millisecond,
 		TCPDialRetries: 1,
 	})
 	tst := testerFrom(t, ethernet.MaxMTU)
@@ -256,7 +256,7 @@ func TestStackGoDialPoolErrors(t *testing.T) {
 			pool := &recordingPool{err: tt.poolErr}
 			sg := cl.StackBlocking(backoffYield).StackGo(StackGoConfig{
 				TCPPool:        pool,
-				TCPDialTimeout: tt.dialTimeout,
+				DialTimeout:    tt.dialTimeout,
 				TCPDialRetries: 1,
 			})
 			raddr := netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, 0, 0, 9}), 443)
@@ -296,7 +296,7 @@ func TestStackGoListenerAndDialSharePool(t *testing.T) {
 	tst := testerFrom(t, ethernet.MaxMTU)
 	sg := sv.StackBlocking(backoffYield).StackGo(StackGoConfig{
 		TCPPool:        newTestTCPPool(t, sv, TCPPoolConfig{PoolSize: 1}),
-		TCPDialTimeout: 20 * time.Millisecond,
+		DialTimeout:    20 * time.Millisecond,
 		TCPDialRetries: 1,
 	})
 	svaddr := netip.AddrPortFrom(netip.AddrFrom4(sv.Addr4()), svPort)

@@ -133,7 +133,7 @@ func TestStackGoTCPDialRetriesPendingControl(t *testing.T) {
 	tgoro := tsched.Goro()
 	sg := client.StackBlocking(tgoro.Yield).StackGo(StackGoConfig{
 		TCPPool:        newTestTCPPool(t, client, TCPPoolConfig{TxBufSize: MTU, RxBufSize: MTU}),
-		TCPDialTimeout: tcptimeout,
+		DialTimeout:    tcptimeout,
 		TCPDialRetries: 2,
 	})
 
@@ -267,9 +267,18 @@ func newTestStackGo(s *StackAsync, poolSize uint16, timeouts time.Duration, dial
 	if err != nil {
 		panic(err)
 	}
+	udppool, err := s.NewUDPPool(UDPPoolConfig{
+		PoolSize:       poolSize,
+		ClosingTimeout: timeouts,
+		NewBackoff:     newBackoffYield,
+	})
+	if err != nil {
+		panic(err)
+	}
 	return s.StackBlocking(backoffYield).StackGo(StackGoConfig{
 		TCPPool:        pool,
-		TCPDialTimeout: timeouts,
+		UDPPool:        udppool,
+		DialTimeout:    timeouts,
 		TCPDialRetries: dialRetries,
 	})
 }
@@ -1325,7 +1334,7 @@ func TestStackGoTCPDialSurvivesManyWaitIterations(t *testing.T) {
 	tgoro := tsched.Goro()
 	sg := client.StackBlocking(tgoro.Yield).StackGo(StackGoConfig{
 		TCPPool:        newTestTCPPool(t, client, TCPPoolConfig{TxBufSize: MTU, RxBufSize: MTU}),
-		TCPDialTimeout: tcptimeout,
+		DialTimeout:    tcptimeout,
 		TCPDialRetries: 1,
 	})
 
@@ -1609,7 +1618,7 @@ func resetTestTraffic(t *testing.T, s *StackAsync, finish bool) (frames [][]byte
 
 	var u1, u2 udp.Conn
 	for _, u := range []*udp.Conn{&u1, &u2} {
-		err := u.Configure(udp.ConnConfig{RxBuf: make([]byte, 256), TxBuf: make([]byte, 256), RxQueueSize: 2, TxQueueSize: 2, RWBackoff: backoffYield, MTU: uint16(s.MTU())})
+		err := u.Configure(udp.Config{RxBuf: make([]byte, 256), TxBuf: make([]byte, 256), RxQueueSize: 2, TxQueueSize: 2, RWBackoff: backoffYield, MTU: uint16(s.MTU())})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1653,7 +1662,7 @@ func TestStackAsync_ResetClearsSubnet(t *testing.T) {
 	router := [6]byte{0x02, 0, 0, 0, 0, 0xfe}
 	s.SetGatewayHardwareAddr(router)
 	var u udp.Conn
-	err := u.Configure(udp.ConnConfig{RxBuf: make([]byte, 64), TxBuf: make([]byte, 64), RxQueueSize: 1, TxQueueSize: 1, RWBackoff: backoffYield, MTU: uint16(s.MTU())})
+	err := u.Configure(udp.Config{RxBuf: make([]byte, 64), TxBuf: make([]byte, 64), RxQueueSize: 1, TxQueueSize: 1, RWBackoff: backoffYield, MTU: uint16(s.MTU())})
 	if err != nil {
 		t.Fatal(err)
 	}

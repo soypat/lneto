@@ -7,6 +7,7 @@ import (
 
 	"github.com/soypat/lneto"
 	"github.com/soypat/lneto/tcp"
+	"github.com/soypat/lneto/udp"
 	"github.com/soypat/lneto/x/netdev"
 )
 
@@ -27,7 +28,9 @@ type NetstackConfig struct {
 	// TCPPoolConfig configures the [TCPPool] shared by all TCP listeners and dials.
 	// Zero PoolSize makes TCP sockets unsupported.
 	TCPPoolConfig TCPPoolConfig
-	UDPConfig     UDPConfig
+	// UDPPoolConfig configures the [UDPPool] shared by all UDP sockets.
+	// Zero PoolSize makes UDP sockets unsupported.
+	UDPPoolConfig UDPPoolConfig
 }
 
 // Configure configures this Stack with the argument mac, ip and gateway addresses.
@@ -37,17 +40,25 @@ func (netstack *Netstack) Reset(cfg NetstackConfig) error {
 	if err != nil {
 		return err
 	}
-	var pool tcp.Pool
+	var tpool tcp.Pool
 	if cfg.TCPPoolConfig.PoolSize > 0 {
 		tcppool, err := netstack.stack.NewTCPPool(cfg.TCPPoolConfig)
 		if err != nil {
 			return err
 		}
-		pool = tcppool
+		tpool = tcppool
+	}
+	var upool udp.Pool
+	if cfg.UDPPoolConfig.PoolSize > 0 {
+		udppool, err := netstack.stack.NewUDPPool(cfg.UDPPoolConfig)
+		if err != nil {
+			return err
+		}
+		upool = udppool
 	}
 	netstack.gstack = netstack.stack.StackGo(cfg.BackoffStack, StackGoConfig{
-		TCPPool:   pool,
-		UDPConfig: cfg.UDPConfig,
+		TCPPool: tpool,
+		UDPPool: upool,
 	})
 	return nil
 }

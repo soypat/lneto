@@ -6,11 +6,11 @@ import (
 	"errors"
 	"net"
 	"net/netip"
-	"os"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/soypat/lneto"
 	"github.com/soypat/lneto/ethernet"
 	"github.com/soypat/lneto/udp"
 )
@@ -50,7 +50,7 @@ func newUDPTestPair(t testing.TB, seed int64) (s1, s2 *StackAsync) {
 	return s1, s2
 }
 
-// TestStackAsyncRegisterListenerUDP_ReceiveData registers a udp.PacketConn as
+// TestStackAsyncRegisterListenerUDP_ReceiveData registers an unconnected udp.Conn as
 // a listener and verifies that a datagram from a dialed client is delivered
 // with the correct payload and sender address.
 func TestStackAsyncRegisterListenerUDP_ReceiveData(t *testing.T) {
@@ -61,15 +61,16 @@ func TestStackAsyncRegisterListenerUDP_ReceiveData(t *testing.T) {
 	sv, cl := newUDPTestPair(t, 1234)
 	buf := make([]byte, ethernet.MaxMTU+ethernet.MaxOverheadSize)
 
-	var pc udp.PacketConn
-	if err := pc.Configure(udp.PacketConnConfig{
+	var pc udp.Conn
+	if err := pc.Configure(udp.Config{
 		RxBuf: make([]byte, testUDPBufSize), TxBuf: make([]byte, testUDPBufSize),
 		RxQueueSize: testUDPQueueSize, TxQueueSize: testUDPQueueSize,
 		RWBackoff: backoffYield,
+		MTU:       uint16(sv.MTU()),
 	}); err != nil {
 		t.Fatal("pc Configure:", err)
 	}
-	if err := pc.Open(netip.AddrPortFrom(netip.AddrFrom4(sv.Addr4()), svPort)); err != nil {
+	if err := pc.Open(netip.AddrPortFrom(netip.AddrFrom4(sv.Addr4()), svPort), netip.AddrPort{}); err != nil {
 		t.Fatal("pc.Open:", err)
 	}
 	if err := sv.RegisterListenerUDP(&pc); err != nil {
@@ -77,7 +78,7 @@ func TestStackAsyncRegisterListenerUDP_ReceiveData(t *testing.T) {
 	}
 
 	var conn udp.Conn
-	if err := conn.Configure(udp.ConnConfig{
+	if err := conn.Configure(udp.Config{
 		RxBuf: make([]byte, testUDPBufSize), TxBuf: make([]byte, testUDPBufSize),
 		RxQueueSize: testUDPQueueSize, TxQueueSize: testUDPQueueSize,
 		RWBackoff: backoffYield,
@@ -123,15 +124,16 @@ func TestStackAsyncRegisterListenerUDP_ReplyToClient(t *testing.T) {
 	sv, cl := newUDPTestPair(t, 5678)
 	buf := make([]byte, ethernet.MaxMTU+ethernet.MaxOverheadSize)
 
-	var pc udp.PacketConn
-	if err := pc.Configure(udp.PacketConnConfig{
+	var pc udp.Conn
+	if err := pc.Configure(udp.Config{
 		RxBuf: make([]byte, testUDPBufSize), TxBuf: make([]byte, testUDPBufSize),
 		RxQueueSize: testUDPQueueSize, TxQueueSize: testUDPQueueSize,
 		RWBackoff: backoffYield,
+		MTU:       uint16(sv.MTU()),
 	}); err != nil {
 		t.Fatal("pc Configure:", err)
 	}
-	if err := pc.Open(netip.AddrPortFrom(netip.AddrFrom4(sv.Addr4()), svPort)); err != nil {
+	if err := pc.Open(netip.AddrPortFrom(netip.AddrFrom4(sv.Addr4()), svPort), netip.AddrPort{}); err != nil {
 		t.Fatal("pc.Open:", err)
 	}
 	if err := sv.RegisterListenerUDP(&pc); err != nil {
@@ -139,7 +141,7 @@ func TestStackAsyncRegisterListenerUDP_ReplyToClient(t *testing.T) {
 	}
 
 	var conn udp.Conn
-	if err := conn.Configure(udp.ConnConfig{
+	if err := conn.Configure(udp.Config{
 		RxBuf: make([]byte, testUDPBufSize), TxBuf: make([]byte, testUDPBufSize),
 		RxQueueSize: testUDPQueueSize, TxQueueSize: testUDPQueueSize,
 		RWBackoff: backoffYield,
@@ -235,15 +237,16 @@ func TestStackAsyncRegisterListenerUDP_MultiSource(t *testing.T) {
 	cl1.SetGatewayHardwareAddr(sv.HardwareAddr())
 	cl2.SetGatewayHardwareAddr(sv.HardwareAddr())
 
-	var pc udp.PacketConn
-	if err := pc.Configure(udp.PacketConnConfig{
+	var pc udp.Conn
+	if err := pc.Configure(udp.Config{
 		RxBuf: make([]byte, testUDPBufSize), TxBuf: make([]byte, testUDPBufSize),
 		RxQueueSize: testUDPQueueSize, TxQueueSize: testUDPQueueSize,
 		RWBackoff: backoffYield,
+		MTU:       uint16(sv.MTU()),
 	}); err != nil {
 		t.Fatal("pc Configure:", err)
 	}
-	if err := pc.Open(netip.AddrPortFrom(netip.AddrFrom4(sv.Addr4()), svPort)); err != nil {
+	if err := pc.Open(netip.AddrPortFrom(netip.AddrFrom4(sv.Addr4()), svPort), netip.AddrPort{}); err != nil {
 		t.Fatal("pc.Open:", err)
 	}
 	if err := sv.RegisterListenerUDP(&pc); err != nil {
@@ -252,7 +255,7 @@ func TestStackAsyncRegisterListenerUDP_MultiSource(t *testing.T) {
 
 	// Client 1 dials and sends.
 	var conn1 udp.Conn
-	if err := conn1.Configure(udp.ConnConfig{
+	if err := conn1.Configure(udp.Config{
 		RxBuf: make([]byte, testUDPBufSize), TxBuf: make([]byte, testUDPBufSize),
 		RxQueueSize: testUDPQueueSize, TxQueueSize: testUDPQueueSize,
 		RWBackoff: backoffYield,
@@ -271,7 +274,7 @@ func TestStackAsyncRegisterListenerUDP_MultiSource(t *testing.T) {
 
 	// Client 2 dials and sends.
 	var conn2 udp.Conn
-	if err := conn2.Configure(udp.ConnConfig{
+	if err := conn2.Configure(udp.Config{
 		RxBuf: make([]byte, testUDPBufSize), TxBuf: make([]byte, testUDPBufSize),
 		RxQueueSize: testUDPQueueSize, TxQueueSize: testUDPQueueSize,
 		RWBackoff: backoffYield,
@@ -354,7 +357,7 @@ func TestStackGoUDPReadFromAddrNotAliased(t *testing.T) {
 	for _, cl := range []*StackAsync{cl1, cl2} {
 		cl.SetGatewayHardwareAddr(sv.HardwareAddr())
 		var conn udp.Conn
-		err := conn.Configure(udp.ConnConfig{
+		err := conn.Configure(udp.Config{
 			RxBuf: make([]byte, testUDPBufSize), TxBuf: make([]byte, testUDPBufSize),
 			RxQueueSize: testUDPQueueSize, TxQueueSize: testUDPQueueSize,
 			RWBackoff: backoffYield,
@@ -390,16 +393,16 @@ func TestStackGoUDPReadFromAddrNotAliased(t *testing.T) {
 	}
 }
 
-// UDP sockets from StackGo are sized by UDPConfig (zero→MTU), never by the TCP pool config.
+// UDP sockets from StackGo are sized by the UDP pool (zero→MTU), never by the TCP pool config.
 func TestStackGoUDPBufferSizes(t *testing.T) {
 	const tcpBufSize = 64 * 1024
 	tests := []struct {
 		name           string
-		cfg            UDPConfig
+		cfg            UDPPoolConfig
 		wantTx, wantRx int // zero means stack MTU.
 	}{
-		{name: "default", cfg: UDPConfig{}},
-		{name: "explicit", cfg: UDPConfig{TxBufSize: 512, RxBufSize: 256, QueueSize: 2}, wantTx: 512, wantRx: 256},
+		{name: "default", cfg: UDPPoolConfig{}},
+		{name: "explicit", cfg: UDPPoolConfig{TxBufSize: 512, RxBufSize: 256, QueueSize: 2}, wantTx: 512, wantRx: 256},
 	}
 	for i, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -410,9 +413,10 @@ func TestStackGoUDPBufferSizes(t *testing.T) {
 			if tc.wantRx == 0 {
 				tc.wantRx = sv.MTU()
 			}
+			tc.cfg.PoolSize = 2
 			sg := sv.StackBlocking(backoffYield).StackGo(StackGoConfig{
-				TCPPool:   newTestTCPPool(t, sv, TCPPoolConfig{TxBufSize: tcpBufSize, RxBufSize: tcpBufSize}),
-				UDPConfig: tc.cfg,
+				TCPPool: newTestTCPPool(t, sv, TCPPoolConfig{TxBufSize: tcpBufSize, RxBufSize: tcpBufSize}),
+				UDPPool: newTestUDPPool(t, sv, tc.cfg),
 			})
 			raddr := netip.AddrPortFrom(netip.AddrFrom4(cl.Addr4()), 9100)
 
@@ -421,7 +425,7 @@ func TestStackGoUDPBufferSizes(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			conn := sock.(interface{ LnetoConn() *udp.Conn }).LnetoConn()
+			conn := sock.(interface{ LnetoConn() udp.ConnHandle }).LnetoConn().Conn()
 			defer conn.Close()
 			if got := conn.SizeOutput(); got != tc.wantTx {
 				t.Errorf("dial tx size: got %d, want %d", got, tc.wantTx)
@@ -430,7 +434,7 @@ func TestStackGoUDPBufferSizes(t *testing.T) {
 				t.Errorf("dial rx size: got %d, want %d", got, tc.wantRx)
 			}
 
-			// Listen path: udp.PacketConn. Expired deadline: write fits tx buffer now or fails.
+			// Listen path: unconnected udp.Conn. Expired deadline: write fits now or fails without retry.
 			laddr := netip.AddrPortFrom(netip.AddrFrom4(sv.Addr4()), 9101)
 			sock, err = sg.SocketNetip(context.Background(), "udp", syscall.AF_INET, sockDGRAM, laddr, netip.AddrPort{})
 			if err != nil {
@@ -440,11 +444,12 @@ func TestStackGoUDPBufferSizes(t *testing.T) {
 			defer pc.Close()
 			pc.SetWriteDeadline(time.Now().Add(-time.Second))
 			to := net.UDPAddrFromAddrPort(raddr)
-			if _, err := pc.WriteTo(make([]byte, tc.wantTx+1), to); !errors.Is(err, os.ErrDeadlineExceeded) {
-				t.Errorf("listen write tx+1 bytes: got err %v, want %v", err, os.ErrDeadlineExceeded)
+			maxWrite := min(tc.wantTx, sv.MTU()-28)
+			if _, err := pc.WriteTo(make([]byte, maxWrite+1), to); !errors.Is(err, lneto.ErrShortBuffer) {
+				t.Errorf("listen write %d bytes: got err %v, want %v", maxWrite+1, err, lneto.ErrShortBuffer)
 			}
-			if _, err := pc.WriteTo(make([]byte, tc.wantTx), to); err != nil {
-				t.Errorf("listen write tx bytes: %v", err)
+			if _, err := pc.WriteTo(make([]byte, maxWrite), to); err != nil {
+				t.Errorf("listen write %d bytes: %v", maxWrite, err)
 			}
 		})
 	}

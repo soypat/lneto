@@ -2,7 +2,9 @@ package udp
 
 import (
 	"encoding/binary"
+	"net"
 	"net/netip"
+	"os"
 	"testing"
 	"time"
 
@@ -21,383 +23,14 @@ func makeUDPFrame(src, dst uint16, payload []byte) []byte {
 	return buf
 }
 
-func newTestConn(t *testing.T) *Conn {
-	t.Helper()
-	var conn Conn
-	err := conn.Configure(ConnConfig{
-		RxBuf:       make([]byte, 256),
-		TxBuf:       make([]byte, 256),
-		RxQueueSize: 4,
-		TxQueueSize: 4,
-		RWBackoff:   backoffYield,
-		MTU:         ethernet.MaxMTU,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	err = conn.Open(1234, netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, 0, 0, 1}), 8080))
-	if err != nil {
-		t.Fatal(err)
-	}
-	return &conn
-}
-
-func TestConn_WriteEncapsulateRoundtrip(t *testing.T) {
-	conn := newTestConn(t)
-	payload := []byte("hello udp")
-	n, err := conn.Write(payload)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if n != len(payload) {
-		t.Fatalf("wrote %d, want %d", n, len(payload))
-	}
-
-	var buf [128]byte
-	n, err = conn.Encapsulate(buf[:], -1, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	wantLen := 8 + len(payload) // UDP header + payload
-	if n != wantLen {
-		t.Fatalf("encapsulated %d, want %d", n, wantLen)
-	}
-	ufrm, err := NewFrame(buf[:n])
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !internal.BytesEqual(ufrm.Payload(), payload) {
-		t.Fatalf("encapsulated payload mismatch")
-	}
-
-	// No more data pending.
-	n, err = conn.Encapsulate(buf[:], -1, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if n != 0 {
-		t.Fatalf("expected no pending data, got %d", n)
-	}
-}
-
-func TestConn_DemuxReadRoundtrip(t *testing.T) {
-	conn := newTestConn(t)
-	payload := []byte("incoming datagram")
-	frame := makeUDPFrame(8080, 1234, payload) // remote:8080 -> local:1234
-	err := conn.Demux(frame, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	var buf [64]byte
-	n, err := conn.Read(buf[:])
-	if err != nil {
-		t.Fatal(err)
-	}
-	if n != len(payload) {
-		t.Fatalf("read %d, want %d", n, len(payload))
-	}
-	if !internal.BytesEqual(buf[:n], payload) {
-		t.Fatal("read data mismatch")
-	}
-}
-
-func TestConn_MultipleDatagrams(t *testing.T) {
-	conn := newTestConn(t)
-	messages := []string{"first", "second", "third"}
-	for _, msg := range messages {
-		frame := makeUDPFrame(8080, 1234, []byte(msg))
-		err := conn.Demux(frame, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	// Read back in order.
-	var buf [64]byte
-	for _, want := range messages {
-		n, err := conn.Read(buf[:])
-		if err != nil {
-			t.Fatal(err)
-		}
-		got := string(buf[:n])
-		if got != want {
-			t.Fatalf("got %q, want %q", got, want)
-		}
-	}
-}
-
-func TestConn_ReadTruncates(t *testing.T) {
-	conn := newTestConn(t)
-	payload := []byte("a_longer_datagram")
-	frame := makeUDPFrame(8080, 1234, payload)
-	err := conn.Demux(frame, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// Read into small buffer: truncates, discards remainder.
-	var buf [4]byte
-	n, err := conn.Read(buf[:])
-	if err != nil {
-		t.Fatal(err)
-	}
-	if n != len(buf) {
-		t.Fatalf("read %d, want %d", n, len(buf))
-	}
-	if !internal.BytesEqual(buf[:], payload[:4]) {
-		t.Fatal("truncated data mismatch")
-	}
-
-	// Next Demux+Read should work cleanly after truncation.
-	payload2 := []byte("ok")
-	frame2 := makeUDPFrame(8080, 1234, payload2)
-	err = conn.Demux(frame2, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var buf2 [64]byte
-	n, err = conn.Read(buf2[:])
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !internal.BytesEqual(buf2[:n], payload2) {
-		t.Fatal("post-truncation read mismatch")
-	}
-}
-
-func TestConn_DemuxExhausted(t *testing.T) {
-	conn := newTestConn(t) // queue size 4
-	for i := range 4 {
-		frame := makeUDPFrame(8080, 1234, []byte{byte(i)})
-		err := conn.Demux(frame, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-	// 5th should fail.
-	frame := makeUDPFrame(8080, 1234, []byte{0xff})
-	err := conn.Demux(frame, 0)
-	if err == nil {
-		t.Fatal("expected error on exhausted rx queue")
-	}
-}
-
-func TestConn_ClosedBehavior(t *testing.T) {
-	conn := newTestConn(t)
-	conn.Close()
-
-	_, err := conn.Write([]byte("data"))
-	if err == nil {
-		t.Fatal("expected error writing to closed conn")
-	}
-
-	err = conn.Demux([]byte("data"), 0)
-	if err == nil {
-		t.Fatal("expected error demuxing to closed conn")
-	}
-}
-
-func TestConn_EncapsulateMultiple(t *testing.T) {
-	conn := newTestConn(t)
-	msgs := []string{"aaa", "bbb"}
-	for _, msg := range msgs {
-		_, err := conn.Write([]byte(msg))
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	var buf [128]byte
-	for _, want := range msgs {
-		n, err := conn.Encapsulate(buf[:], -1, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		ufrm, err := NewFrame(buf[:n])
-		if err != nil {
-			t.Fatal(err)
-		}
-		got := string(ufrm.Payload())
-		if got != want {
-			t.Fatalf("got %q, want %q", got, want)
-		}
-	}
-}
-
-// TestConn_OversizedDatagramStallsQueue checks that Write rejects a datagram
-// that would exceed the MTU, so it never reaches the tx queue where it would
-// wedge the datagrams queued behind it (Encapsulate is passed an MTU-bound buffer).
-func TestConn_OversizedDatagramStallsQueue(t *testing.T) {
-	const (
-		mtu         = 92
-		carrierSize = mtu - 20 // UDP frame budget after IPv4 header.
-	)
-	var conn Conn
-	err := conn.Configure(ConnConfig{
-		RxBuf:       make([]byte, 256),
-		TxBuf:       make([]byte, 256),
-		RxQueueSize: 4,
-		TxQueueSize: 4,
-		RWBackoff:   backoffYield,
-		MTU:         mtu,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	err = conn.Open(1234, netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, 0, 0, 1}), 8080))
-	if err != nil {
-		t.Fatal(err)
-	}
-	maxPayload := make([]byte, carrierSize-sizeHeader)
-	oversized := make([]byte, len(maxPayload)+1)
-	_, err = conn.Write(oversized)
-	if err == nil {
-		t.Fatal("expected error writing datagram exceeding MTU")
-	}
-	small := []byte("small")
-	for _, payload := range [][]byte{maxPayload, small} {
-		_, err = conn.Write(payload)
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	var buf [carrierSize]byte
-	for _, want := range [][]byte{maxPayload, small} {
-		n, err := conn.Encapsulate(buf[:], -1, 0)
-		if err != nil {
-			t.Fatal(err)
-		} else if n == 0 {
-			t.Fatal("datagram never sent: tx queue stalled")
-		}
-		ufrm, err := NewFrame(buf[:n])
-		if err != nil {
-			t.Fatal(err)
-		}
-		got := ufrm.Payload()
-		if !internal.BytesEqual(got, want) {
-			t.Fatalf("got payload of length %d, want length %d", len(got), len(want))
-		}
-	}
-}
-
-func TestConn_FrameOffset(t *testing.T) {
-	conn := newTestConn(t)
-	// Demux with an offset simulating IP header before the UDP frame.
-	udpFrame := makeUDPFrame(8080, 1234, []byte("hi"))
-	carrier := make([]byte, 8+len(udpFrame)) // 8 bytes of "IP header" prefix
-	copy(carrier[8:], udpFrame)
-	err := conn.Demux(carrier, 8)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var buf [8]byte
-	n, err := conn.Read(buf[:])
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(buf[:n]) != "hi" {
-		t.Fatalf("got %q, want %q", string(buf[:n]), "hi")
-	}
-}
-
 func backoffYield(backoffs uint) time.Duration {
 	return lneto.BackoffFlagGosched
-}
-
-// TestConn_MTUBounds checks Configure accepts every MTU that fits an IPv6 and UDP
-// header, and that Write limits payloads by the IP family of the remote address.
-func TestConn_MTUBounds(t *testing.T) {
-	var (
-		addr4 = netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, 0, 0, 1}), 8080)
-		addr6 = netip.AddrPortFrom(netip.MustParseAddr("2001:db8::1"), 8080)
-	)
-	tests := []struct {
-		name          string
-		mtu           uint16
-		raddr         netip.AddrPort
-		maxPayload    int
-		wantConfigErr bool
-	}{
-		{name: "zero", mtu: 0, wantConfigErr: true},
-		{name: "below-ipv6-udp-headers", mtu: 47, wantConfigErr: true},
-		{name: "ipv6-udp-headers-only", mtu: 48, wantConfigErr: true},
-		{name: "ipv6-min-payload", mtu: 49, raddr: addr6, maxPayload: 1},
-		{name: "ethernet-min-ipv4", mtu: ethernet.MinimumMTU, raddr: addr4, maxPayload: ethernet.MinimumMTU - 28},
-		{name: "ethernet-min-ipv6", mtu: ethernet.MinimumMTU, raddr: addr6, maxPayload: ethernet.MinimumMTU - 48},
-		{name: "max-ipv4", mtu: 65535, raddr: addr4, maxPayload: 65535 - 28},
-		{name: "max-ipv6", mtu: 65535, raddr: addr6, maxPayload: 65535 - 48},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			var conn Conn
-			err := conn.Configure(ConnConfig{
-				RxBuf:       make([]byte, 256),
-				TxBuf:       make([]byte, 1<<16), // Larger than any payload so only the MTU limits Write.
-				RxQueueSize: 4,
-				TxQueueSize: 4,
-				RWBackoff:   backoffYield,
-				MTU:         tc.mtu,
-			})
-			if tc.wantConfigErr {
-				if err == nil {
-					t.Fatalf("Configure(MTU=%d) succeeded, want error", tc.mtu)
-				}
-				return
-			} else if err != nil {
-				t.Fatalf("Configure(MTU=%d): %v", tc.mtu, err)
-			}
-			err = conn.Open(1234, tc.raddr)
-			if err != nil {
-				t.Fatal(err)
-			}
-			_, err = conn.Write(make([]byte, tc.maxPayload+1))
-			if err != lneto.ErrShortBuffer {
-				t.Fatalf("Write(%d) got err=%v, want %v", tc.maxPayload+1, err, lneto.ErrShortBuffer)
-			}
-			n, err := conn.Write(make([]byte, tc.maxPayload))
-			if err != nil || n != tc.maxPayload {
-				t.Fatalf("Write(%d) got n=%d err=%v", tc.maxPayload, n, err)
-			}
-		})
-	}
-}
-
-// TestConn_MTUReopenFamily checks the payload limit is recomputed from the MTU
-// when a conn is reopened to a remote of a different IP family.
-func TestConn_MTUReopenFamily(t *testing.T) {
-	const mtu = ethernet.MaxMTU
-	conn := newTestConnBuf(t, mtu, 2048)
-	payload := make([]byte, mtu-28) // Fits IPv4, exceeds IPv6 by 20 bytes.
-	err := conn.Open(1234, netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, 0, 0, 1}), 8080))
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = conn.Write(payload)
-	if err != nil {
-		t.Fatal("IPv4 write:", err)
-	}
-	conn.Close()
-	conn.Abort()
-	err = conn.Open(1234, netip.AddrPortFrom(netip.MustParseAddr("2001:db8::1"), 8080))
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = conn.Write(payload)
-	if err != lneto.ErrShortBuffer {
-		t.Fatalf("IPv6 write got err=%v, want %v", err, lneto.ErrShortBuffer)
-	}
-	_, err = conn.Write(payload[:mtu-48])
-	if err != nil {
-		t.Fatal("IPv6 write:", err)
-	}
 }
 
 func newTestConnBuf(t *testing.T, mtu uint16, bufSize int) *Conn {
 	t.Helper()
 	var conn Conn
-	err := conn.Configure(ConnConfig{
+	err := conn.Configure(Config{
 		RxBuf:       make([]byte, bufSize),
 		TxBuf:       make([]byte, bufSize),
 		RxQueueSize: 4,
@@ -409,4 +42,380 @@ func newTestConnBuf(t *testing.T, mtu uint16, bufSize int) *Conn {
 		t.Fatal(err)
 	}
 	return &conn
+}
+
+// newTestConn returns a conn connected from testLocal4 to testRemote4.
+func newTestConn(t *testing.T) *Conn {
+	t.Helper()
+	conn := newTestConnBuf(t, ethernet.MaxMTU, 256)
+	err := conn.Open(testLocal4, testRemote4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return conn
+}
+
+func TestConn_ConfigureRequiresBackoff(t *testing.T) {
+	var conn Conn
+	err := conn.Configure(Config{RxBuf: make([]byte, 64), TxBuf: make([]byte, 64), RxQueueSize: 1, TxQueueSize: 1, MTU: ethernet.MaxMTU})
+	if err != lneto.ErrMissingHALConfig {
+		t.Fatalf("Configure without backoff err=%v, want %v", err, lneto.ErrMissingHALConfig)
+	}
+}
+
+func TestConn_WriteEncapsulateRoundtrip(t *testing.T) {
+	conn := newTestConn(t)
+	payload := []byte("hello udp")
+	n, err := conn.Write(payload)
+	if err != nil {
+		t.Fatal(err)
+	} else if n != len(payload) {
+		t.Fatalf("wrote %d, want %d", n, len(payload))
+	}
+	carrier, off := makeIPCarrier(testRemote4.Addr(), 128)
+	n, err = conn.Encapsulate(carrier, 0, off)
+	if err != nil {
+		t.Fatal(err)
+	} else if n != sizeHeader+len(payload) {
+		t.Fatalf("encapsulated %d, want %d", n, sizeHeader+len(payload))
+	}
+	ufrm, _ := NewFrame(carrier[off : off+n])
+	if !internal.BytesEqual(ufrm.Payload(), payload) {
+		t.Fatalf("encapsulated payload mismatch")
+	} else if ufrm.SourcePort() != testLocal4.Port() || ufrm.DestinationPort() != testRemote4.Port() {
+		t.Fatalf("ports %d->%d, want %d->%d", ufrm.SourcePort(), ufrm.DestinationPort(), testLocal4.Port(), testRemote4.Port())
+	}
+	_, dstIP, _, _, _ := internal.GetIPAddr(carrier)
+	if !internal.BytesEqual(dstIP, testRemote4.Addr().AsSlice()) {
+		t.Fatalf("IP destination %v, want %v", dstIP, testRemote4.Addr())
+	}
+	n, err = conn.Encapsulate(carrier, 0, off)
+	if err != nil || n != 0 {
+		t.Fatalf("expected no pending data, got (%d,%v)", n, err)
+	}
+}
+
+func TestConn_DemuxReadOrder(t *testing.T) {
+	conn := newTestConn(t)
+	messages := []string{"first", "second", "third"}
+	for _, msg := range messages {
+		carrier, off := makeIPUDP(testRemote4, testLocal4, []byte(msg))
+		if err := conn.Demux(carrier, off); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var buf [64]byte
+	for _, want := range messages {
+		n, err := conn.Read(buf[:])
+		if err != nil {
+			t.Fatal(err)
+		} else if got := string(buf[:n]); got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+	}
+}
+
+func TestConn_ReadTruncates(t *testing.T) {
+	conn := newTestConn(t)
+	payload := []byte("a_longer_datagram")
+	for _, p := range [][]byte{payload, []byte("ok")} {
+		if err := conn.Demux(makeUDPFrame(testRemote4.Port(), testLocal4.Port(), p), 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var buf [4]byte
+	n, err := conn.Read(buf[:])
+	if err != nil || !internal.BytesEqual(buf[:n], payload[:4]) {
+		t.Fatalf("Read=(%q,%v), want (%q,nil)", buf[:n], err, payload[:4])
+	}
+	n, err = conn.Read(buf[:])
+	if err != nil || string(buf[:n]) != "ok" {
+		t.Fatalf("post-truncation Read=(%q,%v), want (\"ok\",nil)", buf[:n], err)
+	}
+}
+
+// TestConn_Unconnected checks a conn opened without remote receives from any peer and sends with WriteTo.
+func TestConn_Unconnected(t *testing.T) {
+	conn := newTestConnBuf(t, ethernet.MaxMTU, 256)
+	if err := conn.Open(testLocal4, netip.AddrPort{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := conn.LocalAddr(); got != testLocal4 {
+		t.Fatalf("LocalAddr()=%v, want %v", got, testLocal4)
+	} else if got := conn.LocalPort(); got != testLocal4.Port() {
+		t.Fatalf("LocalPort()=%d, want %d", got, testLocal4.Port())
+	} else if got := conn.RemoteAddrPort(); got.IsValid() {
+		t.Fatalf("RemoteAddrPort()=%v, want zero", got)
+	}
+	peers := []netip.AddrPort{
+		netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, 0, 0, 5}), 100),
+		netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, 0, 0, 6}), 200),
+	}
+	for _, peer := range peers {
+		carrier, off := makeIPUDP(peer, testLocal4, []byte(peer.String()))
+		if err := conn.Demux(carrier, off); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var buf [64]byte
+	for _, peer := range peers {
+		n, from, err := conn.ReadFrom(buf[:])
+		if err != nil || from != peer || string(buf[:n]) != peer.String() {
+			t.Fatalf("ReadFrom=(%q,%v,%v), want (%q,%v,nil)", buf[:n], from, err, peer.String(), peer)
+		}
+		// Reply to sender.
+		if _, err = conn.WriteTo(buf[:n], from); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := conn.Write([]byte("x")); err != lneto.ErrZeroDestination {
+		t.Fatalf("Write on unconnected conn err=%v, want %v", err, lneto.ErrZeroDestination)
+	}
+	for _, peer := range peers {
+		carrier, off := makeIPCarrier(peer.Addr(), 64)
+		n, err := conn.Encapsulate(carrier, 0, off)
+		if err != nil || n == 0 {
+			t.Fatal("Encapsulate:", n, err)
+		}
+		ufrm, _ := NewFrame(carrier[off : off+n])
+		_, dstIP, _, _, _ := internal.GetIPAddr(carrier)
+		if ufrm.DestinationPort() != peer.Port() || !internal.BytesEqual(dstIP, peer.Addr().AsSlice()) {
+			t.Fatalf("reply sent to %v:%d, want %v", dstIP, ufrm.DestinationPort(), peer)
+		}
+	}
+}
+
+func TestConn_Connected(t *testing.T) {
+	conn := newTestConn(t)
+	if got := conn.RemoteAddrPort(); got != testRemote4 {
+		t.Fatalf("RemoteAddrPort()=%v, want %v", got, testRemote4)
+	}
+	other := netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, 0, 0, 9}), 9)
+	if _, err := conn.WriteTo([]byte("x"), other); err != lneto.ErrMismatch {
+		t.Fatalf("WriteTo other on connected conn err=%v, want %v", err, lneto.ErrMismatch)
+	}
+	if _, err := conn.WriteTo([]byte("x"), testRemote4); err != nil {
+		t.Fatalf("WriteTo remote on connected conn err=%v", err)
+	}
+	carrier, off := makeIPUDP(testRemote4, testLocal4, []byte("hi"))
+	if err := conn.Demux(carrier, off); err != nil {
+		t.Fatal(err)
+	}
+	var buf [8]byte
+	n, from, err := conn.ReadFrom(buf[:])
+	if err != nil || from != testRemote4 || string(buf[:n]) != "hi" {
+		t.Fatalf("ReadFrom=(%q,%v,%v)", buf[:n], from, err)
+	}
+}
+
+// TestConn_Deadlines checks blocking calls return os.ErrDeadlineExceeded once a deadline passes.
+func TestConn_Deadlines(t *testing.T) {
+	tests := []struct {
+		name string
+		set  func(c *Conn, t time.Time) error
+		op   func(c *Conn) error
+	}{
+		{
+			name: "read",
+			set:  (*Conn).SetReadDeadline,
+			op:   func(c *Conn) error { _, err := c.Read(make([]byte, 8)); return err },
+		},
+		{
+			name: "readfrom-deadline",
+			set:  (*Conn).SetDeadline,
+			op:   func(c *Conn) error { _, _, err := c.ReadFrom(make([]byte, 8)); return err },
+		},
+		{
+			name: "write-full-queue",
+			set:  (*Conn).SetWriteDeadline,
+			op: func(c *Conn) error {
+				for {
+					if _, err := c.Write([]byte{1}); err != nil {
+						return err
+					}
+				}
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			conn := newTestConn(t)
+			if err := tc.set(conn, time.Now().Add(10*time.Millisecond)); err != nil {
+				t.Fatal(err)
+			}
+			if err := tc.op(conn); err != os.ErrDeadlineExceeded {
+				t.Fatalf("err=%v, want %v", err, os.ErrDeadlineExceeded)
+			}
+		})
+	}
+}
+
+func TestConn_CloseSemantics(t *testing.T) {
+	conn := newTestConn(t)
+	if err := conn.Demux(makeUDPFrame(testRemote4.Port(), testLocal4.Port(), []byte("last")), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.Close(); err != net.ErrClosed {
+		t.Fatalf("second Close err=%v, want %v", err, net.ErrClosed)
+	}
+	if conn.IsOpen() || !conn.IsRecyclable() {
+		t.Fatalf("closed idle conn: IsOpen=%v IsRecyclable=%v", conn.IsOpen(), conn.IsRecyclable())
+	}
+	if _, err := conn.Write([]byte("x")); err != net.ErrClosed {
+		t.Fatalf("Write after Close err=%v, want %v", err, net.ErrClosed)
+	}
+	if err := conn.SetDeadline(time.Now()); err != net.ErrClosed {
+		t.Fatalf("SetDeadline after Close err=%v, want %v", err, net.ErrClosed)
+	}
+	var buf [8]byte
+	n, err := conn.Read(buf[:])
+	if err != nil || string(buf[:n]) != "last" {
+		t.Fatalf("Read after Close=(%q,%v), want buffered datagram", buf[:n], err)
+	}
+	if _, err = conn.Read(buf[:]); err != net.ErrClosed {
+		t.Fatalf("Read drained closed conn err=%v, want %v", err, net.ErrClosed)
+	}
+}
+
+// TestConn_HandleInvalidation checks handles of a connection fail with net.ErrClosed once it is aborted or reopened.
+func TestConn_HandleInvalidation(t *testing.T) {
+	tests := []struct {
+		name      string
+		end       func(c *Conn) error
+		wantValid bool
+	}{
+		{name: "none", end: func(c *Conn) error { return nil }, wantValid: true},
+		{name: "close", end: (*Conn).Close, wantValid: true},
+		{name: "abort", end: func(c *Conn) error { c.Abort(); return nil }},
+		{name: "close-reopen", end: func(c *Conn) error {
+			c.Close()
+			return c.Open(testLocal4, testRemote4)
+		}},
+		{name: "configure", end: func(c *Conn) error {
+			return c.Configure(Config{RxBuf: make([]byte, 64), TxBuf: make([]byte, 64), RxQueueSize: 1, TxQueueSize: 1, RWBackoff: backoffYield, MTU: ethernet.MaxMTU})
+		}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			conn := newTestConn(t)
+			const userData = "ud"
+			h := conn.HandleWith(userData)
+			if h.UserData() != userData || h.Conn() != conn || !h.IsValid() {
+				t.Fatal("fresh handle: bad UserData, Conn or IsValid")
+			}
+			if err := tc.end(conn); err != nil {
+				t.Fatal(err)
+			}
+			// Reopened conn may hold data of the new connection: stale handle must not see it.
+			conn.Demux(makeUDPFrame(testRemote4.Port(), testLocal4.Port(), []byte("new")), 0)
+			if h.IsValid() != tc.wantValid {
+				t.Fatalf("IsValid()=%v, want %v", h.IsValid(), tc.wantValid)
+			}
+			if tc.wantValid {
+				if h.LocalAddr() != testLocal4 || h.RemoteAddrPort() != testRemote4 {
+					t.Fatalf("valid handle addrs %v %v", h.LocalAddr(), h.RemoteAddrPort())
+				}
+				return
+			}
+			if h.LocalAddr().IsValid() || h.RemoteAddrPort().IsValid() {
+				t.Fatalf("stale handle addrs %v %v, want zero", h.LocalAddr(), h.RemoteAddrPort())
+			}
+			var buf [8]byte
+			_, err1 := h.Read(buf[:])
+			_, _, err2 := h.ReadFrom(buf[:])
+			_, err3 := h.Write([]byte("x"))
+			_, err4 := h.WriteTo([]byte("x"), testRemote4)
+			err5 := h.SetDeadline(time.Time{})
+			err6 := h.SetReadDeadline(time.Time{})
+			err7 := h.SetWriteDeadline(time.Time{})
+			err8 := h.Close()
+			for i, err := range []error{err1, err2, err3, err4, err5, err6, err7, err8} {
+				if err != net.ErrClosed {
+					t.Errorf("stale handle op %d err=%v, want %v", i+1, err, net.ErrClosed)
+				}
+			}
+			if tc.name == "close-reopen" && (!conn.IsOpen() || conn.BufferedInput() == 0) {
+				t.Fatal("stale handle Close affected reopened conn")
+			}
+		})
+	}
+}
+
+func TestConn_HandleClose(t *testing.T) {
+	conn := newTestConn(t)
+	h := conn.HandleWith(nil)
+	if _, err := h.Write([]byte("bye")); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if conn.IsRecyclable() {
+		t.Fatal("conn recyclable with unsent datagram")
+	}
+	var buf [64]byte
+	if n, err := conn.Encapsulate(buf[:], -1, 0); err != nil || n != sizeHeader+3 {
+		t.Fatalf("Encapsulate after Close=(%d,%v)", n, err)
+	}
+	if !conn.IsRecyclable() {
+		t.Fatal("closed drained conn not recyclable")
+	}
+}
+
+// TestConn_MTUBounds checks Write limits payloads by MTU and the IP family of the remote address.
+func TestConn_MTUBounds(t *testing.T) {
+	tests := []struct {
+		name       string
+		mtu        uint16
+		raddr      netip.AddrPort
+		maxPayload int
+	}{
+		{name: "ipv6-min-payload", mtu: 49, raddr: testRemote6, maxPayload: 1},
+		{name: "ethernet-min-ipv4", mtu: ethernet.MinimumMTU, raddr: testRemote4, maxPayload: ethernet.MinimumMTU - 28},
+		{name: "ethernet-min-ipv6", mtu: ethernet.MinimumMTU, raddr: testRemote6, maxPayload: ethernet.MinimumMTU - 48},
+		{name: "max-ipv4", mtu: 65535, raddr: testRemote4, maxPayload: 65535 - 28},
+		{name: "max-ipv6", mtu: 65535, raddr: testRemote6, maxPayload: 65535 - 48},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			conn := newTestConnBuf(t, tc.mtu, 1<<16) // Larger than any payload so only the MTU limits Write.
+			if err := conn.Open(testLocal4, tc.raddr); err != nil {
+				t.Fatal(err)
+			}
+			_, err := conn.Write(make([]byte, tc.maxPayload+1))
+			if err != lneto.ErrShortBuffer {
+				t.Fatalf("Write(%d) got err=%v, want %v", tc.maxPayload+1, err, lneto.ErrShortBuffer)
+			}
+			n, err := conn.Write(make([]byte, tc.maxPayload))
+			if err != nil || n != tc.maxPayload {
+				t.Fatalf("Write(%d) got n=%d err=%v", tc.maxPayload, n, err)
+			}
+		})
+	}
+}
+
+// TestConn_MTUReopenFamily checks the payload limit follows the IP family of a reopened conn's remote.
+func TestConn_MTUReopenFamily(t *testing.T) {
+	const mtu = ethernet.MaxMTU
+	conn := newTestConnBuf(t, mtu, 2048)
+	payload := make([]byte, mtu-28) // Fits IPv4, exceeds IPv6 by 20 bytes.
+	if err := conn.Open(testLocal4, testRemote4); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Write(payload); err != nil {
+		t.Fatal("IPv4 write:", err)
+	}
+	conn.Abort()
+	if err := conn.Open(testLocal6, testRemote6); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Write(payload); err != lneto.ErrShortBuffer {
+		t.Fatalf("IPv6 write got err=%v, want %v", err, lneto.ErrShortBuffer)
+	}
+	if _, err := conn.Write(payload[:mtu-48]); err != nil {
+		t.Fatal("IPv6 write:", err)
+	}
 }

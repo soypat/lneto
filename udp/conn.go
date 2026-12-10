@@ -1,7 +1,6 @@
 package udp
 
 import (
-	"errors"
 	"net"
 	"net/netip"
 	"os"
@@ -10,55 +9,54 @@ import (
 	"time"
 
 	"github.com/soypat/lneto"
-	"github.com/soypat/lneto/internal"
 )
 
-var _ lneto.StackNode = (*Conn)(nil)
+// lnetopacketconn is the lneto interpretation of
+// [net.PacketConn], making use of better types.
+type lnetopacketconn interface {
+	ReadFrom(p []byte) (n int, addr netip.AddrPort, err error)
+	WriteTo(p []byte, addr netip.AddrPort) (n int, err error)
+	Close() error
+	LocalAddr() netip.AddrPort
+	SetDeadline(t time.Time) error
+	SetReadDeadline(t time.Time) error
+	SetWriteDeadline(t time.Time) error
+}
 
-// Conn implements a UDP datagram socket with SOCK_DGRAM semantics.
-// Each [Conn.Write] enqueues one datagram and each [Conn.Read] dequeues one complete datagram.
+var (
+	_ lneto.StackNode = (*Conn)(nil)
+	_ lnetopacketconn = (*Conn)(nil)
+	_ lnetopacketconn = ConnHandle{}
+)
+
+// Pool lends configured [Conn]s to sockets. Must be safe for concurrent use.
+type Pool interface {
+	// GetUDP lends an aborted, configured Conn for local and remote (zero remote is unconnected), owned by caller until PutUDP.
+	// Must not block. Denied with [lneto.ErrExhausted] if a Conn may free up later; any other error is final.
+	GetUDP(local, remote netip.AddrPort) (conn *Conn, userData any, err error)
+	// PutUDP ends caller ownership of conn without changing its state. It is lent again once [Conn.IsRecyclable].
+	PutUDP(conn *Conn)
+}
+
+// Conn is a goroutine-safe UDP socket with SOCK_DGRAM semantics. Opened with a remote it is connected
+// and uses Read/Write, otherwise it receives from any peer and uses ReadFrom/WriteTo.
 type Conn struct {
-	mu sync.Mutex
-	h  Handler
-
-	remoteAddr []byte
-
+	mu       sync.Mutex
+	h        Handler
+	laddr    netip.Addr
 	_backoff lneto.BackoffStrategy
 	rdead    time.Time
 	wdead    time.Time
-
-	ipID uint16
 }
 
-// ConnConfig configures a [Conn] or [Handler] with pre-allocated buffers and queue sizes.
-type ConnConfig struct {
-	// RxBuf is the buffer for incoming datagrams.
-	RxBuf []byte
-	// TxBuf is the buffer for outgoing datagrams.
-	TxBuf []byte
-	// RxQueueSize is the maximum number of incoming datagrams that can be queued.
-	RxQueueSize int
-	// TxQueueSize is the maximum number of outgoing datagrams that can be queued.
-	TxQueueSize int
-	// RWBackoff sets the backoff policy for backoff when data unavailable on Read or buffer full on Write.
-	// This field is ineffective on configuring a [Handler].
-	// If not set a default backoff strategy will be used. See [internal.BackoffConnRW].
-	RWBackoff lneto.BackoffStrategy
-	// MTU is mechanism to reject Write payloads that would not fit in an IP frame.
-	// Must be greater than 48 to fit IPv6 and UDP headers and 1 byte of data.
-	// [Conn.Write] assumes IPv6 framing until [Conn.Open] is called.
-	MTU uint16
-}
-
-// Configure initializes the connection with the given buffer and queue configuration.
-// Must be called before [Conn.Open]. Calling Configure on an active connection aborts it.
-func (conn *Conn) Configure(cfg ConnConfig) error {
+// Configure sets buffers and queue sizes and aborts the connection.
+func (conn *Conn) Configure(cfg Config) error {
 	if cfg.RWBackoff == nil {
 		return lneto.ErrMissingHALConfig
 	}
 	conn.mu.Lock()
 	defer conn.mu.Unlock()
-	conn.abort()
+	conn.reset()
 	err := conn.h.Configure(cfg)
 	if err != nil {
 		return err
@@ -67,232 +65,249 @@ func (conn *Conn) Configure(cfg ConnConfig) error {
 	return nil
 }
 
-// Abort resets the connection, discarding all buffered data and clearing deadlines.
-func (conn *Conn) Abort() {
+// Open opens conn on local. A valid remote connects conn. See [Handler.Open].
+func (conn *Conn) Open(local, remote netip.AddrPort) error {
 	conn.mu.Lock()
 	defer conn.mu.Unlock()
-	conn.abort()
-}
-
-func (conn *Conn) abort() {
-	conn.h.Abort()
-	conn.rdead = time.Time{}
-	conn.wdead = time.Time{}
-	conn.remoteAddr = conn.remoteAddr[:0]
-}
-
-var errStillOpen = errors.New("close udp conn before opening")
-
-// Open sets the local port and remote address for the connection.
-func (conn *Conn) Open(localPort uint16, remoteAddr netip.AddrPort) error {
-	conn.mu.Lock()
-	defer conn.mu.Unlock()
-	if conn.h.IsOpen() {
-		return errStillOpen
-	}
-	err := conn.h.SetPorts(localPort, remoteAddr.Port())
+	err := conn.h.Open(local.Port(), remote)
 	if err != nil {
 		return err
 	}
-	conn.remoteAddr = append(conn.remoteAddr[:0], remoteAddr.Addr().AsSlice()...)
-	ipHdr := sizeIPv6Header
-	if remoteAddr.Addr().Is4() {
-		ipHdr = sizeIPv4Header
-	}
-	conn.h.setMaxPayload(ipHdr)
+	conn.reset()
+	conn.laddr = local.Addr()
 	return nil
 }
 
+// Abort discards all connection state and ends its handles.
+func (conn *Conn) Abort() {
+	conn.mu.Lock()
+	defer conn.mu.Unlock()
+	conn.h.Abort()
+	conn.reset()
+}
+
+// reset clears state outside of [Handler]. Must hold [Conn.mu].
+func (conn *Conn) reset() {
+	conn.laddr = netip.Addr{}
+	conn.rdead = time.Time{}
+	conn.wdead = time.Time{}
+}
+
+// Close stops writes and reception. Queued datagrams are still sent, Read drains received ones then returns [net.ErrClosed].
+func (conn *Conn) Close() error { return conn.close(conn.currentHandle()) }
+
+func (conn *Conn) close(handle uint32) error {
+	conn.mu.Lock()
+	defer conn.mu.Unlock()
+	if !conn.isOpen(handle) {
+		return net.ErrClosed
+	}
+	conn.h.Close()
+	return nil
+}
+
+// IsOpen reports whether conn is open and not closed.
 func (conn *Conn) IsOpen() bool {
 	conn.mu.Lock()
 	defer conn.mu.Unlock()
 	return conn.h.IsOpen()
 }
 
-// LocalPort returns the local port set by [Conn.Open].
+// IsRecyclable reports whether conn was aborted, or closed and done transmitting. See [Pool].
+func (conn *Conn) IsRecyclable() bool {
+	conn.mu.Lock()
+	defer conn.mu.Unlock()
+	return conn.h.IsRecyclable()
+}
+
+// Read dequeues one datagram into b, discarding what does not fit.
+func (conn *Conn) Read(b []byte) (int, error) {
+	n, _, err := conn.readFrom(conn.currentHandle(), b)
+	return n, err
+}
+
+// ReadFrom dequeues one datagram into b and returns its sender.
+func (conn *Conn) ReadFrom(b []byte) (int, netip.AddrPort, error) {
+	return conn.readFrom(conn.currentHandle(), b)
+}
+
+func (conn *Conn) readFrom(handle uint32, b []byte) (int, netip.AddrPort, error) {
+	var backoffs uint
+	for {
+		conn.mu.Lock()
+		if handle != conn.h.connid.Load() {
+			conn.mu.Unlock()
+			return 0, netip.AddrPort{}, net.ErrClosed
+		}
+		n, _, raddr, err := conn.h.ReadNext(b)
+		expired := isExpired(conn.rdead)
+		conn.mu.Unlock()
+		if err != lneto.ErrExhausted {
+			return n, raddr, err
+		} else if expired {
+			return 0, netip.AddrPort{}, os.ErrDeadlineExceeded
+		}
+		conn._backoff.Do(backoffs)
+		backoffs++
+	}
+}
+
+// Write queues b as one datagram to the connected remote.
+func (conn *Conn) Write(b []byte) (int, error) {
+	return conn.write(conn.currentHandle(), b, netip.AddrPort{}, true)
+}
+
+// WriteTo queues b as one datagram to raddr. Fails with [lneto.ErrMismatch] if raddr is not a connected conn's remote.
+func (conn *Conn) WriteTo(b []byte, raddr netip.AddrPort) (int, error) {
+	return conn.write(conn.currentHandle(), b, raddr, false)
+}
+
+// write queues b to the connected remote if toRemote, else to raddr, retrying while queue is full.
+func (conn *Conn) write(handle uint32, b []byte, raddr netip.AddrPort, toRemote bool) (int, error) {
+	var backoffs uint
+	for {
+		conn.mu.Lock()
+		if handle != conn.h.connid.Load() {
+			conn.mu.Unlock()
+			return 0, net.ErrClosed
+		}
+		var n int
+		var err error
+		if toRemote {
+			n, err = conn.h.Write(b)
+		} else {
+			n, err = conn.h.WriteTo(b, conn.h.LocalPort(), raddr)
+		}
+		expired := isExpired(conn.wdead)
+		conn.mu.Unlock()
+		if err != lneto.ErrExhausted {
+			return n, err // Success or permanent failure such as ErrShortBuffer.
+		} else if expired {
+			return 0, os.ErrDeadlineExceeded
+		}
+		conn._backoff.Do(backoffs)
+		backoffs++
+	}
+}
+
+func isExpired(deadline time.Time) bool {
+	return !deadline.IsZero() && time.Since(deadline) > 0
+}
+
+// SetDeadline sets read and write deadlines. A zero value disables them.
+func (conn *Conn) SetDeadline(t time.Time) error {
+	return conn.setDeadline(conn.currentHandle(), t, true, true)
+}
+
+// SetReadDeadline sets the read deadline. A zero value disables it.
+func (conn *Conn) SetReadDeadline(t time.Time) error {
+	return conn.setDeadline(conn.currentHandle(), t, true, false)
+}
+
+// SetWriteDeadline sets the write deadline. A zero value disables it.
+func (conn *Conn) SetWriteDeadline(t time.Time) error {
+	return conn.setDeadline(conn.currentHandle(), t, false, true)
+}
+
+func (conn *Conn) setDeadline(handle uint32, t time.Time, read, write bool) error {
+	conn.mu.Lock()
+	defer conn.mu.Unlock()
+	if !conn.isOpen(handle) {
+		return net.ErrClosed
+	}
+	if read {
+		conn.rdead = t
+	}
+	if write {
+		conn.wdead = t
+	}
+	return nil
+}
+
+// isOpen reports whether handle's connection is open. Must hold [Conn.mu].
+func (conn *Conn) isOpen(handle uint32) bool {
+	return handle == conn.h.connid.Load() && conn.h.IsOpen()
+}
+
+// LocalAddr returns the local address set by [Conn.Open].
+func (conn *Conn) LocalAddr() netip.AddrPort {
+	conn.mu.Lock()
+	defer conn.mu.Unlock()
+	return netip.AddrPortFrom(conn.laddr, conn.h.LocalPort())
+}
+
+// LocalPort implements [lneto.StackNode].
 func (conn *Conn) LocalPort() uint16 {
 	conn.mu.Lock()
 	defer conn.mu.Unlock()
-	return conn.h.lport
+	return conn.h.LocalPort()
 }
 
-// RemotePort returns the remote port set by [Conn.Open].
-func (conn *Conn) RemotePort() uint16 { return conn.h.rport }
-
-// RemoteAddr returns the remote address set by [Conn.Open].
-func (conn *Conn) RemoteAddr() []byte {
+// RemoteAddrPort returns the connected remote, or zero value if unconnected.
+func (conn *Conn) RemoteAddrPort() netip.AddrPort {
 	conn.mu.Lock()
 	defer conn.mu.Unlock()
-	return conn.remoteAddr
+	return conn.h.RemoteAddrPort()
 }
 
-// Protocol returns [lneto.IPProtoUDP].
+// Protocol implements [lneto.StackNode].
 func (conn *Conn) Protocol() uint64 { return uint64(lneto.IPProtoUDP) }
 
-// ConnectionID returns a pointer to the connection ID. The value changes on
-// each [Conn.Configure] or [Conn.Abort] call, signaling to the stack that the
-// previous registration is no longer valid.
+// ConnectionID implements [lneto.StackNode]. Changes on Configure, Open and Abort.
 func (conn *Conn) ConnectionID() *atomic.Uint32 { return &conn.h.connid }
 
-// Write enqueues a single datagram to be sent. The entire payload is queued atomically.
-func (conn *Conn) Write(b []byte) (int, error) {
-	if len(b) == 0 {
-		return 0, nil
-	}
-	connID, err := conn.lockPipeConnID()
-	if err != nil {
-		return 0, err
-	}
-	var backoffs uint
-	for {
-		conn.mu.Lock()
-		if conn.h.closeCalled || connID != conn.h.connid.Load() {
-			conn.mu.Unlock()
-			return 0, net.ErrClosed
-		}
-		n, err := conn.h.Write(b)
-		conn.mu.Unlock()
-		if n > 0 || (err != nil && err != lneto.ErrExhausted) {
-			return n, err // Success or permanent failure such as ErrShortBuffer.
-		}
-		if conn.deadlineExceeded(&conn.wdead) {
-			return 0, os.ErrDeadlineExceeded
-		}
-		conn.backoff(backoffs)
-		backoffs++
-	}
-}
-
-// Read dequeues a single datagram. If the buffer is smaller than the datagram,
-// the remaining bytes are discarded (SOCK_DGRAM semantics).
-func (conn *Conn) Read(b []byte) (int, error) {
-	connID, err := conn.lockPipeConnID()
-	if err != nil {
-		return 0, err
-	}
-	var backoffs uint
-	for {
-		conn.mu.Lock()
-		if conn.h.closeCalled && conn.h.BufferedInput() == 0 || connID != conn.h.connid.Load() {
-			conn.mu.Unlock()
-			return 0, net.ErrClosed
-		}
-		n, err := conn.h.ReadNext(b)
-		conn.mu.Unlock()
-		if n > 0 {
-			return n, err
-		}
-		if conn.deadlineExceeded(&conn.rdead) {
-			return 0, os.ErrDeadlineExceeded
-		}
-		conn.backoff(backoffs)
-		backoffs++
-	}
-}
-
-// Close marks the connection as closed. Subsequent calls to [Conn.Write] and
-// [Conn.Demux] return [net.ErrClosed]. [Conn.Read] continues to return buffered
-// data until exhausted, then returns [net.ErrClosed].
-func (conn *Conn) Close() error {
-	conn.mu.Lock()
-	defer conn.mu.Unlock()
-	conn.h.Close()
-	return nil
-}
-
-// Demux receives an incoming UDP payload into the rx ring buffer.
+// Demux implements [lneto.StackNode]. See [Handler.Demux].
 func (conn *Conn) Demux(carrierData []byte, frameOffset int) error {
 	conn.mu.Lock()
 	defer conn.mu.Unlock()
-	if conn.h.closeCalled {
-		return net.ErrClosed
-	}
-	return conn.h.Recv(carrierData[frameOffset:])
+	return conn.h.Demux(carrierData, frameOffset)
 }
 
-// Encapsulate writes a queued outgoing datagram into the carrier buffer.
+// Encapsulate implements [lneto.StackNode]. See [Handler.Encapsulate].
 func (conn *Conn) Encapsulate(carrierData []byte, offsetToIP, offsetToFrame int) (int, error) {
 	conn.mu.Lock()
 	defer conn.mu.Unlock()
-	if conn.h.closeCalled {
-		return 0, net.ErrClosed
-	}
-	n, err := conn.h.Send(carrierData[offsetToFrame:])
-	if err != nil || n == 0 {
-		return 0, err
-	}
-	if offsetToIP >= 0 && len(conn.remoteAddr) > 0 {
-		err = internal.SetIPAddrs(carrierData[offsetToIP:], conn.ipID, nil, conn.remoteAddr)
-		if err != nil {
-			return 0, err
-		}
-		conn.ipID++
-	}
-	return n, nil
+	return conn.h.Encapsulate(carrierData, offsetToIP, offsetToFrame)
 }
 
-// SetDeadline sets both the read and write deadlines. A zero value disables the deadline.
-func (conn *Conn) SetDeadline(t time.Time) error {
+// currentHandle returns the handle of the current connection.
+func (conn *Conn) currentHandle() uint32 { return conn.h.connid.Load() }
+
+// HandleWith returns a handle bound to conn's current connection. Once it ends all [ConnHandle] methods return net.ErrClosed.
+// userData is attached to the handle.
+func (conn *Conn) HandleWith(userData any) ConnHandle {
+	return ConnHandle{c: conn, handle: conn.currentHandle(), userdata: userData}
+}
+
+// BufferedInputNext returns the size of the next datagram to read.
+func (conn *Conn) BufferedInputNext() int {
 	conn.mu.Lock()
 	defer conn.mu.Unlock()
-	if conn.h.closeCalled {
-		return net.ErrClosed
-	}
-	conn.rdead = t
-	conn.wdead = t
-	return nil
+	return conn.h.BufferedInputNext()
 }
 
-// SetReadDeadline sets the read deadline. A zero value disables the deadline.
-func (conn *Conn) SetReadDeadline(t time.Time) error {
-	conn.mu.Lock()
-	defer conn.mu.Unlock()
-	if conn.h.closeCalled {
-		return net.ErrClosed
-	}
-	conn.rdead = t
-	return nil
-}
-
-// SetWriteDeadline sets the write deadline. A zero value disables the deadline.
-func (conn *Conn) SetWriteDeadline(t time.Time) error {
-	conn.mu.Lock()
-	defer conn.mu.Unlock()
-	if conn.h.closeCalled {
-		return net.ErrClosed
-	}
-	conn.wdead = t
-	return nil
-}
-
-func (conn *Conn) deadlineExceeded(deadline *time.Time) bool {
-	conn.mu.Lock()
-	defer conn.mu.Unlock()
-	return !deadline.IsZero() && time.Since(*deadline) > 0
-}
-
-// BufferedInput returns the number of unread bytes in the receive buffer.
+// BufferedInput returns the number of unread payload bytes.
 func (conn *Conn) BufferedInput() int {
 	conn.mu.Lock()
 	defer conn.mu.Unlock()
 	return conn.h.BufferedInput()
 }
 
-// BufferedUnsent returns the number of written but unsent bytes in the transmit buffer.
+// BufferedOutput returns the number of queued unsent payload bytes.
 func (conn *Conn) BufferedOutput() int {
 	conn.mu.Lock()
 	defer conn.mu.Unlock()
 	return conn.h.BufferedOutput()
 }
 
-// SizeInput returns the total size of the receive ring buffer.
+// SizeInput returns the size of the receive buffer.
 func (conn *Conn) SizeInput() int {
 	conn.mu.Lock()
 	defer conn.mu.Unlock()
 	return conn.h.SizeInput()
 }
 
-// SizeOutput returns the total size of the transmit ring buffer.
+// SizeOutput returns the size of the transmit buffer.
 func (conn *Conn) SizeOutput() int {
 	conn.mu.Lock()
 	defer conn.mu.Unlock()
@@ -300,7 +315,6 @@ func (conn *Conn) SizeOutput() int {
 }
 
 // FreeOutput returns the number of free bytes in the transmit buffer.
-// This tells the user how many bytes can be written with Write method before write failing.
 func (conn *Conn) FreeOutput() int {
 	conn.mu.Lock()
 	defer conn.mu.Unlock()
@@ -314,15 +328,73 @@ func (conn *Conn) FreeInput() int {
 	return conn.h.FreeInput()
 }
 
-func (conn *Conn) backoff(consecutiveBackoffs uint) {
-	conn._backoff.Do(consecutiveBackoffs)
+// ConnHandle is a [Conn] handle bound to a single connection. See [Conn.HandleWith].
+type ConnHandle struct {
+	c        *Conn
+	handle   uint32
+	userdata any
 }
 
-func (conn *Conn) lockPipeConnID() (uint32, error) {
-	conn.mu.Lock()
-	defer conn.mu.Unlock()
-	if conn.h.closeCalled && len(conn.h.rxDgrams) == 0 {
-		return 0, net.ErrClosed
+// IsValid reports whether the handle's connection has not been reopened or aborted since HandleWith.
+func (p ConnHandle) IsValid() bool { return p.c.h.connid.Load() == p.handle }
+
+// UserData returns the value [ConnHandle] was created with at [Conn.HandleWith].
+func (p ConnHandle) UserData() any { return p.userdata }
+
+// Conn returns the underlying [Conn], which may have been reopened for another connection.
+func (p ConnHandle) Conn() *Conn { return p.c }
+
+// Read is [Conn.Read] bound to the connection handle.
+func (p ConnHandle) Read(b []byte) (int, error) {
+	n, _, err := p.c.readFrom(p.handle, b)
+	return n, err
+}
+
+// ReadFrom is [Conn.ReadFrom] bound to the connection handle.
+func (p ConnHandle) ReadFrom(b []byte) (int, netip.AddrPort, error) { return p.c.readFrom(p.handle, b) }
+
+// Write is [Conn.Write] bound to the connection handle.
+func (p ConnHandle) Write(b []byte) (int, error) {
+	return p.c.write(p.handle, b, netip.AddrPort{}, true)
+}
+
+// WriteTo is [Conn.WriteTo] bound to the connection handle.
+func (p ConnHandle) WriteTo(b []byte, raddr netip.AddrPort) (int, error) {
+	return p.c.write(p.handle, b, raddr, false)
+}
+
+// Close is [Conn.Close] bound to the connection handle.
+func (p ConnHandle) Close() error { return p.c.close(p.handle) }
+
+// SetDeadline is [Conn.SetDeadline] bound to the connection handle.
+func (p ConnHandle) SetDeadline(t time.Time) error { return p.c.setDeadline(p.handle, t, true, true) }
+
+// SetReadDeadline is [Conn.SetReadDeadline] bound to the connection handle.
+func (p ConnHandle) SetReadDeadline(t time.Time) error {
+	return p.c.setDeadline(p.handle, t, true, false)
+}
+
+// SetWriteDeadline is [Conn.SetWriteDeadline] bound to the connection handle.
+func (p ConnHandle) SetWriteDeadline(t time.Time) error {
+	return p.c.setDeadline(p.handle, t, false, true)
+}
+
+// LocalAddr returns the local address of the connection, or zero value if it ended.
+func (p ConnHandle) LocalAddr() netip.AddrPort {
+	p.c.mu.Lock()
+	defer p.c.mu.Unlock()
+	if p.handle != p.c.h.connid.Load() {
+		return netip.AddrPort{}
 	}
-	return conn.h.connid.Load(), nil
+	return netip.AddrPortFrom(p.c.laddr, p.c.h.LocalPort())
+}
+
+// RemoteAddrPort returns the connected remote of the connection, or zero value if it ended or is unconnected.
+func (p ConnHandle) RemoteAddrPort() netip.AddrPort {
+	p.c.mu.Lock()
+	defer p.c.mu.Unlock()
+	if p.handle != p.c.h.connid.Load() {
+		return netip.AddrPort{}
+	}
+	return p.c.h.RemoteAddrPort()
 }

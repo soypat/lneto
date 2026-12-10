@@ -1,0 +1,474 @@
+package udp // import "github.com/soypat/lneto/udp"
+
+
+TYPES
+
+type Conn struct {
+	// Has unexported fields.
+}
+    Conn implements a UDP datagram socket with SOCK_DGRAM semantics. Each
+    Conn.Write enqueues one datagram and each Conn.Read dequeues one complete
+    datagram.
+
+func (conn *Conn) Abort()
+    Abort resets the connection, discarding all buffered data and clearing
+    deadlines.
+
+func (conn *Conn) BufferedInput() int
+    BufferedInput returns the number of unread bytes in the receive buffer.
+
+func (conn *Conn) BufferedOutput() int
+    BufferedUnsent returns the number of written but unsent bytes in the
+    transmit buffer.
+
+func (conn *Conn) Close() error
+    Close marks the connection as closed. Subsequent calls to Conn.Write and
+    Conn.Demux return net.ErrClosed. Conn.Read continues to return buffered data
+    until exhausted, then returns net.ErrClosed.
+
+func (conn *Conn) Configure(cfg ConnConfig) error
+    Configure initializes the connection with the given buffer and queue
+    configuration. Must be called before Conn.Open. Calling Configure on an
+    active connection aborts it.
+
+func (conn *Conn) ConnectionID() *atomic.Uint32
+    ConnectionID returns a pointer to the connection ID. The value changes on
+    each Conn.Configure or Conn.Abort call, signaling to the stack that the
+    previous registration is no longer valid.
+
+func (conn *Conn) Demux(carrierData []byte, frameOffset int) error
+    Demux receives an incoming UDP payload into the rx ring buffer.
+
+func (conn *Conn) Encapsulate(carrierData []byte, offsetToIP, offsetToFrame int) (int, error)
+    Encapsulate writes a queued outgoing datagram into the carrier buffer.
+
+func (conn *Conn) FreeInput() int
+    FreeInput returns the number of free bytes in the receive buffer.
+
+func (conn *Conn) FreeOutput() int
+    FreeOutput returns the number of free bytes in the transmit buffer. This
+    tells the user how many bytes can be written with Write method before write
+    failing.
+
+func (conn *Conn) IsOpen() bool
+
+func (conn *Conn) LocalPort() uint16
+    LocalPort returns the local port set by Conn.Open.
+
+func (conn *Conn) Open(localPort uint16, remoteAddr netip.AddrPort) error
+    Open sets the local port and remote address for the connection.
+
+func (conn *Conn) Protocol() uint64
+    Protocol returns lneto.IPProtoUDP.
+
+func (conn *Conn) Read(b []byte) (int, error)
+    Read dequeues a single datagram. If the buffer is smaller than the datagram,
+    the remaining bytes are discarded (SOCK_DGRAM semantics).
+
+func (conn *Conn) RemoteAddr() []byte
+    RemoteAddr returns the remote address set by Conn.Open.
+
+func (conn *Conn) RemotePort() uint16
+    RemotePort returns the remote port set by Conn.Open.
+
+func (conn *Conn) SetDeadline(t time.Time) error
+    SetDeadline sets both the read and write deadlines. A zero value disables
+    the deadline.
+
+func (conn *Conn) SetReadDeadline(t time.Time) error
+    SetReadDeadline sets the read deadline. A zero value disables the deadline.
+
+func (conn *Conn) SetWriteDeadline(t time.Time) error
+    SetWriteDeadline sets the write deadline. A zero value disables the
+    deadline.
+
+func (conn *Conn) SizeInput() int
+    SizeInput returns the total size of the receive ring buffer.
+
+func (conn *Conn) SizeOutput() int
+    SizeOutput returns the total size of the transmit ring buffer.
+
+func (conn *Conn) Write(b []byte) (int, error)
+    Write enqueues a single datagram to be sent. The entire payload is queued
+    atomically.
+
+type ConnConfig struct {
+	// RxBuf is the buffer for incoming datagrams.
+	RxBuf []byte
+	// TxBuf is the buffer for outgoing datagrams.
+	TxBuf []byte
+	// RxQueueSize is the maximum number of incoming datagrams that can be queued.
+	RxQueueSize int
+	// TxQueueSize is the maximum number of outgoing datagrams that can be queued.
+	TxQueueSize int
+	// RWBackoff sets the backoff policy for backoff when data unavailable on Read or buffer full on Write.
+	// This field is ineffective on configuring a [Handler].
+	// If not set a default backoff strategy will be used. See [internal.BackoffConnRW].
+	RWBackoff lneto.BackoffStrategy
+	// MTU is mechanism to reject Write payloads that would not fit in an IP frame.
+	// Must be greater than 48 to fit IPv6 and UDP headers and 1 byte of data.
+	// [Conn.Write] assumes IPv6 framing until [Conn.Open] is called.
+	MTU uint16
+}
+    ConnConfig configures a Conn or Handler with pre-allocated buffers and queue
+    sizes.
+
+type Frame struct {
+	// Has unexported fields.
+}
+    Frame encapsulates the raw data of a UDP datagram and provides methods for
+    manipulating, validating and retrieving fields and payload data. See RFC768.
+
+[RFC768]: https://tools.ietf.org/html/rfc768
+
+func NewFrame(buf []byte) (Frame, error)
+    NewFrame returns a new udp.Frame with data set to buf. An error is
+    returned if the buffer size is smaller than 8. Users should still call
+    Frame.ValidateSize before working with payload/options of frames to avoid
+    panics.
+
+func (ufrm Frame) CRC() uint16
+    CRC returns the checksum field in the UDP header.
+
+func (frm Frame) ClearHeader()
+    ClearHeader zeros out the header contents.
+
+func (ufrm Frame) DestinationPort() uint16
+    DestinationPort identifies the receiving port for the UDP packet. Must be
+    non-zero.
+
+func (ufrm Frame) Length() uint16
+    Length specifies length in bytes of UDP header and UDP payload. The minimum
+    length is 8 bytes (UDP header length). This field should match the result
+    of the IP header TotalLength field minus the IP header size: udp.Length ==
+    ip.TotalLength - 4*ip.IHL
+
+func (ufrm Frame) Payload() []byte
+    Payload returns the payload content section of the UDP packet. Be sure to
+    call Frame.ValidateSize beforehand to avoid panic.
+
+func (ufrm Frame) RawData() []byte
+    RawData returns the underlying slice with which the frame was created.
+
+func (ufrm Frame) SetCRC(checksum uint16)
+    SetCRC sets the UDP header's CRC field. See Frame.CRC.
+
+func (ufrm Frame) SetDestinationPort(dst uint16)
+    SetDestinationPort sets UDP destination port. See Frame.DestinationPort
+
+func (ufrm Frame) SetLength(length uint16)
+    SetLength sets the UDP header's length field. See Frame.Length.
+
+func (ufrm Frame) SetSourcePort(src uint16)
+    SetSourcePort sets UDP source port. See Frame.SourcePort
+
+func (ufrm Frame) SourcePort() uint16
+    SourcePort identifies the sending port for the UDP packet. Must be non-zero.
+
+func (ufrm Frame) ValidateSize(v *lneto.Validator)
+    ValidateSize checks the frame's size fields and compares with the actual
+    buffer the frame. It returns a non-nil error on finding an inconsistency.
+
+type Handler struct {
+	// Has unexported fields.
+}
+    Handler implements the stateless UDP frame processing logic. It manages
+    rx/tx ring buffers and datagram queues without locking or deadlines.
+    Conn wraps Handler to provide a goroutine-safe socket API.
+
+func (h *Handler) Abort()
+    Abort resets the handler, discarding all buffered data and incrementing the
+    connection ID. Buffers are retained for reuse.
+
+func (h *Handler) BufferedInput() int
+    BufferedInput returns the number of unread bytes in the receive buffer.
+
+func (h *Handler) BufferedInputNext() int
+    BufferedInputNext returns the size of the next datagram to read. A call to
+    Handler.ReadNext will read up to this amount of bytes.
+
+func (h *Handler) BufferedOutput() int
+    BufferedUnsent returns the number of written but unsent bytes in the
+    transmit buffer.
+
+func (h *Handler) Close()
+    Close closes the connection. Calls to Handler.Send and Handler.Recv will
+    return net.ErrClosed after Close is called.
+
+func (h *Handler) Configure(cfg ConnConfig) error
+    Configure initializes the handler with the given buffer and queue
+    configuration. Increments the connection ID, invalidating any prior stack
+    registration.
+
+func (h *Handler) FreeInput() int
+    FreeInput returns the number of free bytes in the receive buffer.
+
+func (h *Handler) FreeOutput() int
+    FreeOutput returns the number of free bytes in the transmit buffer. This
+    tells the user how many bytes can be written with Write method before write
+    failing.
+
+func (h *Handler) IsOpen() bool
+    IsOpen returns true if the handler can send/receive data.
+
+func (h *Handler) LocalPort() uint16
+    LocalPort returns the local port set by Handler.SetPorts.
+
+func (h *Handler) ReadNext(b []byte) (int, error)
+    ReadNext dequeues the next received datagram into b. If b is smaller than
+    the datagram, the remaining bytes are discarded (SOCK_DGRAM semantics).
+    Returns 0, nil if no datagrams are available.
+
+func (h *Handler) Recv(buf []byte) error
+    Recv parses a UDP frame from buf, validates the ports and length fields,
+    and enqueues the payload into the rx ring buffer. Returns lneto.ErrMismatch
+    if source/destination ports don't match the configured ports.
+
+func (h *Handler) Send(buf []byte) (int, error)
+    Send dequeues the next pending datagram and writes a complete UDP frame
+    (header + payload) into buf. Returns 0, nil if no datagrams are queued.
+
+func (h *Handler) SetPorts(localPort, remotePort uint16) error
+    SetPorts sets the local and remote ports for the connection. Both ports must
+    be non-zero.
+
+func (h *Handler) SizeInput() int
+    SizeInput returns the total size of the receive ring buffer.
+
+func (h *Handler) SizeOutput() int
+    SizeOutput returns the total size of the transmit ring buffer.
+
+func (h *Handler) Write(b []byte) (int, error)
+    Write enqueues a datagram payload for later transmission via Handler.Send.
+    Returns lneto.ErrExhausted if the tx datagram queue or buffer is full,
+    retrying later may succeed. Returns lneto.ErrShortBuffer if the datagram
+    would exceed the configured MTU or the tx buffer size, which is permanent.
+
+type MuxConfig struct {
+	// Configure receive buffer. If not set will use previously set buffer in [MuxHandler.Configure].
+	RxBuf []byte
+	// Configure transmit buffer. If not set will use previously set buffer in [MuxHandler.Configure].
+	TxBuf       []byte
+	RxQueueSize int
+	TxQueueSize int
+}
+    MuxConfig configures receive/transmit buffers and queue sizes for a UDP mux
+    handler.
+
+type MuxHandlerMIMO struct {
+	// Has unexported fields.
+}
+    MuxHandlerMIMO is a multi-input multi-output UDP mux handler. It supports
+    sending and receiving on multiple local UDP ports through shared state.
+
+func (mh *MuxHandlerMIMO) Abort()
+
+func (h *MuxHandlerMIMO) BufferedInput() int
+    BufferedInput returns the number of unread bytes in the receive buffer.
+
+func (mh *MuxHandlerMIMO) BufferedInputNext() uint16
+    BufferedInputNext returns the size of the next datagram to read. A call to
+    Handler.ReadNext will read up to this amount of bytes.
+
+func (h *MuxHandlerMIMO) BufferedOutput() int
+    BufferedUnsent returns the number of written but unsent bytes in the
+    transmit buffer.
+
+func (mh *MuxHandlerMIMO) Close()
+
+func (mh *MuxHandlerMIMO) Configure(cfg MuxConfig) error
+    Configure initializes the handler with the given buffer and queue
+    configuration. Increments the connection ID, invalidating any prior stack
+    registration.
+
+func (mh *MuxHandlerMIMO) ConnectionID() *atomic.Uint32
+    ConnectionID implements lneto.StackNode.
+
+func (mh *MuxHandlerMIMO) Demux(carrierData []byte, frameOffset int) error
+    Recv parses a UDP frame from buf, validates the ports and length fields,
+    and enqueues the payload into the rx ring buffer. Returns lneto.ErrMismatch
+    if source/destination ports don't match the configured ports.
+
+func (mh *MuxHandlerMIMO) Encapsulate(carrierData []byte, ipOffset, frameOffset int) (int, error)
+
+func (mh *MuxHandlerMIMO) FilterAddLocalPort(startPort, nports uint16)
+
+func (mh *MuxHandlerMIMO) FilterLocalPort(lport uint16) (filtered bool)
+
+func (mh *MuxHandlerMIMO) FilterResetLocalPorts()
+
+func (h *MuxHandlerMIMO) FreeInput() int
+    FreeInput returns the number of free bytes in the receive buffer.
+
+func (h *MuxHandlerMIMO) FreeOutput() int
+    FreeOutput returns the number of free bytes in the transmit buffer. This
+    tells the user how many bytes can be written with Write method before write
+    failing.
+
+func (mh *MuxHandlerMIMO) IsOpen() bool
+
+func (mh *MuxHandlerMIMO) LocalPort() uint16
+    LocalPort implements lneto.StackNode but not applicable to mux. Mux is a
+    multi Rx/Tx port abstraction.
+
+func (mh *MuxHandlerMIMO) Protocol() uint64
+    Protocol implements lneto.StackNode.
+
+func (mh *MuxHandlerMIMO) ReadNext(buf []byte) (n int, completeRead bool, lport uint16, raddr netip.AddrPort)
+    ReadNext dequeues the next received datagram into b. If b is smaller than
+    the datagram, the remaining bytes are discarded (SOCK_DGRAM semantics).
+    The port the datagram was destined to and address it was received from are
+    returned. If bytes are discarded completeRead=false.
+
+func (h *MuxHandlerMIMO) SizeInput() int
+    SizeInput returns the total size of the receive ring buffer.
+
+func (h *MuxHandlerMIMO) SizeOutput() int
+    SizeOutput returns the total size of the transmit ring buffer.
+
+func (mh *MuxHandlerMIMO) WriteTo(buf []byte, lport uint16, raddr netip.AddrPort) error
+
+type MuxHandlerSIMO struct {
+	// Has unexported fields.
+}
+    MuxHandlerSIMO is a single-input multiple-output UDP mux handler. It binds
+    to one local UDP port and multiplexes transmit/receive using that port.
+
+func (mh *MuxHandlerSIMO) Abort()
+
+func (h *MuxHandlerSIMO) BufferedInput() int
+    BufferedInput returns the number of unread bytes in the receive buffer.
+
+func (mh *MuxHandlerSIMO) BufferedInputNext() uint16
+    BufferedInputNext returns the size of the next datagram to read. A call to
+    Handler.ReadNext will read up to this amount of bytes.
+
+func (h *MuxHandlerSIMO) BufferedOutput() int
+    BufferedUnsent returns the number of written but unsent bytes in the
+    transmit buffer.
+
+func (mh *MuxHandlerSIMO) Close()
+
+func (ms *MuxHandlerSIMO) Configure(localPort uint16, cfg MuxConfig) (err error)
+    Configure initializes the SIMO handler for a single local source port.
+    The provided localPort becomes the only permitted receive port.
+
+func (mh *MuxHandlerSIMO) ConnectionID() *atomic.Uint32
+    ConnectionID implements lneto.StackNode.
+
+func (mh *MuxHandlerSIMO) Demux(carrierData []byte, frameOffset int) error
+    Recv parses a UDP frame from buf, validates the ports and length fields,
+    and enqueues the payload into the rx ring buffer. Returns lneto.ErrMismatch
+    if source/destination ports don't match the configured ports.
+
+func (mh *MuxHandlerSIMO) Encapsulate(carrierData []byte, ipOffset, frameOffset int) (int, error)
+
+func (mh *MuxHandlerSIMO) FilterAddLocalPort(startPort, nports uint16)
+
+func (mh *MuxHandlerSIMO) FilterLocalPort(lport uint16) (filtered bool)
+
+func (mh *MuxHandlerSIMO) FilterResetLocalPorts()
+
+func (h *MuxHandlerSIMO) FreeInput() int
+    FreeInput returns the number of free bytes in the receive buffer.
+
+func (h *MuxHandlerSIMO) FreeOutput() int
+    FreeOutput returns the number of free bytes in the transmit buffer. This
+    tells the user how many bytes can be written with Write method before write
+    failing.
+
+func (mh *MuxHandlerSIMO) IsOpen() bool
+
+func (ms *MuxHandlerSIMO) LocalPort() uint16
+    LocalPort returns the configured local UDP port for this SIMO handler.
+
+func (mh *MuxHandlerSIMO) Protocol() uint64
+    Protocol implements lneto.StackNode.
+
+func (ms *MuxHandlerSIMO) ReadNext(buf []byte) (n int, completeRead bool, raddr netip.AddrPort)
+    ReadNext returns the next received datagram for this handler's local port.
+    If the datagram is for a different port it is discarded.
+
+func (h *MuxHandlerSIMO) SizeInput() int
+    SizeInput returns the total size of the receive ring buffer.
+
+func (h *MuxHandlerSIMO) SizeOutput() int
+    SizeOutput returns the total size of the transmit ring buffer.
+
+func (ms *MuxHandlerSIMO) WriteTo(buf []byte, raddr netip.AddrPort) error
+    WriteTo queues a UDP payload for transmission from the handler's local port.
+
+type PacketConn struct {
+	// Has unexported fields.
+}
+    PacketConn is the UDP equivalent of net.PacketConn and implements
+    [lnetopacketconn] and lneto.StackNode. It is thread safe.
+
+func (pc *PacketConn) Abort()
+    Abort resets the connection, discarding all buffered data and clearing
+    deadlines.
+
+func (pc *PacketConn) Close() error
+    Close marks the PacketConn as closed. Subsequent WriteTo calls return
+    net.ErrClosed. ReadFrom continues to drain buffered datagrams until
+    exhausted, then returns net.ErrClosed.
+
+func (pc *PacketConn) Configure(cfg PacketConnConfig) error
+    Configure initializes the PacketConn with the given buffer and queue
+    configuration. Must be called before PacketConn.Open. Calling Configure on
+    an active connection aborts it.
+
+func (pc *PacketConn) ConnectionID() *atomic.Uint32
+    ConnectionID implements lneto.StackNode.
+
+func (pc *PacketConn) Demux(carrierData []byte, frameOffset int) error
+    Demux implements lneto.StackNode.
+
+func (pc *PacketConn) Encapsulate(carrierData []byte, offsetToIP, offsetToFrame int) (int, error)
+    Encapsulate implements lneto.StackNode.
+
+func (pc *PacketConn) LocalAddr() netip.AddrPort
+    LocalAddr returns the local address set by PacketConn.Open.
+
+func (pc *PacketConn) LocalPort() uint16
+    LocalPort implements lneto.StackNode.
+
+func (pc *PacketConn) Open(localAddr netip.AddrPort) error
+    Open sets the local address and enables port filtering for incoming
+    datagrams.
+
+func (pc *PacketConn) Protocol() uint64
+    Protocol implements lneto.StackNode.
+
+func (pc *PacketConn) ReadFrom(p []byte) (n int, addr netip.AddrPort, err error)
+    ReadFrom dequeues the next received datagram into p and returns the sender's
+    address. Blocks until a datagram is available or the read deadline is
+    exceeded.
+
+func (pc *PacketConn) SetDeadline(t time.Time) error
+    SetDeadline sets both the read and write deadlines. A zero value disables
+    the deadline.
+
+func (pc *PacketConn) SetReadDeadline(t time.Time) error
+    SetReadDeadline sets the read deadline. A zero value disables the deadline.
+
+func (pc *PacketConn) SetWriteDeadline(t time.Time) error
+    SetWriteDeadline sets the write deadline. A zero value disables the
+    deadline.
+
+func (pc *PacketConn) WriteTo(p []byte, addr netip.AddrPort) (n int, err error)
+    WriteTo enqueues a datagram for transmission to addr. Blocks until buffer
+    space is available or the write deadline is exceeded.
+
+type PacketConnConfig struct {
+	RxBuf       []byte
+	TxBuf       []byte
+	RxQueueSize int
+	TxQueueSize int
+	// RWBackoff sets the backoff policy when data is unavailable on ReadFrom or buffer is full on WriteTo.
+	// If not set a default backoff strategy will be used. See [internal.BackoffConnRW].
+	RWBackoff lneto.BackoffStrategy
+}
+    PacketConnConfig configures a PacketConn with pre-allocated buffers and
+    queue sizes.
+

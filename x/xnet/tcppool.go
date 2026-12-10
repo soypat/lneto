@@ -41,7 +41,7 @@ const (
 
 type TCPPoolConfig struct {
 	// PoolSize is the maximum number of TCP connections lent at once, shared by listeners and dials:
-	// a busy listener makes dials wait up to [StackGoConfig.TCPDialTimeout], then fail with [lneto.ErrExhausted].
+	// a busy listener makes dials wait up to [StackGoConfig.DialTimeout], then fail with [lneto.ErrExhausted].
 	// Established conns never time out: a conn the user never closes holds its slot for good.
 	PoolSize  uint16
 	QueueSize int

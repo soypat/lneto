@@ -19,28 +19,19 @@ const (
 	sockSTREAM = 0x1
 	sockDGRAM  = 0x2
 
-	defaultTCPDialTimeout = 2 * time.Second
+	defaultDialTimeout    = 2 * time.Second
 	defaultTCPDialRetries = 1
-	defaultUDPQueueSize   = 4
 )
-
-// UDPConfig sizes buffers of UDP sockets created by [StackGo].
-// Zero buffer sizes default to the stack MTU, zero QueueSize to a small default.
-type UDPConfig struct {
-	TxBufSize int
-	RxBufSize int
-	QueueSize int
-	// NewBackoff returns the Read/Write backoff of each UDP socket. nil uses the stack backoff.
-	NewBackoff func() lneto.BackoffStrategy
-}
 
 type StackGoConfig struct {
 	// TCPPool lends conns to every TCP listener and dial of [StackGo]. nil makes TCP sockets unsupported.
 	// See [StackAsync.NewTCPPool]. If you need separate pools for different applications consider creating
 	// a [StackGo] for each application with its own specialized [tcp.Pool] implementation or configuration.
-	TCPPool        tcp.Pool
-	UDPConfig      UDPConfig
-	TCPDialTimeout time.Duration
+	TCPPool tcp.Pool
+	// UDPPool lends conns to every UDP socket of [StackGo]. nil makes UDP sockets unsupported. See [StackAsync.NewUDPPool].
+	UDPPool udp.Pool
+	// DialTimeout bounds a TCP dial and waiting for an exhausted pool to lend a conn.
+	DialTimeout    time.Duration
 	TCPDialRetries int
 }
 
@@ -56,25 +47,14 @@ func (s StackBlocking) StackGo(cfg StackGoConfig) StackGo {
 	if cfg.TCPDialRetries <= 0 {
 		cfg.TCPDialRetries = defaultTCPDialRetries
 	}
-	if cfg.TCPDialTimeout <= 0 {
-		cfg.TCPDialTimeout = defaultTCPDialTimeout
+	if cfg.DialTimeout <= 0 {
+		cfg.DialTimeout = defaultDialTimeout
 	}
-	// A datagram never exceeds MTU so one MTU per direction fits any datagram.
-	if cfg.UDPConfig.TxBufSize <= 0 {
-		cfg.UDPConfig.TxBufSize = s.async.MTU()
-	}
-	if cfg.UDPConfig.RxBufSize <= 0 {
-		cfg.UDPConfig.RxBufSize = s.async.MTU()
-	}
-	if cfg.UDPConfig.QueueSize <= 0 {
-		cfg.UDPConfig.QueueSize = defaultUDPQueueSize
-	}
-
 	sg := StackGo{
 		blk:            s,
-		pool:           cfg.TCPPool,
-		udpcfg:         cfg.UDPConfig,
-		tcpDialTimeout: cfg.TCPDialTimeout,
+		tcppool:        cfg.TCPPool,
+		udppool:        cfg.UDPPool,
+		dialTimeout:    cfg.DialTimeout,
 		tcpDialRetries: cfg.TCPDialRetries,
 	}
 	return sg
@@ -82,35 +62,46 @@ func (s StackBlocking) StackGo(cfg StackGoConfig) StackGo {
 
 type StackGo struct {
 	blk            StackBlocking
-	pool           tcp.Pool
-	udpcfg         UDPConfig
-	tcpDialTimeout time.Duration
+	tcppool        tcp.Pool
+	udppool        udp.Pool
+	dialTimeout    time.Duration
 	tcpDialRetries int
 }
 
-func (s StackGo) udpBackoff() lneto.BackoffStrategy {
-	if s.udpcfg.NewBackoff == nil {
-		return s.blk._backoff
-	}
-	return s.udpcfg.NewBackoff()
-}
-
-// getDialTCP lends a conn to dial remote from local, backing off while the pool is exhausted until ctx is done or the dial timeout.
-func (s StackGo) getDialTCP(ctx context.Context, local, remote netip.AddrPort) (*tcp.Conn, any, error) {
-	deadline := s.blk.deadlineTO(s.tcpDialTimeout)
+// retryExhausted calls get while it fails with [lneto.ErrExhausted], backing off until ctx is done or the dial timeout.
+func (s StackGo) retryExhausted(ctx context.Context, get func() error) error {
+	deadline := s.blk.deadlineTO(s.dialTimeout)
 	var backoffs uint
 	for {
-		conn, userData, err := s.pool.GetTCP(local, remote, true)
+		err := get()
 		if !errors.Is(err, lneto.ErrExhausted) {
-			return conn, userData, err
+			return err
 		} else if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, nil, ctxErr
+			return ctxErr
 		} else if s.blk.checkDeadline(deadline) != nil {
-			return nil, nil, err
+			return err
 		}
 		s.blk.backoff(backoffs)
 		backoffs++
 	}
+}
+
+// getDialTCP lends a conn to dial remote from local. See [StackGo.retryExhausted].
+func (s StackGo) getDialTCP(ctx context.Context, local, remote netip.AddrPort) (conn *tcp.Conn, userData any, err error) {
+	err = s.retryExhausted(ctx, func() (err error) {
+		conn, userData, err = s.tcppool.GetTCP(local, remote, true)
+		return err
+	})
+	return conn, userData, err
+}
+
+// getUDP lends a conn for local and remote. See [StackGo.retryExhausted].
+func (s StackGo) getUDP(ctx context.Context, local, remote netip.AddrPort) (conn *udp.Conn, userData any, err error) {
+	err = s.retryExhausted(ctx, func() (err error) {
+		conn, userData, err = s.udppool.GetUDP(local, remote)
+		return err
+	})
+	return conn, userData, err
 }
 
 func (s StackGo) Socket(ctx context.Context, network string, family, sotype int, laddr, raddr net.Addr) (c any, err error) {
@@ -169,61 +160,39 @@ func (s StackGo) SocketNetip(ctx context.Context, network string, family, sotype
 	}
 	switch network {
 	case "udp", "udp4", "udp6":
-		if sotype != sockDGRAM {
+		if sotype != sockDGRAM || s.udppool == nil {
 			return nil, lneto.ErrUnsupported
 		}
 		if !isDial {
-			// LISTEN UDP: no fixed remote → PacketConn.
-			var pc udppktconn
-			err = pc.c.Configure(udp.PacketConnConfig{
-				TxBuf:       make([]byte, s.udpcfg.TxBufSize),
-				RxBuf:       make([]byte, s.udpcfg.RxBufSize),
-				TxQueueSize: s.udpcfg.QueueSize,
-				RxQueueSize: s.udpcfg.QueueSize,
-				RWBackoff:   s.udpBackoff(),
-			})
-			if err != nil {
-				return nil, err
-			}
-			err = pc.c.Open(laddr)
-			if err != nil {
-				return nil, err
-			}
-			pc.laddr = net.UDPAddr{IP: laddr.Addr().AsSlice(), Port: int(laddr.Port())}
+			raddr = netip.AddrPort{} // LISTEN UDP: unconnected, receives from any peer.
+		}
+		conn, userData, err := s.getUDP(ctx, laddr, raddr)
+		if err != nil {
+			return nil, err
+		}
+		if isDial {
+			err = s.blk.async.DialUDP(conn, laddr.Port(), raddr)
+		} else if err = conn.Open(laddr, raddr); err == nil {
 			if isV6 {
-				err = s.blk.async.RegisterListenerUDP6(&pc.c)
+				err = s.blk.async.RegisterListenerUDP6(conn)
 			} else {
-				err = s.blk.async.RegisterListenerUDP(&pc.c)
+				err = s.blk.async.RegisterListenerUDP(conn)
 			}
-			if err != nil {
-				return nil, err
-			}
-			return &pc, nil
 		}
-		var conn udp.Conn
-		err = conn.Configure(udp.ConnConfig{
-			TxBuf:       make([]byte, s.udpcfg.TxBufSize),
-			RxBuf:       make([]byte, s.udpcfg.RxBufSize),
-			TxQueueSize: s.udpcfg.QueueSize,
-			RxQueueSize: s.udpcfg.QueueSize,
-			RWBackoff:   s.udpBackoff(),
-			MTU:         uint16(s.blk.async.MTU()),
-		})
 		if err != nil {
+			conn.Abort()
+			s.udppool.PutUDP(conn)
 			return nil, err
 		}
-		err = s.blk.async.DialUDP(&conn, laddr.Port(), raddr)
-		if err != nil {
-			return nil, err
-		}
-		uc := udpconn{
-			Conn:      &conn,
-			localAddr: net.UDPAddrFromAddrPort(laddr),
-			raddr:     net.UDPAddrFromAddrPort(raddr),
+		// Take handle before PutUDP: pool lends conn again once user closed it and its datagrams were sent.
+		uc := udpconn{ConnHandle: conn.HandleWith(userData), laddr: net.UDPAddrFromAddrPort(laddr)}
+		s.udppool.PutUDP(conn)
+		if isDial {
+			uc.raddr = net.UDPAddrFromAddrPort(raddr)
 		}
 		return uc, nil
 	case "tcp", "tcp4", "tcp6":
-		if sotype != sockSTREAM || s.pool == nil {
+		if sotype != sockSTREAM || s.tcppool == nil {
 			return nil, lneto.ErrUnsupported
 		}
 
@@ -233,11 +202,11 @@ func (s StackGo) SocketNetip(ctx context.Context, network string, family, sotype
 			if err != nil {
 				return nil, err
 			}
-			err = s.blk.StackRetrying().DoDialTCP(ctx, conn, laddr.Port(), raddr, s.tcpDialTimeout, s.tcpDialRetries)
+			err = s.blk.StackRetrying().DoDialTCP(ctx, conn, laddr.Port(), raddr, s.dialTimeout, s.tcpDialRetries)
 			// Take handle before PutTCP: once returned, pool may lend conn to another dial.
 			handle := conn.HandleWith(userData)
 			// Return conn on success and failure: pool lends it again once user closed it and it ended.
-			s.pool.PutTCP(conn)
+			s.tcppool.PutTCP(conn)
 			if err != nil {
 				return nil, err // DoDialTCP aborted conn: recyclable right away.
 			}
@@ -248,7 +217,7 @@ func (s StackGo) SocketNetip(ctx context.Context, network string, family, sotype
 			var l tcplistener
 			l.localAddr = net.TCPAddrFromAddrPort(laddr)
 			l.sleep = s.blk._backoff
-			err = l.l.Reset(laddr.Port(), s.pool, s.blk.async.ListenerISS())
+			err = l.l.Reset(laddr.Port(), s.tcppool, s.blk.async.ListenerISS())
 			if err != nil {
 				return nil, err
 			}
@@ -266,16 +235,31 @@ func (s StackGo) SocketNetip(ctx context.Context, network string, family, sotype
 	return nil, lneto.ErrUnsupported
 }
 
-// udppktconn implements [net.PacketConn] for [udp.PacketConn].
-type udppktconn struct {
-	c     udp.PacketConn
-	laddr net.UDPAddr
+// udpconn adapts a [udp.ConnHandle] to [net.Conn] and [net.PacketConn]. raddr is nil if unconnected.
+type udpconn struct {
+	udp.ConnHandle
+	laddr *net.UDPAddr
+	raddr *net.UDPAddr
 }
 
-var _ net.PacketConn = (*udppktconn)(nil)
+var (
+	_ net.Conn       = udpconn{}
+	_ net.PacketConn = udpconn{}
+)
 
-func (u *udppktconn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
-	n, ap, err := u.c.ReadFrom(p)
+func (c udpconn) LnetoConn() udp.ConnHandle { return c.ConnHandle }
+
+func (c udpconn) LocalAddr() net.Addr { return c.laddr }
+
+func (c udpconn) RemoteAddr() net.Addr {
+	if c.raddr == nil {
+		return nil // Avoid non-nil interface holding nil pointer.
+	}
+	return c.raddr
+}
+
+func (c udpconn) ReadFrom(p []byte) (int, net.Addr, error) {
+	n, ap, err := c.ConnHandle.ReadFrom(p)
 	if err != nil {
 		return n, nil, err
 	}
@@ -283,30 +267,19 @@ func (u *udppktconn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
 	return n, net.UDPAddrFromAddrPort(ap), nil
 }
 
-func (u *udppktconn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
+// WriteTo sends to addr. Fails with [lneto.ErrMismatch] if conn was dialed to another address.
+func (c udpconn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	uaddr, ok := addr.(*net.UDPAddr)
-	ip, ok2 := netip.AddrFromSlice(uaddr.IP)
-	if !ok || !ok2 || uaddr.Port <= 0 || uaddr.Port > math.MaxUint16 {
+	if !ok || uaddr == nil || uaddr.Port <= 0 || uaddr.Port > math.MaxUint16 {
 		return 0, lneto.ErrInvalidAddr
 	}
-	ap := netip.AddrPortFrom(ip, uint16(uaddr.Port))
-	return u.c.WriteTo(p, ap)
+	ip, ok := netip.AddrFromSlice(uaddr.IP)
+	if !ok {
+		return 0, lneto.ErrInvalidAddr
+	}
+	// net.IP holds IPv4 in 16 byte form: unmap so it is sent over IPv4.
+	return c.ConnHandle.WriteTo(p, netip.AddrPortFrom(ip.Unmap(), uint16(uaddr.Port)))
 }
-
-func (u *udppktconn) Close() error { return u.c.Close() }
-
-func (u *udppktconn) LocalAddr() net.Addr { return &u.laddr }
-
-func (u *udppktconn) SetDeadline(t time.Time) error      { return u.c.SetDeadline(t) }
-func (u *udppktconn) SetReadDeadline(t time.Time) error  { return u.c.SetReadDeadline(t) }
-func (u *udppktconn) SetWriteDeadline(t time.Time) error { return u.c.SetWriteDeadline(t) }
-func (u *udppktconn) LnetoPacketConn() *udp.PacketConn   { return &u.c }
-
-func (u *udppktconn) Read(b []byte) (int, error) { n, _, err := u.ReadFrom(b); return n, err }
-func (u *udppktconn) Write(b []byte) (int, error) {
-	return 0, errors.New("udp: Write requires WriteTo on a packet conn")
-}
-func (u *udppktconn) RemoteAddr() net.Addr { return nil }
 
 // tcplistener adapts [tcp.Listener] to [net.Listener].
 type tcplistener struct {
@@ -378,27 +351,6 @@ func (c tcpconn) LocalAddr() net.Addr {
 
 func (c tcpconn) RemoteAddr() net.Addr {
 	return net.TCPAddrFromAddrPort(c.ConnHandle.RemoteAddrPort())
-}
-
-type udpconn struct {
-	*udp.Conn
-	localAddr net.Addr
-	raddr     net.Addr
-}
-
-var _ net.Conn = udpconn{}
-
-func (c udpconn) LocalAddr() net.Addr  { return c.localAddr }
-func (c udpconn) RemoteAddr() net.Addr { return c.raddr }
-func (c udpconn) LnetoConn() *udp.Conn { return c.Conn }
-
-func (c udpconn) ReadFrom(b []byte) (int, net.Addr, error) {
-	n, err := c.Conn.Read(b)
-	return n, c.raddr, err
-}
-
-func (c udpconn) WriteTo(b []byte, _ net.Addr) (int, error) {
-	return c.Conn.Write(b) // connected UDP: always writes to dialed remote
 }
 
 // parseNetAddr converts a [net.Addr] to a [netip.AddrPort]. A nil or empty IP

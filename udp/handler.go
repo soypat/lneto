@@ -1,95 +1,205 @@
 package udp
 
 import (
+	"errors"
 	"net"
+	"net/netip"
 	"sync/atomic"
 
 	"github.com/soypat/lneto"
 	"github.com/soypat/lneto/internal"
 )
 
-// Handler implements the stateless UDP frame processing logic. It manages
-// rx/tx ring buffers and datagram queues without locking or deadlines.
-// [Conn] wraps Handler to provide a goroutine-safe socket API.
-type Handler struct {
-	connid   atomic.Uint32
-	rxRing   internal.Ring
-	rxDgrams []struct {
-		length uint16
-	}
-
-	txRing   internal.Ring
-	txDgrams []struct {
-		length uint16
-	}
-	closeCalled bool
-	lport       uint16
-	rport       uint16
-	mtu         uint16
-	// maxPayload is the largest datagram payload that fits in mtu after IP and UDP headers.
-	// Conservatively assumes IPv6 until [Conn.Open] sets the IP family.
-	maxPayload uint16
-
-	// RESETTABLE STATE MUST BE ZEROED IN [Handler.Abort]
-}
+var _ lneto.StackNode = (*Handler)(nil)
 
 const (
 	sizeIPv4Header = 20
 	sizeIPv6Header = 40
 )
 
-// Configure initializes the handler with the given buffer and queue configuration.
-// Increments the connection ID, invalidating any prior stack registration.
-func (h *Handler) Configure(cfg ConnConfig) error {
-	if len(cfg.RxBuf) < sizeHeader || len(cfg.TxBuf) < sizeHeader ||
-		cfg.RxQueueSize <= 0 || cfg.TxQueueSize <= 0 || int(cfg.MTU) <= sizeIPv6Header+sizeHeader {
+var errStillOpen = errors.New("close udp conn before opening")
+
+// Config configures a [Handler] or [Conn] with pre-allocated buffers and queue sizes.
+type Config struct {
+	// RxBuf is the buffer for incoming datagram payloads.
+	RxBuf []byte
+	// TxBuf is the buffer for outgoing datagram payloads.
+	TxBuf []byte
+	// RxQueueSize is the maximum number of incoming datagrams queued.
+	RxQueueSize int
+	// TxQueueSize is the maximum number of outgoing datagrams queued.
+	TxQueueSize int
+	// MTU bounds datagram payloads to MTU minus IP (20 or 40 by peer family) and UDP headers.
+	// Must be greater than 48 to fit IPv6 and UDP headers and 1 byte of data.
+	MTU uint16
+	// RWBackoff is the backoff of [Conn] blocking calls. Required by [Conn], ignored by [Handler].
+	RWBackoff lneto.BackoffStrategy
+}
+
+// addrPort is a pointer-free IP address and port. alen is 0 when address is unset.
+type addrPort struct {
+	addr [16]byte
+	port uint16
+	alen uint8
+}
+
+func addrPortFrom(ap netip.AddrPort) (a addrPort) {
+	addr := ap.Addr()
+	if addr.Is4() {
+		a4 := addr.As4()
+		copy(a.addr[:], a4[:])
+		a.alen = 4
+	} else if addr.Is6() {
+		a.addr = addr.As16()
+		a.alen = 16
+	}
+	a.port = ap.Port()
+	return a
+}
+
+func (a *addrPort) ip() []byte { return a.addr[:a.alen] }
+
+func (a *addrPort) netip() netip.AddrPort {
+	var addr netip.Addr
+	switch a.alen {
+	case 4:
+		addr = netip.AddrFrom4([4]byte(a.addr[:4]))
+	case 16:
+		addr = netip.AddrFrom16(a.addr)
+	}
+	return netip.AddrPortFrom(addr, a.port)
+}
+
+// isGroup reports whether a is a multicast or IPv4 limited broadcast address, which replies do not come from.
+func (a *addrPort) isGroup() bool {
+	return internal.IsMulticastIPAddr(a.ip()) || a.alen == 4 && [4]byte(a.addr[:4]) == [4]byte{255, 255, 255, 255}
+}
+
+// dgram is the metadata of a datagram whose payload is held in a ring.
+type dgram struct {
+	length uint16
+	lport  uint16
+	peer   addrPort // rx: source. tx: destination.
+}
+
+// Handler implements UDP datagram queueing for one or more local ports without locking or deadlines.
+// Connected handlers filter received datagrams by remote address. [Conn] wraps Handler to provide a goroutine-safe socket API.
+type Handler struct {
+	// connid is the [lneto.StackNode] connection ID and [ConnHandle] generation. Changes on Configure, Open and Abort.
+	connid atomic.Uint32
+	// lports are local port ranges data is received on and may be sent from. Empty when not open.
+	lports []struct{ start, n uint16 }
+	// remote is the connected peer. Unset (alen==0) on unconnected handlers.
+	remote addrPort
+	rxRing internal.Ring
+	rx     []dgram
+	txRing internal.Ring
+	tx     []dgram
+	mtu    uint16
+	closed bool
+}
+
+// Configure sets buffers and queue sizes and aborts the handler.
+func (h *Handler) Configure(cfg Config) error {
+	if len(cfg.RxBuf) == 0 || len(cfg.TxBuf) == 0 || cfg.RxQueueSize <= 0 || cfg.TxQueueSize <= 0 ||
+		int(cfg.MTU) <= sizeIPv6Header+sizeHeader {
 		return lneto.ErrInvalidConfig
 	}
+	h.Abort()
 	h.mtu = cfg.MTU
-	h.setMaxPayload(sizeIPv6Header)
-	h.connid.Add(1)
 	h.rxRing = internal.Ring{Buf: cfg.RxBuf}
 	h.txRing = internal.Ring{Buf: cfg.TxBuf}
-	internal.SliceReuse(&h.rxDgrams, cfg.RxQueueSize)
-	internal.SliceReuse(&h.txDgrams, cfg.TxQueueSize)
-	h.closeCalled = false
-	h.lport = 0
-	h.rport = 0
+	internal.SliceReuse(&h.rx, cfg.RxQueueSize)
+	internal.SliceReuse(&h.tx, cfg.TxQueueSize)
+	h.rx = h.rx[:0:cfg.RxQueueSize] // Capacity bounds queue.
+	h.tx = h.tx[:0:cfg.TxQueueSize]
 	return nil
 }
 
-// SetPorts sets the local and remote ports for the connection.
-// Both ports must be non-zero.
-func (h *Handler) SetPorts(localPort, remotePort uint16) error {
-	if localPort == 0 {
+// Open opens handler on lport. A valid remote connects it: only datagrams from remote are received and [Handler.Write] sends to it.
+func (h *Handler) Open(lport uint16, remote netip.AddrPort) error {
+	if h.IsOpen() {
+		return errStillOpen
+	} else if h.mtu == 0 {
+		return lneto.ErrInvalidConfig
+	} else if lport == 0 {
 		return lneto.ErrZeroSource
-	} else if remotePort == 0 {
+	} else if remote.IsValid() && remote.Port() == 0 {
 		return lneto.ErrZeroDestination
 	}
-	h.lport = localPort
-	h.rport = remotePort
+	h.Abort()
+	h.lports = append(h.lports, struct{ start, n uint16 }{start: lport, n: 1})
+	h.remote = addrPortFrom(remote)
 	return nil
 }
 
-// LocalPort returns the local port set by [Handler.SetPorts].
-func (h *Handler) LocalPort() uint16 {
-	return h.lport
+// AddLocalPorts adds ports [start, start+n) to an open unconnected handler, after which [Handler.LocalPort] returns 0.
+func (h *Handler) AddLocalPorts(start, n uint16) error {
+	if !h.IsOpen() {
+		return net.ErrClosed
+	} else if h.remote.alen != 0 || start == 0 || n == 0 || int(start)+int(n) > 1<<16 {
+		return lneto.ErrInvalidConfig
+	}
+	h.lports = append(h.lports, struct{ start, n uint16 }{start: start, n: n})
+	return nil
 }
 
-// Recv parses a UDP frame from buf, validates the ports and length fields,
-// and enqueues the payload into the rx ring buffer. Returns [lneto.ErrMismatch]
-// if source/destination ports don't match the configured ports.
-func (h *Handler) Recv(buf []byte) error {
-	if h.closeCalled {
+// LocalPort returns the local port of a handler open on a single port, else 0.
+func (h *Handler) LocalPort() uint16 {
+	if len(h.lports) == 1 && h.lports[0].n == 1 {
+		return h.lports[0].start
+	}
+	return 0
+}
+
+func (h *Handler) isLocalPort(port uint16) bool {
+	for _, r := range h.lports {
+		if port >= r.start && int(port) < int(r.start)+int(r.n) {
+			return true
+		}
+	}
+	return false
+}
+
+// RemoteAddrPort returns the connected remote, or zero value if unconnected.
+func (h *Handler) RemoteAddrPort() netip.AddrPort {
+	if h.remote.alen == 0 {
+		return netip.AddrPort{}
+	}
+	return h.remote.netip()
+}
+
+// Protocol implements [lneto.StackNode].
+func (h *Handler) Protocol() uint64 { return uint64(lneto.IPProtoUDP) }
+
+// ConnectionID implements [lneto.StackNode].
+func (h *Handler) ConnectionID() *atomic.Uint32 { return &h.connid }
+
+// Demux implements [lneto.StackNode]. Queues the payload of a UDP frame at carrierData[frameOffset:].
+// carrierData starts with the IP header if frameOffset is non-zero; its source is the datagram's sender.
+// Returns [lneto.ErrMismatch] if datagram is not for a local port or not from the connected remote.
+func (h *Handler) Demux(carrierData []byte, frameOffset int) error {
+	if !h.IsOpen() {
+		if h.closed && len(h.tx) > 0 {
+			return lneto.ErrPacketDrop // Keep node registered to flush tx.
+		}
 		return net.ErrClosed
 	}
-	ufrm, err := NewFrame(buf)
+	ufrm, err := NewFrame(carrierData[frameOffset:])
 	if err != nil {
 		return err
-	} else if ufrm.DestinationPort() != h.lport || ufrm.SourcePort() != h.rport {
+	}
+	lport := ufrm.DestinationPort()
+	if !h.isLocalPort(lport) {
 		return lneto.ErrMismatch
 	}
-	// Header size validation.
+	peer := addrPort{port: ufrm.SourcePort()}
+	if src := ipSource(carrierData, frameOffset); src != nil {
+		peer.alen = uint8(copy(peer.addr[:], src))
+	}
+	if h.remote.alen != 0 && !h.isFromRemote(&peer) {
+		return lneto.ErrMismatch
+	}
 	// No CRC validation at this level.
 	ul := ufrm.Length()
 	if ul < sizeHeader {
@@ -97,158 +207,195 @@ func (h *Handler) Recv(buf []byte) error {
 	} else if int(ul) > len(ufrm.RawData()) {
 		return lneto.ErrTruncatedFrame
 	}
-
-	free := cap(h.rxDgrams) - len(h.rxDgrams)
-	if free == 0 {
+	payload := ufrm.Payload()
+	if len(h.rx) == cap(h.rx) || h.rxRing.Free() < len(payload) {
 		return lneto.ErrExhausted
 	}
-	payload := ufrm.Payload()
-	_, err = h.rxRing.Write(payload)
-	if err != nil {
-		return err
+	if len(payload) > 0 {
+		h.rxRing.Write(payload)
 	}
-	dgram := internal.SliceReclaim(&h.rxDgrams)
-	dgram.length = uint16(len(payload))
+	*internal.SliceReclaim(&h.rx) = dgram{length: uint16(len(payload)), lport: lport, peer: peer}
 	return nil
 }
 
-// Send dequeues the next pending datagram and writes a complete UDP frame
-// (header + payload) into buf. Returns 0, nil if no datagrams are queued.
-func (h *Handler) Send(buf []byte) (int, error) {
-	if h.closeCalled {
-		return 0, net.ErrClosed
-	} else if len(h.txDgrams) == 0 {
+// isFromRemote reports whether peer is the connected remote. Source address is not checked if unknown or remote is a group address.
+func (h *Handler) isFromRemote(peer *addrPort) bool {
+	if peer.port != h.remote.port {
+		return false
+	} else if peer.alen == 0 || h.remote.isGroup() {
+		return true
+	}
+	return peer.alen == h.remote.alen && peer.addr == h.remote.addr
+}
+
+// ipSource returns the source address of the IP header at carrierData[0:frameOffset], or nil if there is none.
+func ipSource(carrierData []byte, frameOffset int) []byte {
+	if frameOffset < sizeIPv4Header {
+		return nil
+	}
+	switch carrierData[0] >> 4 {
+	case 4:
+		return carrierData[12:16]
+	case 6:
+		if frameOffset >= sizeIPv6Header {
+			return carrierData[8:24]
+		}
+	}
+	return nil
+}
+
+// Encapsulate implements [lneto.StackNode]. Writes next queued datagram as a UDP frame at carrierData[offsetToFrame:]
+// and its destination address to the IP header at carrierData[offsetToIP:] if offsetToIP>=0.
+// A datagram that does not fit the carrier is dropped with [lneto.ErrShortBuffer].
+// Returns [net.ErrClosed] once a closed handler sent all queued datagrams.
+func (h *Handler) Encapsulate(carrierData []byte, offsetToIP, offsetToFrame int) (int, error) {
+	if len(h.tx) == 0 {
+		if !h.IsOpen() {
+			return 0, net.ErrClosed
+		}
 		return 0, nil
 	}
+	buf := carrierData[offsetToFrame:]
 	ufrm, err := NewFrame(buf)
 	if err != nil {
 		return 0, err
 	}
-	avail := len(buf) - 8
-	if avail < int(h.txDgrams[0].length) {
+	dg := internal.SliceDequeueFront(&h.tx)
+	dlen := int(dg.length)
+	if len(buf)-sizeHeader < dlen {
+		h.txRing.ReadDiscard(dlen)
 		return 0, lneto.ErrShortBuffer
 	}
-	dgram := internal.SliceDequeueFront(&h.txDgrams)
-	n, err := h.txRing.Read(buf[8 : 8+dgram.length])
-	if err != nil || n != int(dgram.length) {
-		panic("udp send handler failure")
+	if dlen > 0 {
+		n, err := h.txRing.Read(buf[sizeHeader : sizeHeader+dlen])
+		if err != nil || n != dlen {
+			panic("udp encapsulate tx ring read")
+		}
 	}
-	ufrm.SetSourcePort(h.lport)
-	ufrm.SetDestinationPort(h.rport)
-	ufrm.SetLength(8 + dgram.length)
-	return int(8 + dgram.length), nil
+	ufrm.SetSourcePort(dg.lport)
+	ufrm.SetDestinationPort(dg.peer.port)
+	ufrm.SetLength(uint16(sizeHeader + dlen))
+	if offsetToIP >= 0 && dg.peer.alen != 0 {
+		err = internal.SetIPAddrs(carrierData[offsetToIP:], 0, nil, dg.peer.ip())
+		if err != nil {
+			return 0, err // IP family mismatch: datagram dropped.
+		}
+	}
+	return sizeHeader + dlen, nil
 }
 
-// Write enqueues a datagram payload for later transmission via [Handler.Send].
-// Returns [lneto.ErrExhausted] if the tx datagram queue or buffer is full, retrying later may succeed.
-// Returns [lneto.ErrShortBuffer] if the datagram would exceed the configured MTU or the tx buffer size, which is permanent.
+// Write queues datagram b to the connected remote. See [Handler.WriteTo] for errors.
 func (h *Handler) Write(b []byte) (int, error) {
-	if len(b) > int(h.maxPayload) || len(b) > h.txRing.Size() {
-		return 0, lneto.ErrShortBuffer
+	if !h.IsOpen() {
+		return 0, net.ErrClosed
+	} else if h.remote.alen == 0 {
+		return 0, lneto.ErrZeroDestination
 	}
-	free := cap(h.txDgrams) - len(h.txDgrams)
-	if free == 0 || h.txRing.Free() < len(b) {
+	return h.write(b, h.lports[0].start, &h.remote)
+}
+
+// WriteTo queues datagram b from lport to raddr. Errors:
+//   - [lneto.ErrExhausted]: datagram queue or buffer full, retrying later may succeed.
+//   - [lneto.ErrShortBuffer]: b exceeds MTU or buffer size; permanent.
+//   - [lneto.ErrInvalidAddr]: lport not open; [lneto.ErrZeroDestination]: raddr invalid.
+//   - [lneto.ErrMismatch]: raddr is not the remote of a connected handler.
+func (h *Handler) WriteTo(b []byte, lport uint16, raddr netip.AddrPort) (int, error) {
+	if !h.IsOpen() {
+		return 0, net.ErrClosed
+	} else if !raddr.IsValid() || raddr.Port() == 0 {
+		return 0, lneto.ErrZeroDestination
+	} else if !h.isLocalPort(lport) {
+		return 0, lneto.ErrInvalidAddr
+	}
+	peer := addrPortFrom(raddr)
+	if h.remote.alen != 0 && peer != h.remote {
+		return 0, lneto.ErrMismatch
+	}
+	return h.write(b, lport, &peer)
+}
+
+func (h *Handler) write(b []byte, lport uint16, peer *addrPort) (int, error) {
+	ipHdr := sizeIPv6Header
+	if peer.alen == 4 {
+		ipHdr = sizeIPv4Header
+	}
+	if len(b) > int(h.mtu)-ipHdr-sizeHeader || len(b) > h.txRing.Size() {
+		return 0, lneto.ErrShortBuffer
+	} else if len(h.tx) == cap(h.tx) || h.txRing.Free() < len(b) {
 		return 0, lneto.ErrExhausted
 	}
-	_, err := h.txRing.Write(b)
-	if err != nil {
-		return 0, err
+	if len(b) > 0 {
+		h.txRing.Write(b)
 	}
-	dgram := internal.SliceReclaim(&h.txDgrams)
-	dgram.length = uint16(len(b))
+	*internal.SliceReclaim(&h.tx) = dgram{length: uint16(len(b)), lport: lport, peer: *peer}
 	return len(b), nil
 }
 
-// setMaxPayload sets the payload limit for datagrams carried by an IP header of ipHdrLen bytes.
-// Configure guarantees mtu fits an IPv6 and UDP header so the subtraction does not underflow.
-func (h *Handler) setMaxPayload(ipHdrLen int) {
-	h.maxPayload = uint16(int(h.mtu) - ipHdrLen - sizeHeader)
-}
-
-// ReadNext dequeues the next received datagram into b. If b is smaller than the
-// datagram, the remaining bytes are discarded (SOCK_DGRAM semantics).
-// Returns 0, nil if no datagrams are available.
-func (h *Handler) ReadNext(b []byte) (int, error) {
-	if len(h.rxDgrams) == 0 {
-		return 0, nil
-	}
-	// SOCK_DGRAM semantics. Read up to len(b) bytes and discard unread portion of datagram.
-	dgram := internal.SliceDequeueFront(&h.rxDgrams)
-	n, err := h.rxRing.Read(b[:min(len(b), int(dgram.length))])
-	if err != nil {
-		panic("udp readnext rx ring failure")
-	}
-	discard := int(dgram.length) - len(b)
-	if discard > 0 {
-		discarded, _ := h.rxRing.ReadDiscard(discard)
-		if discarded != discard {
-			panic("udp readnext discard failure")
+// ReadNext dequeues next datagram into b discarding what does not fit (SOCK_DGRAM), returning
+// the local port it was received on and its sender. Returns [lneto.ErrExhausted] if none is queued
+// and [net.ErrClosed] if none is queued and none can arrive. Use [Handler.BufferedInputNext] to detect truncation.
+func (h *Handler) ReadNext(b []byte) (n int, lport uint16, raddr netip.AddrPort, err error) {
+	if len(h.rx) == 0 {
+		if !h.IsOpen() {
+			return 0, 0, raddr, net.ErrClosed
 		}
+		return 0, 0, raddr, lneto.ErrExhausted
 	}
-	return n, nil
+	dg := internal.SliceDequeueFront(&h.rx)
+	dlen := int(dg.length)
+	n, _ = h.rxRing.Read(b[:min(len(b), dlen)])
+	if n < dlen {
+		h.rxRing.ReadDiscard(dlen - n)
+	}
+	return n, dg.lport, dg.peer.netip(), nil
 }
 
-// IsOpen returns true if the handler can send/receive data.
-func (h *Handler) IsOpen() bool {
-	return !h.closeCalled && h.lport > 0
-}
-
-// Close closes the connection. Calls to [Handler.Send] and [Handler.Recv] will
-// return [net.ErrClosed] after Close is called.
-func (h *Handler) Close() {
-	h.closeCalled = true
-}
-
-// Abort resets the handler, discarding all buffered data and incrementing the
-// connection ID. Buffers are retained for reuse.
-func (h *Handler) Abort() {
-	h.connid.Add(1)
-	h.rxDgrams = h.rxDgrams[:0]
-	h.txDgrams = h.txDgrams[:0]
-	h.closeCalled = false
-	h.lport = 0
-	h.rport = 0
-	h.setMaxPayload(sizeIPv6Header)
-	h.txRing.Reset()
-	h.rxRing.Reset()
-}
-
-// BufferedInputNext returns the size of the next datagram to read. A call
-// to [Handler.ReadNext] will read up to this amount of bytes.
+// BufferedInputNext returns the size of the next datagram to read.
 func (h *Handler) BufferedInputNext() int {
-	if len(h.rxDgrams) == 0 {
+	if len(h.rx) == 0 {
 		return 0
 	}
-	return int(h.rxDgrams[0].length)
+	return int(h.rx[0].length)
 }
 
-// BufferedInput returns the number of unread bytes in the receive buffer.
-func (h *Handler) BufferedInput() int {
-	return h.rxRing.Buffered()
+// IsOpen reports whether handler is open and not closed.
+func (h *Handler) IsOpen() bool { return len(h.lports) > 0 && !h.closed }
+
+// IsRecyclable reports whether handler was aborted, or closed and done transmitting.
+// Unread received datagrams do not prevent recycling.
+func (h *Handler) IsRecyclable() bool {
+	return len(h.lports) == 0 || h.closed && len(h.tx) == 0
 }
 
-// BufferedUnsent returns the number of written but unsent bytes in the transmit buffer.
-func (h *Handler) BufferedOutput() int {
-	return h.txRing.Buffered()
+// Close stops writes and reception. Queued datagrams are still sent and received ones may still be read.
+func (h *Handler) Close() { h.closed = true }
+
+// Abort discards all state and changes connection ID. Buffers are kept for reuse.
+func (h *Handler) Abort() {
+	h.connid.Add(1)
+	h.lports = h.lports[:0]
+	h.remote = addrPort{}
+	h.rx = h.rx[:0]
+	h.tx = h.tx[:0]
+	h.rxRing.Reset()
+	h.txRing.Reset()
+	h.closed = false
 }
 
-// SizeInput returns the total size of the receive ring buffer.
-func (h *Handler) SizeInput() int {
-	return h.rxRing.Size()
-}
+// BufferedInput returns the number of unread payload bytes.
+func (h *Handler) BufferedInput() int { return h.rxRing.Buffered() }
 
-// SizeOutput returns the total size of the transmit ring buffer.
-func (h *Handler) SizeOutput() int {
-	return h.txRing.Size()
-}
+// BufferedOutput returns the number of queued unsent payload bytes.
+func (h *Handler) BufferedOutput() int { return h.txRing.Buffered() }
+
+// SizeInput returns the size of the receive buffer.
+func (h *Handler) SizeInput() int { return h.rxRing.Size() }
+
+// SizeOutput returns the size of the transmit buffer.
+func (h *Handler) SizeOutput() int { return h.txRing.Size() }
 
 // FreeOutput returns the number of free bytes in the transmit buffer.
-// This tells the user how many bytes can be written with Write method before write failing.
-func (h *Handler) FreeOutput() int {
-	return h.txRing.Free()
-}
+func (h *Handler) FreeOutput() int { return h.txRing.Free() }
 
 // FreeInput returns the number of free bytes in the receive buffer.
-func (h *Handler) FreeInput() int {
-	return h.rxRing.Free()
-}
+func (h *Handler) FreeInput() int { return h.rxRing.Free() }

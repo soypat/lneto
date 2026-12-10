@@ -552,7 +552,7 @@ func (s *StackAsync) DialUDP4(conn *udp.Conn, localPort uint16, raddr [4]byte, r
 	if err != nil {
 		return err
 	}
-	err = conn.Open(localPort, netip.AddrPortFrom(netip.AddrFrom4(raddr), rport))
+	err = conn.Open(netip.AddrPortFrom(netip.AddrFrom4(s.ip4.Addr4()), localPort), netip.AddrPortFrom(netip.AddrFrom4(raddr), rport))
 	if err != nil {
 		return err
 	}
@@ -661,10 +661,11 @@ func (s *StackAsync) RegisterUDP4(node lneto.StackNode, remoteAddr [4]byte, remo
 	return s.udps.RegisterMACFiltered(&s.userUDPs[idx], nil)
 }
 
-func (s *StackAsync) RegisterListenerUDP(pktconn *udp.PacketConn) (err error) {
+// RegisterListenerUDP registers an open unconnected UDP conn so it receives inbound IPv4 datagrams on its local port.
+func (s *StackAsync) RegisterListenerUDP(conn *udp.Conn) (err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.udps.RegisterMACFiltered(pktconn, nil)
+	return s.udps.RegisterMACFiltered(conn, nil)
 }
 
 func (s *StackAsync) RegisterListenerTCP6(listener *tcp.Listener) (err error) {
@@ -676,13 +677,14 @@ func (s *StackAsync) RegisterListenerTCP6(listener *tcp.Listener) (err error) {
 	return s.stack6.RegisterListenerTCP6(listener)
 }
 
-func (s *StackAsync) RegisterListenerUDP6(pktconn *udp.PacketConn) (err error) {
+// RegisterListenerUDP6 registers an open unconnected UDP conn so it receives inbound IPv6 datagrams on its local port.
+func (s *StackAsync) RegisterListenerUDP6(conn *udp.Conn) (err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.ipv6enabled {
 		return lneto.ErrUnsupported
 	}
-	return s.stack6.RegisterListenerUDP6(pktconn)
+	return s.stack6.RegisterListenerUDP6(conn)
 }
 
 var (

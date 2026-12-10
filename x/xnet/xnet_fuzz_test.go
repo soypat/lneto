@@ -332,7 +332,7 @@ func testStackSeeded(t *testing.T, seed1, seed2 int64) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = udp1.Configure(udp.ConnConfig{
+	err = udp1.Configure(udp.Config{
 		RxBuf:       make([]byte, bufsize),
 		TxBuf:       make([]byte, bufsize),
 		RxQueueSize: int(1 + uint16(seed1>>32)%10),
@@ -343,7 +343,7 @@ func testStackSeeded(t *testing.T, seed1, seed2 int64) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = udp2.Configure(udp.ConnConfig{
+	err = udp2.Configure(udp.Config{
 		RxBuf:       make([]byte, bufsize),
 		TxBuf:       make([]byte, bufsize),
 		RxQueueSize: int(1 + uint16(seed2>>32)%10),
