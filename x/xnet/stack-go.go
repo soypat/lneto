@@ -36,13 +36,15 @@ type UDPConfig struct {
 
 type StackGoConfig struct {
 	// TCPPool lends conns to every TCP listener and dial of [StackGo]. nil makes TCP sockets unsupported.
-	// See [StackAsync.NewTCPPool].
+	// See [StackAsync.NewTCPPool]. If you need separate pools for different applications consider creating
+	// a [StackGo] for each application with its own specialized [tcp.Pool] implementation or configuration.
 	TCPPool        tcp.Pool
 	UDPConfig      UDPConfig
 	TCPDialTimeout time.Duration
 	TCPDialRetries int
 }
 
+// StackGo returns a [StackGo] based on the receiver's backend with own TCP pool.
 func (s *StackAsync) StackGo(stackProtoBackoff lneto.BackoffStrategy, cfg StackGoConfig) StackGo {
 	if stackProtoBackoff == nil {
 		panic("nil backoff to StackGo")
@@ -232,17 +234,15 @@ func (s StackGo) SocketNetip(ctx context.Context, network string, family, sotype
 				return nil, err
 			}
 			err = s.blk.StackRetrying().DoDialTCP(ctx, conn, laddr.Port(), raddr, s.tcpDialTimeout, s.tcpDialRetries)
-			// Handle taken while still owning conn so the pool cannot lend it to another dial first.
-			// Handshake done; peer may already have closed, leaving data to read.
-			tc := tcpconn{
-				ConnHandle: conn.HandleWith(userData),
-				localAddr:  net.TCPAddrFromAddrPort(laddr),
-			}
-			s.pool.PutTCP(conn) // Lent again once user closed conn and it ended.
+			// Take handle before PutTCP: once returned, pool may lend conn to another dial.
+			handle := conn.HandleWith(userData)
+			// Return conn on success and failure: pool lends it again once user closed it and it ended.
+			s.pool.PutTCP(conn)
 			if err != nil {
-				return nil, err
+				return nil, err // DoDialTCP aborted conn: recyclable right away.
 			}
-			return tc, nil
+			// Handshake done; peer may already have closed, leaving data to read.
+			return tcpconn{ConnHandle: handle, localAddr: net.TCPAddrFromAddrPort(laddr)}, nil
 		} else {
 			// LISTEN TCP: passive connection. fulfills net.Listener interface.
 			var l tcplistener
@@ -356,8 +356,8 @@ type tcpconn struct {
 
 var _ net.Conn = tcpconn{}
 
-func (c tcpconn) LnetoConn() *tcp.Conn {
-	return c.ConnHandle.Conn()
+func (c tcpconn) LnetoConn() tcp.ConnHandle {
+	return c.ConnHandle
 }
 
 func (c tcpconn) CloseWrite() error { return c.ConnHandle.Close() }

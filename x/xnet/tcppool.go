@@ -16,7 +16,6 @@ import (
 // A conn returned with PutTCP is lent again once [tcp.Conn.IsRecyclable].
 type TCPPool struct {
 	mu             sync.Mutex
-	nacquired      int // Slots not free.
 	conns          []tcp.Conn
 	userData       []any
 	slots          []slotState
@@ -41,7 +40,9 @@ const (
 )
 
 type TCPPoolConfig struct {
-	// PoolSize is the maximum number of TCP connections lent at once to listeners and dials.
+	// PoolSize is the maximum number of TCP connections lent at once, shared by listeners and dials:
+	// a busy listener makes dials wait up to [StackGoConfig.TCPDialTimeout], then fail with [lneto.ErrExhausted].
+	// Established conns never time out: a conn the user never closes holds its slot for good.
 	PoolSize  uint16
 	QueueSize int
 	TxBufSize int
@@ -128,15 +129,15 @@ func newTCPPool(cfg *TCPPoolConfig) (*TCPPool, error) {
 }
 
 // NumberOfAcquired returns the number of conns lent or returned but not yet recyclable.
-func (p *TCPPool) NumberOfAcquired() int {
+func (p *TCPPool) NumberOfAcquired() (n int) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for i := range p.slots {
-		if p.slots[i] == slotReturned && p.conns[i].IsRecyclable() {
-			p.free(i)
+		if p.slots[i] == slotOwned || p.slots[i] == slotReturned && !p.conns[i].IsRecyclable() {
+			n++
 		}
 	}
-	return p.nacquired
+	return n
 }
 
 // GetTCP implements [tcp.Pool]. It lends a free conn, else a returned recyclable one.
@@ -152,9 +153,6 @@ func (p *TCPPool) GetTCP(local, remote netip.AddrPort, active bool) (conn *tcp.C
 		if i < 0 {
 			return nil, nil, lneto.ErrExhausted
 		}
-	}
-	if p.slots[i] == slotFree {
-		p.nacquired++
 	}
 	conn = &p.conns[i]
 	conn.Abort() // Returned conns may linger in TIME-WAIT; also ends their handles.
@@ -204,7 +202,6 @@ func (p *TCPPool) free(i int) {
 	p.acquiredAt[i] = 0
 	p.abortedAt[i] = 0
 	p.closingAt[i] = 0
-	p.nacquired--
 }
 
 // CheckTimeouts implements [tcp.Pool]. Aborts incoming conns not established within EstablishedTimeout
@@ -216,7 +213,7 @@ func (p *TCPPool) CheckTimeouts() {
 }
 
 func (p *TCPPool) checkTimeouts() {
-	p.debug("TCPPool:checktimeouts", slog.Int("acq", p.nacquired))
+	p.debug("TCPPool:checktimeouts")
 	for i := range p.conns {
 		if p.slots[i] == slotFree {
 			continue

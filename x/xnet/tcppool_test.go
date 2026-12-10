@@ -43,7 +43,7 @@ func TestStackGoDialReusesClosedConn(t *testing.T) {
 	if err != nil {
 		t.Fatal("second dial with pool of 1 after first conn ended:", err)
 	}
-	if lnetoConn(c1) != lnetoConn(c2) {
+	if lnetoConn(c1).Conn() != lnetoConn(c2).Conn() {
 		t.Error("second dial did not reuse first dial's tcp.Conn")
 	}
 	if n, err := c1.Write([]byte("stale")); !errors.Is(err, net.ErrClosed) {
@@ -376,6 +376,6 @@ func dialPumped(t *testing.T, sg StackGo, cl, sv *StackAsync, raddr netip.AddrPo
 	return nil, nil
 }
 
-func lnetoConn(c net.Conn) *tcp.Conn {
-	return c.(interface{ LnetoConn() *tcp.Conn }).LnetoConn()
+func lnetoConn(c net.Conn) tcp.ConnHandle {
+	return c.(interface{ LnetoConn() tcp.ConnHandle }).LnetoConn()
 }
