@@ -36,7 +36,12 @@ const (
 	// set if [Header.SetStatus] or [Header.SetStatusInt] has been called.
 	FlagStatusSet
 	flagHostSet
+	// set by [HeaderV1.ConfigParseReadOnly].
+	flagParseReadOnly
 )
+
+// persistentFlags hold configuration and outlive Reset.
+const persistentFlags = flagNoBufferGrow | flagParseReadOnly
 
 // HasAny returns true if any of the argument flags are set.
 func (f Flags) HasAny(checkThese Flags) bool {
@@ -75,6 +80,16 @@ func (h *HeaderV1) Flags() Flags { return h.hbuf.kv.flags }
 // enableBufferGrowth enables growing both the header buffer and the header key/value pair slice.
 func (h *HeaderV1) ConfigBufferGrowth(enableBufferGrowth bool) {
 	h.hbuf.kv.EnableBufferGrowth(enableBufferGrowth)
+}
+
+// ConfigParseReadOnly stops parsing from writing to the buffer. Setting outlives [HeaderV1.Reset].
+// Where the RFC has a recipient replace bytes with SP, read-only parsing fails instead, i.e: response obs-fold, RFC 9112 5.2.
+func (h *HeaderV1) ConfigParseReadOnly(readOnly bool) {
+	if readOnly {
+		h.hbuf.kv.flags |= flagParseReadOnly
+	} else {
+		h.hbuf.kv.flags &^= flagParseReadOnly
+	}
 }
 
 // ParseBytes copies the bytes into buffer and parses the HTTP header. It fails if HTTP header data is incomplete.
@@ -125,7 +140,7 @@ func (h *HeaderV1) TryParse(asResponse bool) (needMoreData bool, err error) {
 			return err == ErrNeedMoreData, err
 		}
 	}
-	err = h.parseNextHeaders(flags)
+	err = h.parseNextHeaders(asResponse)
 	return err == ErrNeedMoreData, err
 }
 
@@ -200,7 +215,6 @@ func (h *HeaderV1) BufferCapacity() int {
 //	h.Reset(httpHeader, 16); h.Parse() // Parse bytes in place with no copying.
 //	h.Reset(nil) // Reuse buffer previously set in a call to Reset.
 func (h *HeaderV1) Reset(buf []byte, numHeaderCapacity int) {
-	const persistentFlags = flagNoBufferGrow
 	debuglog("http:reset:hbuf")
 	h.hbuf.reset(buf, numHeaderCapacity)
 	if h.Flags().HasAny(flagNoBufferGrow) && h.BufferCapacity() < MinimumHeaderV1BufferLength {

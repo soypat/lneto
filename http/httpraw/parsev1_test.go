@@ -370,24 +370,6 @@ func TestCookie_ForEach(t *testing.T) {
 	}
 }
 
-func TestHeader_MultilineValue(t *testing.T) {
-	// RFC 7230: obsolete line folding with \r\n followed by space/tab.
-	full := "GET / HTTP/1.1\r\nX-Multi: line1\r\n\tline2\r\nHost: test\r\n\r\n"
-	var hdr HeaderV1
-	err := hdr.ParseBytes(false, []byte(full))
-	if err != nil {
-		t.Fatal(err)
-	}
-	val := hdr.Get("X-Multi")
-	if val == nil {
-		t.Fatal("X-Multi header not found")
-	}
-	// Value should contain both lines (raw, before normalization).
-	if !bytes.Contains(val, []byte("line1")) {
-		t.Error("missing line1 in multiline value")
-	}
-}
-
 func TestHeader_ResponseRoundTrip(t *testing.T) {
 	var hdr HeaderV1
 	hdr.Reset(make([]byte, 0, 256), defaultKVCap)

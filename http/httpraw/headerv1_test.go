@@ -32,6 +32,7 @@ func TestHeaderV1ReadParse_table(t *testing.T) {
 		header         string
 		wantParseErr   error
 		asResponse     bool
+		readOnly       bool
 		checkCloseConn int
 		checkKeys      [][2]string
 	}{
@@ -40,6 +41,9 @@ func TestHeaderV1ReadParse_table(t *testing.T) {
 		{name: "2 leading empty lines", header: "\r\n\r\n" + req + "\r\n"},
 		{name: "1 leading empty line resp", header: "\r\n" + rsp + "\r\n", asResponse: true},
 		{name: "2 leading empty lines resp", header: "\r\n\r\n" + rsp + "\r\n", asResponse: true},
+		// status-code is 3DIGIT, RFC 9112 4.
+		{name: "status code empty", header: "HTTP/1.0 \nX:1\r\n\r\n", asResponse: true, wantParseErr: errBadStatusCode},
+		{name: "status code short", header: "HTTP/1.1 20 OK\r\n\r\n", asResponse: true, wantParseErr: errBadStatusCode},
 		// Duplicate host.
 		{name: "dupe host", header: req + "Host:1\r\nHost:2\r\n\r\n", wantParseErr: errDuplicateHost},
 		{name: "dupe host case insensitive", header: req + "host:1\r\nHost:2\r\n\r\n", wantParseErr: errDuplicateHost},
@@ -48,25 +52,59 @@ func TestHeaderV1ReadParse_table(t *testing.T) {
 		{name: "value obs-text", header: req + "X: a\x80b\r\n\r\n", checkKeys: [][2]string{{"X", "a\x80b"}}},
 		{name: "value ctl", header: req + "X: a\x10b\r\n\r\n", wantParseErr: errInvalidValue},
 		{name: "value del", header: req + "X: a\x7fb\r\n\r\n", wantParseErr: errInvalidValue},
+		// obs-fold: server rejects, user agent replaces with SP, RFC 9112 5.2.
+		{name: "obs-fold req sp", header: req + "X: a\r\n b\r\n\r\n", wantParseErr: errObsFold},
+		{name: "obs-fold req htab", header: req + "X: a\r\n\tb\r\n\r\n", wantParseErr: errObsFold},
+		{name: "obs-fold req bare lf", header: req + "X: a\n b\r\n\r\n", wantParseErr: errObsFold},
+		{name: "obs-fold req hides dupe host", header: req + "Host: a\r\n Host: b\r\n\r\n", wantParseErr: errObsFold},
+		{name: "obs-fold resp sp", header: rsp + "X: a\r\n b\r\n\r\n", asResponse: true, checkKeys: [][2]string{{"X", "a   b"}}},
+		{name: "obs-fold resp bare lf", header: rsp + "X: a\n\tb\r\nY: c\r\n\r\n", asResponse: true, checkKeys: [][2]string{{"X", "a \tb"}, {"Y", "c"}}},
+		{name: "obs-fold resp twice", header: rsp + "X: a\r\n b\r\n c\r\n\r\n", asResponse: true, checkKeys: [][2]string{{"X", "a   b   c"}}},
+		{name: "obs-fold resp leading", header: rsp + "X:\r\n b\r\n\r\n", asResponse: true, checkKeys: [][2]string{{"X", "b"}}},
+		{name: "obs-fold resp host", header: rsp + "Host: a\r\n Host: b\r\n\r\n", asResponse: true, checkKeys: [][2]string{{"Host", "a   Host: b"}}},
+		// Read-only parse fails where it would have to write.
+		{name: "read-only obs-fold resp", header: rsp + "X: a\r\n b\r\n\r\n", asResponse: true, readOnly: true, wantParseErr: errObsFold},
+		{name: "read-only obs-fold req", header: req + "X: a\r\n b\r\n\r\n", readOnly: true, wantParseErr: errObsFold},
+		{name: "read-only resp", header: rsp + "X: a\r\n\r\n", asResponse: true, readOnly: true, checkKeys: [][2]string{{"X", "a"}}},
 	}
-	var header HeaderV1
+	var header, incremental HeaderV1
 	header.Reset(make([]byte, 256), maxNumHeaders)
-	for _, test := range tests {
+	incrBuf := make([]byte, 0, 256)
+	check := func(t *testing.T, header *HeaderV1, test int) {
+		t.Helper()
+		if tc := tests[test]; tc.checkCloseConn != 0 && header.ConnectionClose() != (tc.checkCloseConn == closed) {
+			t.Errorf("want connclosed=%v, got %v", tc.checkCloseConn == closed, header.ConnectionClose())
+		}
+		for _, key := range tests[test].checkKeys {
+			got := header.Get(key[0])
+			if b2s(got) != key[1] {
+				t.Errorf("key=%q got %q, want %q", key[0], got, key[1])
+			}
+		}
+	}
+	for i, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
+			header.ConfigParseReadOnly(test.readOnly)
 			err := header.ParseBytes(test.asResponse, s2b(test.header))
 			if err != test.wantParseErr {
 				t.Fatalf("want parse error %v, got %v", test.wantParseErr, err)
-			} else if err != nil {
-				return
+			} else if err == nil {
+				check(t, &header, i)
 			}
-			if test.checkCloseConn != 0 && header.ConnectionClose() != (test.checkCloseConn == closed) {
-				t.Errorf("want connclosed=%v, got %v", test.checkCloseConn == closed, header.ConnectionClose())
-			}
-			for _, key := range test.checkKeys {
-				got := header.Get(key[0])
-				if b2s(got) != key[1] {
-					t.Errorf("key=%q got %q, want %q", key[0], got, key[1])
+			// Same outcome when fed one byte per TryParse.
+			incremental.ConfigParseReadOnly(test.readOnly)
+			incremental.Reset(incrBuf[:0], maxNumHeaders)
+			needMore := true
+			for j := 0; needMore && j < len(test.header); j++ {
+				if err = incremental.ReadFromBytes(s2b(test.header[j : j+1])); err != nil {
+					t.Fatal(err)
 				}
+				needMore, err = incremental.TryParse(test.asResponse)
+			}
+			if err != test.wantParseErr {
+				t.Fatalf("incremental: want parse error %v, got %v", test.wantParseErr, err)
+			} else if err == nil {
+				check(t, &incremental, i)
 			}
 		})
 	}

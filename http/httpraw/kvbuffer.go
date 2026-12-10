@@ -91,7 +91,7 @@ func (kvb *kvBuffer) ReadFromLimited(r io.Reader, limit int) (int, error) {
 }
 
 // Reset discards all pairs and takes buf as the buffer to parse in place, nil
-// reusing the current one. kvCap sizes the pair table. Only the growth setting survives.
+// reusing the current one. kvCap sizes the pair table. Only configuration survives.
 func (kvb *kvBuffer) Reset(buf []byte, kvCap int) {
 	if buf == nil {
 		kvb.buf = kvb.buf[:0]
@@ -99,7 +99,7 @@ func (kvb *kvBuffer) Reset(buf []byte, kvCap int) {
 		kvb.buf = buf
 	}
 	internal.SliceReuse(&kvb.kvs, kvCap)
-	kvb.flags = kvb.flags & flagNoBufferGrow // Only flag persisted is buffer grow config.
+	kvb.flags &= persistentFlags
 }
 
 // CopyFrom replaces the receiver's contents with a copy of src, sharing no
