@@ -1,12 +1,17 @@
 package tcp
 
 import (
+	"io"
+	"math/rand"
 	"net"
 	"net/netip"
+	"os"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/soypat/lneto"
+	"github.com/soypat/lneto/ethernet"
 )
 
 func newConfiguredConn(t *testing.T) *Conn {
@@ -172,6 +177,8 @@ func TestConn_PinnedStaleAfterReopen(t *testing.T) {
 	stale := conn.HandleWith(nil)
 	if got := stale.RemoteAddrPort(); got != raddrOld {
 		t.Fatalf("pinned RemoteAddrPort=%v, want %v", got, raddrOld)
+	} else if !stale.IsValid() {
+		t.Fatal("pinned handle invalid before reopen")
 	}
 	conn.Abort()
 	// Reopen in LISTEN, which is not a closed state: stale handle must fail on handle mismatch alone.
@@ -184,6 +191,9 @@ func TestConn_PinnedStaleAfterReopen(t *testing.T) {
 	for name, fn := range map[string]func() error{
 		"Write":            func() error { _, err := stale.Write([]byte("x")); return err },
 		"Read":             func() error { _, err := stale.Read(buf[:]); return err },
+		"ReadDiscard":      func() error { _, err := stale.ReadDiscard(1); return err },
+		"BufferedData":     func() error { _, _, err := stale.BufferedData(); return err },
+		"WaitInput":        func() error { return stale.WaitInput(1) },
 		"Flush":            stale.Flush,
 		"CloseRead":        stale.CloseRead,
 		"Close":            stale.Close,
@@ -201,6 +211,9 @@ func TestConn_PinnedStaleAfterReopen(t *testing.T) {
 	if got := stale.RemoteAddrPort(); got.IsValid() {
 		t.Errorf("stale RemoteAddrPort=%v, want zero value", got)
 	}
+	if stale.IsValid() {
+		t.Error("stale handle valid after reopen")
+	}
 
 	// New connection is untouched by the stale handle.
 	if st := conn.State(); st != StateListen {
@@ -212,6 +225,148 @@ func TestConn_PinnedStaleAfterReopen(t *testing.T) {
 	}
 	if got := fresh.LocalPort(); got != 1235 {
 		t.Errorf("fresh LocalPort=%d, want 1235", got)
+	} else if !fresh.IsValid() {
+		t.Error("fresh handle invalid")
+	}
+}
+
+// TestConn_WaitInput waits via ConnHandle on input the peer sends before or during the wait, then consumes it zero-copy.
+func TestConn_WaitInput(t *testing.T) {
+	const sizeRx = 512
+	// transport is the stream shape tlsauto runs over.
+	type transport interface {
+		lneto.ReaderBuffered
+		WaitInput(n int) error
+		IsValid() bool
+		io.Writer
+		io.Closer
+		SetDeadline(t time.Time) error
+		SetReadDeadline(t time.Time) error
+		SetWriteDeadline(t time.Time) error
+	}
+	wrapping := strings.Repeat("0123456789", 30)
+	tests := []struct {
+		name      string
+		unopened  bool
+		consumed  int    // sent by peer and discarded before data, offsetting the ring.
+		data      string // sent by peer before WaitInput.
+		late      string // sent by peer while WaitInput blocks.
+		fin       bool   // peer closes after sending.
+		expired   bool   // read deadline already passed.
+		closeRead bool
+		abort     bool
+		n         int
+		wantErr   error
+		linearize bool // LinearizeInput moves data wrapped around the ring.
+	}{
+		{name: "buffered", data: "hello", n: 5},
+		{name: "partial consume", data: "hello", n: 3},
+		{name: "zero", n: 0},
+		{name: "wraps ring", consumed: 400, data: wrapping, n: len(wrapping), linearize: true},
+		{name: "arrives while waiting", late: "hello", n: 5},
+		{name: "completes while waiting", data: "hel", late: "lo", n: 5},
+		{name: "exceeds buffer", data: "hello", n: sizeRx + 1, wantErr: lneto.ErrBufferFull},
+		{name: "exceeds buffer, peer closed", data: "hello", fin: true, n: sizeRx + 1, wantErr: io.EOF},
+		{name: "peer closed short", data: "hel", fin: true, n: 5, wantErr: io.EOF},
+		{name: "peer closes while waiting", data: "hel", late: "l", fin: true, n: 5, wantErr: io.EOF},
+		{name: "peer closed after enough", data: "hello", fin: true, n: 5},
+		{name: "deadline", expired: true, n: 1, wantErr: os.ErrDeadlineExceeded},
+		{name: "deadline buffered", data: "hello", expired: true, n: 5},
+		{name: "CloseRead", data: "hello", closeRead: true, n: 5, wantErr: io.EOF},
+		{name: "abort", data: "hello", abort: true, n: 5, wantErr: net.ErrClosed},
+		{name: "never opened", unopened: true, n: 1, wantErr: net.ErrClosed},
+	}
+	if _, ok := any(&Conn{}).(lneto.ReaderBuffered); ok {
+		t.Fatal("Conn follows reuse so its views can not be checked: only ConnHandle may be lneto.ReaderBuffered")
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var conn Conn
+			var late func() // Run by backoff: peer sends while WaitInput blocks.
+			err := conn.Configure(ConnConfig{
+				RxBuf:             make([]byte, sizeRx),
+				TxBuf:             make([]byte, sizeRx),
+				TxPacketQueueSize: 4,
+				RWBackoff: func(uint) time.Duration {
+					if late != nil {
+						late()
+						late = nil
+					}
+					return lneto.BackoffFlagGosched
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			server := conn.InternalHandler()
+			client := newHandler(t, ethernet.MaxMTU, 3)
+			var buf [ethernet.MaxMTU]byte
+			send := func(data string, fin bool) {
+				if data != "" {
+					if _, err := client.Write([]byte(data)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if fin {
+					if err := client.Close(); err != nil {
+						t.Fatal(err)
+					}
+				}
+				pumpHandlers(t, client, server, buf[:])
+			}
+			if !tt.unopened {
+				setupClientServer(t, rand.New(rand.NewSource(1)), client, server)
+				establish(t, client, server, buf[:])
+				deadline := time.Now().Add(time.Second) // Bounds a hung WaitInput.
+				if tt.expired {
+					deadline = time.Now().Add(-time.Second)
+				}
+				if err = conn.SetReadDeadline(deadline); err != nil {
+					t.Fatal(err)
+				}
+				send(strings.Repeat("x", tt.consumed), false)
+				if n, err := server.ReadDiscard(tt.consumed); n != tt.consumed || err != nil {
+					t.Fatalf("ReadDiscard(%d)=%d,%v", tt.consumed, n, err)
+				}
+				if tt.late == "" {
+					send(tt.data, tt.fin)
+				} else {
+					send(tt.data, false)
+					late = func() { send(tt.late, tt.fin) }
+				}
+			}
+			var tr transport = conn.HandleWith(nil)
+			if tt.closeRead {
+				conn.CloseRead()
+			} else if tt.abort {
+				conn.Abort()
+			}
+
+			err = tr.WaitInput(tt.n)
+			if err != tt.wantErr {
+				t.Fatalf("WaitInput(%d)=%v, want %v", tt.n, err, tt.wantErr)
+			} else if tr.SizeInput() != sizeRx {
+				t.Fatalf("SizeInput=%d, want %d", tr.SizeInput(), sizeRx)
+			} else if valid := tr.IsValid(); valid == tt.abort {
+				t.Fatalf("Valid=%v, want %v: only reset invalidates views", valid, !tt.abort)
+			} else if err != nil {
+				return
+			}
+			all := tt.data + tt.late
+			if moved := tr.LinearizeInput(); moved != tt.linearize {
+				t.Fatalf("LinearizeInput=%v, want %v", moved, tt.linearize)
+			}
+			d0, d1, err := tr.BufferedData()
+			if err != nil || len(d1) != 0 || string(d0) != all {
+				t.Fatalf("BufferedData=%q+%q,%v want %q,nil", d0, d1, err, all)
+			} else if n, err := tr.ReadDiscard(tt.n); n != tt.n || err != nil {
+				t.Fatalf("ReadDiscard(%d)=%d,%v", tt.n, n, err)
+			}
+			d0, d1, _ = tr.BufferedData()
+			if string(d0)+string(d1) != all[tt.n:] {
+				t.Fatalf("after ReadDiscard: %q+%q, want %q", d0, d1, all[tt.n:])
+			}
+		})
 	}
 }
 
