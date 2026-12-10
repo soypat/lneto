@@ -137,7 +137,7 @@ func (h *Handler) BufferedData() (data0, data1 []byte, err error) {
 // LinearizeInput implements [lneto.ReaderBuffered.LinearizeInput].
 func (h *Handler) LinearizeInput() bool { return h.bufRx.LinearizeInput() }
 
-// readCheck checks if reader can yet receive data. Short circuits to nil return if there are at least `n` bytes buffered (must be less than input buffer size).
+// readCheck checks if reader can yet receive data. Short circuits to nil return if there are at most `n` bytes buffered (must be less than input buffer size).
 func (h *Handler) readCheck(n int) error {
 	if h.shutdownRx {
 		return io.EOF

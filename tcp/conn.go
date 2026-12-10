@@ -647,7 +647,7 @@ type ConnHandle struct {
 	userdata any
 }
 
-// IsValid reports whether p's connection was not reset since [Conn.HandleWith]. Views from BufferedData are only valid while it is.
+// IsValid reports p's connection was not reset since HandleWith. BufferedData view only valid while true- callers should call IsValid after using buffer.
 func (p ConnHandle) IsValid() bool { return p.c.h.handle.Load() == p.handle }
 
 // UserData returns the empty interface that [ConnHandle] was created with at [Conn.HandleWith].
