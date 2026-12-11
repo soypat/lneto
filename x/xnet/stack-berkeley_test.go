@@ -74,21 +74,27 @@ func TestStackBerkeley_ConnectTLS(t *testing.T) {
 	errDial := errors.New("test: TLS dial failed")
 	bound := netip.MustParseAddrPort("10.0.0.1:1234")
 	raddr := netip.MustParseAddrPort("10.0.0.2:443")
+	noAddr := netip.AddrPortFrom(netip.Addr{}, 443)
 	const host = "example.com"
 	tests := []struct {
-		name     string
-		proto    int
-		noDialer bool
-		bind     bool
-		dialErr  error
-		wantErr  error
-		wantTLS  bool // Connection made by the TLS dialer, else by gosocket.
+		name      string
+		proto     int
+		noDialer  bool
+		bind      bool
+		ip        netip.AddrPort
+		host      string
+		dialErr   error
+		wantErr   error
+		wantTLS   bool // Connection made by the TLS dialer, else by gosocket.
+		wantRaddr netip.AddrPort
+		wantHost  string
 	}{
-		{name: "TLS without dialer", proto: _IPPROTO_TLS, noDialer: true, wantErr: lneto.ErrUnsupported},
-		{name: "TLS", proto: _IPPROTO_TLS, wantTLS: true},
-		{name: "TLS bound", proto: _IPPROTO_TLS, bind: true, wantTLS: true},
-		{name: "TLS dial fails", proto: _IPPROTO_TLS, dialErr: errDial, wantErr: errDial},
-		{name: "TCP with TLS dialer", proto: int(lneto.IPProtoTCP)},
+		{name: "TLS without dialer", proto: _IPPROTO_TLS, noDialer: true, ip: raddr, host: host, wantErr: lneto.ErrUnsupported},
+		{name: "TLS", proto: _IPPROTO_TLS, ip: raddr, host: host, wantTLS: true, wantRaddr: raddr, wantHost: host},
+		{name: "TLS bound", proto: _IPPROTO_TLS, bind: true, ip: raddr, host: host, wantTLS: true, wantRaddr: raddr, wantHost: host},
+		{name: "TLS dial fails", proto: _IPPROTO_TLS, ip: raddr, host: host, dialErr: errDial, wantErr: errDial, wantRaddr: raddr, wantHost: host},
+		{name: "TLS host without address", proto: _IPPROTO_TLS, ip: noAddr, host: host, wantTLS: true, wantRaddr: noAddr, wantHost: host},
+		{name: "TCP with TLS dialer", proto: int(lneto.IPProtoTCP), ip: raddr, host: host},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -96,15 +102,16 @@ func TestStackBerkeley_ConnectTLS(t *testing.T) {
 			var nsock, ntls int
 			var gotLaddr, gotRaddr netip.AddrPort
 			var gotHost string
+			var gotScratch int
 			gosock := func(ctx context.Context, network string, family, sotype int, laddr, raddr net.Addr) (any, error) {
 				nsock++
 				return &tcpConn, nil
 			}
 			var dial tlsdial
 			if !tt.noDialer {
-				dial = func(ctx context.Context, laddr, raddr netip.AddrPort, host string) (net.Conn, error) {
+				dial = func(ctx context.Context, laddr, raddr netip.AddrPort, host string, scratch []netip.Addr) (net.Conn, error) {
 					ntls++
-					gotLaddr, gotRaddr, gotHost = laddr, raddr, host
+					gotLaddr, gotRaddr, gotHost, gotScratch = laddr, raddr, host, len(scratch)
 					if tt.dialErr != nil {
 						return nil, tt.dialErr
 					}
@@ -123,18 +130,19 @@ func TestStackBerkeley_ConnectTLS(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			err = b.Connect(fd, host, raddr)
+			err = b.Connect(fd, tt.host, tt.ip)
 			if !errors.Is(err, tt.wantErr) {
 				t.Fatalf("Connect err=%v, want %v", err, tt.wantErr)
 			}
-			isTLS := tt.proto == _IPPROTO_TLS
-			if wantSock := !isTLS; (nsock == 1) != wantSock || nsock > 1 {
+			if wantSock := tt.proto != _IPPROTO_TLS; (nsock == 1) != wantSock || nsock > 1 {
 				t.Errorf("gosocket called %d times, want once only for TCP", nsock)
 			}
-			if wantDial := isTLS && !tt.noDialer; (ntls == 1) != wantDial || ntls > 1 {
-				t.Errorf("TLS dialer called %d times, want once only for TLS", ntls)
-			} else if wantDial && (gotLaddr != wantLaddr || gotRaddr != raddr || gotHost != host) {
-				t.Errorf("TLS dialer got %v->%v host %q, want %v->%v host %q", gotLaddr, gotRaddr, gotHost, wantLaddr, raddr, host)
+			if wantDial := tt.wantTLS || tt.dialErr != nil; (ntls == 1) != wantDial || ntls > 1 {
+				t.Errorf("TLS dialer called %d times, want dial=%v", ntls, wantDial)
+			} else if wantDial && (gotLaddr != wantLaddr || gotRaddr != tt.wantRaddr || gotHost != tt.wantHost) {
+				t.Errorf("TLS dialer got %v->%v host %q, want %v->%v host %q", gotLaddr, gotRaddr, gotHost, wantLaddr, tt.wantRaddr, tt.wantHost)
+			} else if wantDial && gotScratch == 0 {
+				t.Error("TLS dialer got no lookup scratch")
 			}
 
 			_, err = b.Send(fd, []byte("hi"), 0, time.Time{})

@@ -6,6 +6,7 @@ import (
 	"math"
 	"net"
 	"net/netip"
+	"strings"
 	"syscall"
 	"time"
 
@@ -104,30 +105,32 @@ type StackGo struct {
 }
 
 // DialTLS dials raddr from laddr as [StackGo.SocketNetip] does and secures the TCP conn with the
-// configured [TLSDialer], which verifies the server as host. [lneto.ErrUnsupported] without one.
-// A zero or unspecified raddr address, as TinyGo's net.DialTLS passes, is resolved from host.
-func (s StackGo) DialTLS(ctx context.Context, laddr, raddr netip.AddrPort, host string) (net.Conn, error) {
+// configured [TLSDialer], which verifies the server as host: a DNS name, or empty to verify raddr.
+// [lneto.ErrUnsupported] without one; an IP literal host is [lneto.ErrInvalidAddr]. A zero or
+// unspecified raddr address, as TinyGo's net.DialTLS passes, is looked up from host into scratch,
+// whose length bounds the answers dialed in turn. Each dial and the lookup take up to the dial
+// timeout; ctx bounds the total.
+func (s StackGo) DialTLS(ctx context.Context, laddr, raddr netip.AddrPort, host string, scratch []netip.Addr) (net.Conn, error) {
 	if s.tls == nil {
 		return nil, lneto.ErrUnsupported
+	} else if raddr.Port() == 0 {
+		return nil, lneto.ErrZeroDestination
+	} else if isIPLiteralLike(host) {
+		return nil, lneto.ErrInvalidAddr // RFC 6066 3: never SNI; the address goes in raddr.
 	}
-	if addr := raddr.Addr(); !addr.IsValid() || addr.IsUnspecified() {
-		addr, err := s.resolve(host)
+	given := [1]netip.Addr{raddr.Addr()}
+	addrs := given[:]
+	if !dialable(given[0]) {
+		n, err := s.resolveTLS(host, scratch)
 		if err != nil {
 			return nil, err
-		} else if !addr.IsValid() || addr.IsUnspecified() {
-			return nil, lneto.ErrInvalidAddr // Would listen instead of dial.
 		}
-		raddr = netip.AddrPortFrom(addr, raddr.Port())
+		addrs = scratch[:n]
 	}
-	family := syscall.AF_INET
-	if !raddr.Addr().Is4() {
-		family = syscall.AF_INET6
-	}
-	c, err := s.SocketNetip(ctx, "tcp", family, sockSTREAM, laddr, raddr)
+	conn, err := s.dialTCP(ctx, laddr, addrs, raddr.Port())
 	if err != nil {
 		return nil, err
 	}
-	conn := c.(net.Conn)
 	tc, err := s.tls.DialTLS(ctx, conn, host)
 	if err != nil {
 		conn.Close() // TLSDialer may have closed it already: err is the one that matters.
@@ -136,24 +139,61 @@ func (s StackGo) DialTLS(ctx context.Context, laddr, raddr netip.AddrPort, host 
 	return tc, nil
 }
 
-// resolve returns host as an IP literal, else its first DNS A record looked up within the dial timeout.
-func (s StackGo) resolve(host string) (netip.Addr, error) {
-	if host == "" {
-		return netip.Addr{}, lneto.ErrInvalidAddr
-	} else if addr, err := netip.ParseAddr(host); err == nil { // allocates on err!=nil.
-		return addr, nil
+// isIPLiteralLike reports host's last label is all digits, as in IPv4, or host holds ':', as in IPv6.
+// No DNS host name does (RFC 3696 2).
+func isIPLiteralLike(host string) bool {
+	label := host[strings.LastIndexByte(host, '.')+1:]
+	return strings.IndexByte(host, ':') >= 0 || label != "" && strings.TrimLeft(label, "0123456789") == ""
+}
+
+// resolveTLS looks host's DNS A records up into scratch within the dial timeout, keeping the first
+// len(scratch) when there are more.
+func (s StackGo) resolveTLS(host string, scratch []netip.Addr) (int, error) {
+	if len(scratch) == 0 {
+		return 0, lneto.ErrShortBuffer
+	} else if host == "" {
+		return 0, lneto.ErrInvalidAddr
 	}
 	// TODO: evaluate maybe rolling back dns.Name changes so that strings are used up and down the stack
 	// This would mean the dns.Name is created on dns query start, and dns name validated on query start
 	// I think there is a reason we did not go that way, likely lots of redundant work done on name.
 	var name dns.Name
 	if err := name.Parse(host); err != nil {
-		return netip.Addr{}, err
+		return 0, err
 	}
-	var addrs [1]netip.Addr
-	_, err := s.blk.DoLookupIP(addrs[:], name, s.tcpDialTimeout)
-	return addrs[0], err
+	n, err := s.blk.DoLookupIP(scratch, name, s.tcpDialTimeout)
+	if err == lneto.ErrExhausted && n == len(scratch) {
+		err = nil // More answers than scratch holds.
+	}
+	return n, err
 }
+
+// dialTCP dials port at each dialable addr in turn until one connects. Returns the first dial error.
+func (s StackGo) dialTCP(ctx context.Context, laddr netip.AddrPort, addrs []netip.Addr, port uint16) (net.Conn, error) {
+	var firstErr error
+	for _, addr := range addrs {
+		if !dialable(addr) {
+			continue // i.e. DNS sinkhole answer.
+		}
+		family := syscall.AF_INET
+		if !addr.Is4() {
+			family = syscall.AF_INET6
+		}
+		c, err := s.SocketNetip(ctx, "tcp", family, sockSTREAM, laddr, netip.AddrPortFrom(addr, port))
+		if err == nil {
+			return c.(net.Conn), nil // Dialable raddr: SocketNetip dialed, never listened.
+		} else if firstErr == nil {
+			firstErr = err
+		}
+	}
+	if firstErr == nil {
+		return nil, lneto.ErrInvalidAddr // No dialable address.
+	}
+	return nil, firstErr
+}
+
+// dialable reports addr makes SocketNetip dial rather than listen.
+func dialable(addr netip.Addr) bool { return addr.IsValid() && !addr.IsUnspecified() }
 
 func (s StackGo) udpBackoff() lneto.BackoffStrategy {
 	if s.udpcfg.NewBackoff == nil {
