@@ -24,7 +24,7 @@ func makeUDPFrame(src, dst uint16, payload []byte) []byte {
 func newTestConn(t *testing.T) *Conn {
 	t.Helper()
 	var conn Conn
-	err := conn.Configure(ConnConfig{
+	err := conn.Configure(Config{
 		RxBuf:       make([]byte, 256),
 		TxBuf:       make([]byte, 256),
 		RxQueueSize: 4,
@@ -234,7 +234,7 @@ func TestConn_OversizedDatagramStallsQueue(t *testing.T) {
 		carrierSize = mtu - 20 // UDP frame budget after IPv4 header.
 	)
 	var conn Conn
-	err := conn.Configure(ConnConfig{
+	err := conn.Configure(Config{
 		RxBuf:       make([]byte, 256),
 		TxBuf:       make([]byte, 256),
 		RxQueueSize: 4,
@@ -332,7 +332,7 @@ func TestConn_MTUBounds(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			var conn Conn
-			err := conn.Configure(ConnConfig{
+			err := conn.Configure(Config{
 				RxBuf:       make([]byte, 256),
 				TxBuf:       make([]byte, 1<<16), // Larger than any payload so only the MTU limits Write.
 				RxQueueSize: 4,
@@ -397,7 +397,7 @@ func TestConn_MTUReopenFamily(t *testing.T) {
 func newTestConnBuf(t *testing.T, mtu uint16, bufSize int) *Conn {
 	t.Helper()
 	var conn Conn
-	err := conn.Configure(ConnConfig{
+	err := conn.Configure(Config{
 		RxBuf:       make([]byte, bufSize),
 		TxBuf:       make([]byte, bufSize),
 		RxQueueSize: 4,
