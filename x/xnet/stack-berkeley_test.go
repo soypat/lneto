@@ -94,6 +94,12 @@ func TestStackBerkeley_ConnectTLS(t *testing.T) {
 		{name: "TLS bound", proto: _IPPROTO_TLS, bind: true, ip: raddr, host: host, wantTLS: true, wantRaddr: raddr, wantHost: host},
 		{name: "TLS dial fails", proto: _IPPROTO_TLS, ip: raddr, host: host, dialErr: errDial, wantErr: errDial, wantRaddr: raddr, wantHost: host},
 		{name: "TLS host without address", proto: _IPPROTO_TLS, ip: noAddr, host: host, wantTLS: true, wantRaddr: noAddr, wantHost: host},
+		// IP literal hosts, as TinyGo's net.DialTLS passes, reach the dialer as the address: never SNI.
+		{name: "TLS IP literal host", proto: _IPPROTO_TLS, ip: noAddr, host: "10.0.0.2", wantTLS: true, wantRaddr: raddr},
+		{name: "TLS IPv6 literal host", proto: _IPPROTO_TLS, ip: noAddr, host: "::1", wantTLS: true, wantRaddr: netip.MustParseAddrPort("[::1]:443")},
+		{name: "TLS IP literal host and address", proto: _IPPROTO_TLS, ip: raddr, host: "10.0.0.2", wantTLS: true, wantRaddr: raddr},
+		{name: "TLS IP literal host mismatch", proto: _IPPROTO_TLS, ip: raddr, host: "10.0.0.9", wantErr: lneto.ErrInvalidAddr},
+		{name: "TLS malformed IP literal host", proto: _IPPROTO_TLS, ip: noAddr, host: "10.0.0.256", wantErr: lneto.ErrInvalidAddr},
 		{name: "TCP with TLS dialer", proto: int(lneto.IPProtoTCP), ip: raddr, host: host},
 	}
 	for _, tt := range tests {

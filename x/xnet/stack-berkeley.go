@@ -114,7 +114,8 @@ func (s *StackBerkeley) Socket(domain int, stype int, protocol int) (sockfd int,
 // net.DialTLS passes, is looked up from host by dialTLS. host is the expected peer identity for
 // IPPROTO_TLS: a DNS name, or empty when the peer is identified by ip alone, in which
 // case the leaf certificate must carry a matching iPAddress SAN and no server_name
-// extension is sent (RFC 6066 3 forbids IP literals there).
+// extension is sent (RFC 6066 3 forbids IP literals there). An IP literal host, as TinyGo's
+// net.DialTLS passes, moves into ip.
 // Promotes sockfd from pending to an active connection.
 func (s *StackBerkeley) Connect(sockfd int, host string, ip netip.AddrPort) error {
 	s.mu.Lock()
@@ -136,6 +137,10 @@ func (s *StackBerkeley) Connect(sockfd int, host string, ip netip.AddrPort) erro
 		var bound netip.AddrPort
 		if pending.sock.boundAddr.IsValid() && pending.sock.boundAddr.Port() > 0 {
 			bound = pending.sock.boundAddr
+		}
+		ip, host, err := parseHostLiteral(ip, host)
+		if err != nil {
+			return err
 		}
 		var scratch [tlsLookupAddrs]netip.Addr
 		conn, err := s.dialTLS(context.Background(), bound, ip, host, scratch[:])
@@ -173,6 +178,19 @@ func (s *StackBerkeley) Connect(sockfd int, host string, ip netip.AddrPort) erro
 	}
 	s.promote(sockfd, conn)
 	return nil
+}
+
+// parseHostLiteral moves an IP literal host into ip and empties host.
+// Malformed literal or literal mismatching non-zero ip returns [lneto.ErrInvalidAddr].
+func parseHostLiteral(ip netip.AddrPort, host string) (netip.AddrPort, string, error) {
+	if !isIPLiteralLike(host) {
+		return ip, host, nil
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil || dialable(ip.Addr()) && ip.Addr() != addr {
+		return ip, host, lneto.ErrInvalidAddr
+	}
+	return netip.AddrPortFrom(addr, ip.Port()), "", nil
 }
 
 // promote moves pending sockfd to the active conn.
