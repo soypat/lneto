@@ -607,6 +607,11 @@ func (testVerifier) VerifyPeer(chain CertChain, scheme uint16, peerIsServer bool
 		len(leaf) < 1+ed25519.PublicKeySize || leaf[0] != role || !ed25519.Verify(leaf[1:1+ed25519.PublicKeySize], msg, sig) {
 		return errBadSig
 	}
+	for i := 1; i < chain.NumCerts(); i++ { // testCred chains repeat the leaf.
+		if cert, err := chain.CertView(i); err != nil || !bytes.Equal(cert, leaf) {
+			return errBadSig
+		}
+	}
 	return nil
 }
 

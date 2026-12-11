@@ -78,7 +78,6 @@ func (common *handshakeCommon) handshakeWipe() {
 	clear(common.shared[:])
 	clear(common.ownHS[:])
 	clear(common.peerHS[:])
-	clear(common.res.certBuf())
 	common.chain = peerChain{}
 }
 
@@ -211,19 +210,26 @@ func (common *handshakeCommon) appInstallPeer(rk *recordKeys) (tlsraw.AlertDescr
 	return common.installIn(rk, common.peerAP[:common.ks.Size()])
 }
 
-// updateOwn replaces this side's application traffic secret with the next generation, RFC 8446 7.2,
+// appUpdateOwn replaces this side's application traffic secret with the next generation, RFC 8446 7.2,
 // and keys rk.out with it.
-
 func (common *handshakeCommon) appUpdateOwn(rk *recordKeys) (tlsraw.AlertDescription, AlertSide) {
 	common.ks.UpdateTrafficSecret(common.ownAP[:common.ks.Size()])
 	return common.appInstallOwn(rk)
 }
 
-// appUpdatePeer replaces the peer's application traffic secret with the next generation, RFC 8446 7.2,
-// and keys rk.in with it.
-func (common *handshakeCommon) appUpdatePeer(rk *recordKeys) (tlsraw.AlertDescription, AlertSide) {
+// readKeyUpdate checks the peer's KeyUpdate, RFC 8446 4.6.3, then moves the peer's application traffic
+// secret to the next generation and keys rk.in with it. requested reports the peer asks for this side's.
+func (common *handshakeCommon) readKeyUpdate(rk *recordKeys, msg []byte) (requested bool, alert tlsraw.AlertDescription, side AlertSide) {
+	if len(msg) != tlsraw.SizeHeaderHandshake+1 {
+		return false, tlsraw.AlertDecodeError, SideSent
+	}
+	req := msg[tlsraw.SizeHeaderHandshake]
+	if req > 1 {
+		return false, tlsraw.AlertIllegalParameter, SideSent // update_not_requested or update_requested.
+	}
 	common.ks.UpdateTrafficSecret(common.peerAP[:common.ks.Size()])
-	return common.appInstallPeer(rk)
+	alert, side = common.appInstallPeer(rk)
+	return req == 1 && side == SideOK, alert, side
 }
 
 // closeOwn wipes rk.out and this side's application secret: nothing more is sent.
@@ -268,12 +274,8 @@ var (
 	errChainTooLong    = errors.New("tlsauto: cert chain too long")
 )
 
-// readCertificate copies the peer's Certificate message, RFC 8446 4.4.2, into
-// certBuf and views its chain. Its certificate_request_context must be empty,
-// as RFC 8446 4.3.2 requires outside post-handshake authentication.
-
 // certificateSet sets the chain of the peer's Certificate message. msg must stay valid until certificateVerify.
-// Its certificate_request_contexct must be empty, as RFC 8446 4.3.2 requires outside post-handshake authentication.
+// Its certificate_request_context must be empty, as RFC 8446 4.3.2 requires outside post-handshake authentication.
 func (common *handshakeCommon) certificateSet(msg []byte) (tlsraw.AlertDescription, AlertSide) {
 	reqCtx, list, err := tlsraw.DecodeCertificate(msg[tlsraw.SizeHeaderHandshake:])
 	if err != nil || len(reqCtx) != 0 {
