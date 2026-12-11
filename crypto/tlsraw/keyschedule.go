@@ -109,6 +109,20 @@ func (ks *KeySchedule) Finished(dst, secret []byte) {
 	ks.shh(ks.sum[:ks.size])
 }
 
+// VerifyFinished reports in constant time whether verifyData is the verify_data of RFC 8446 4.4.4
+// for the transcript so far, computed with the peer's handshake traffic secret. len(secret)==[KeySchedule.Size].
+func (ks *KeySchedule) VerifyFinished(verifyData, secret []byte) bool {
+	ks.mustSize(secret)
+	key := ks.scratch[:ks.size]
+	ks.expandLabel(key, secret, "finished", nil)
+	ks.transcriptSum(ks.sum[:0]) // Key is in ks.scratch.
+	ks.hmacSum(key, ks.sum[:ks.size])
+	ok := lcrypto.ConstantTimeEqual(verifyData, ks.sum[:ks.size]) // Expected value never leaves ks.
+	ks.shh(key)
+	ks.shh(ks.sum[:ks.size])
+	return ok
+}
+
 // AddMessage appends a handshake message, header included, to the transcript.
 func (ks *KeySchedule) AddMessage(msg []byte) { ks.transcript.Write(msg) }
 
@@ -139,6 +153,13 @@ func (ks *KeySchedule) Master(client, server []byte) {
 	ks.mustSize(server)
 	ks.advance(zeroSecret[:ks.size])
 	ks.trafficSecrets(client, server, "c ap traffic", "s ap traffic")
+}
+
+// UpdateTrafficSecret replaces an application traffic secret with the next generation in place,
+// RFC 8446 7.2: the old one is gone. len(secret)==[KeySchedule.Size].
+func (ks *KeySchedule) UpdateTrafficSecret(secret []byte) {
+	ks.mustSize(secret)
+	ks.expandLabel(secret, secret, "traffic upd", nil) // hmacSum copies the key out before secret is written.
 }
 
 // Keys writes the record protection key and IV of a traffic secret, RFC 8446 7.3.
