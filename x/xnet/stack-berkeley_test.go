@@ -1,6 +1,8 @@
 package xnet
 
 import (
+	"context"
+	"errors"
 	"net"
 	"net/netip"
 	"testing"
@@ -19,7 +21,7 @@ func TestStackBerkeley_AcceptOverStackGo(t *testing.T) {
 	sv.SetGatewayHardwareAddr(cl.HardwareAddr())
 	cl.SetGatewayHardwareAddr(sv.HardwareAddr())
 	tst := testerFrom(t, ethernet.MaxMTU)
-	b := NewBerkeleyStack(newTestStackGo(sv, 1, time.Second, 1).Socket)
+	b := NewBerkeleyStack(newTestStackGo(sv, 1, time.Second, 1).Socket, nil)
 	svaddr := netip.AddrPortFrom(netip.AddrFrom4(sv.Addr4()), svPort)
 
 	lfd, err := b.Socket(AF_INET, SOCK_STREAM, int(lneto.IPProtoTCP))
@@ -53,6 +55,114 @@ func TestStackBerkeley_AcceptOverStackGo(t *testing.T) {
 	n, err := clconn.Read(buf[:])
 	if err != nil || string(buf[:n]) != "hi" {
 		t.Errorf("peer read: got %q, %v; want %q", buf[:n], err, "hi")
+	}
+}
+
+var _ tlsdial = StackGo{}.DialTLS // StackGo dials IPPROTO_TLS sockets.
+
+// sinkConn records what is written to it.
+type sinkConn struct {
+	net.Conn
+	wrote []byte
+}
+
+func (c *sinkConn) SetWriteDeadline(time.Time) error { return nil }
+func (c *sinkConn) Write(b []byte) (int, error)      { c.wrote = append(c.wrote, b...); return len(b), nil }
+
+// Connect dials IPPROTO_TLS sockets only through the TLS dialer, never as plain TCP.
+func TestStackBerkeley_ConnectTLS(t *testing.T) {
+	errDial := errors.New("test: TLS dial failed")
+	bound := netip.MustParseAddrPort("10.0.0.1:1234")
+	raddr := netip.MustParseAddrPort("10.0.0.2:443")
+	noAddr := netip.AddrPortFrom(netip.Addr{}, 443)
+	const host = "example.com"
+	tests := []struct {
+		name      string
+		proto     int
+		noDialer  bool
+		bind      bool
+		ip        netip.AddrPort
+		host      string
+		dialErr   error
+		wantErr   error
+		wantTLS   bool // Connection made by the TLS dialer, else by gosocket.
+		wantRaddr netip.AddrPort
+		wantHost  string
+	}{
+		{name: "TLS without dialer", proto: _IPPROTO_TLS, noDialer: true, ip: raddr, host: host, wantErr: lneto.ErrUnsupported},
+		{name: "TLS", proto: _IPPROTO_TLS, ip: raddr, host: host, wantTLS: true, wantRaddr: raddr, wantHost: host},
+		{name: "TLS bound", proto: _IPPROTO_TLS, bind: true, ip: raddr, host: host, wantTLS: true, wantRaddr: raddr, wantHost: host},
+		{name: "TLS dial fails", proto: _IPPROTO_TLS, ip: raddr, host: host, dialErr: errDial, wantErr: errDial, wantRaddr: raddr, wantHost: host},
+		{name: "TLS host without address", proto: _IPPROTO_TLS, ip: noAddr, host: host, wantTLS: true, wantRaddr: noAddr, wantHost: host},
+		// IP literal hosts, as TinyGo's net.DialTLS passes, reach the dialer as the address: never SNI.
+		{name: "TLS IP literal host", proto: _IPPROTO_TLS, ip: noAddr, host: "10.0.0.2", wantTLS: true, wantRaddr: raddr},
+		{name: "TLS IPv6 literal host", proto: _IPPROTO_TLS, ip: noAddr, host: "::1", wantTLS: true, wantRaddr: netip.MustParseAddrPort("[::1]:443")},
+		{name: "TLS IP literal host and address", proto: _IPPROTO_TLS, ip: raddr, host: "10.0.0.2", wantTLS: true, wantRaddr: raddr},
+		{name: "TLS IP literal host mismatch", proto: _IPPROTO_TLS, ip: raddr, host: "10.0.0.9", wantErr: lneto.ErrInvalidAddr},
+		{name: "TLS malformed IP literal host", proto: _IPPROTO_TLS, ip: noAddr, host: "10.0.0.256", wantErr: lneto.ErrInvalidAddr},
+		{name: "TCP with TLS dialer", proto: int(lneto.IPProtoTCP), ip: raddr, host: host},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var tcpConn, tlsConn sinkConn
+			var nsock, ntls int
+			var gotLaddr, gotRaddr netip.AddrPort
+			var gotHost string
+			var gotScratch int
+			gosock := func(ctx context.Context, network string, family, sotype int, laddr, raddr net.Addr) (any, error) {
+				nsock++
+				return &tcpConn, nil
+			}
+			var dial tlsdial
+			if !tt.noDialer {
+				dial = func(ctx context.Context, laddr, raddr netip.AddrPort, host string, scratch []netip.Addr) (net.Conn, error) {
+					ntls++
+					gotLaddr, gotRaddr, gotHost, gotScratch = laddr, raddr, host, len(scratch)
+					if tt.dialErr != nil {
+						return nil, tt.dialErr
+					}
+					return &tlsConn, nil
+				}
+			}
+			b := NewBerkeleyStack(gosock, dial)
+			fd, err := b.Socket(AF_INET, SOCK_STREAM, tt.proto)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var wantLaddr netip.AddrPort
+			if tt.bind {
+				wantLaddr = bound
+				if err = b.Bind(fd, bound); err != nil {
+					t.Fatal(err)
+				}
+			}
+			err = b.Connect(fd, tt.host, tt.ip)
+			if !errors.Is(err, tt.wantErr) {
+				t.Fatalf("Connect err=%v, want %v", err, tt.wantErr)
+			}
+			if wantSock := tt.proto != _IPPROTO_TLS; (nsock == 1) != wantSock || nsock > 1 {
+				t.Errorf("gosocket called %d times, want once only for TCP", nsock)
+			}
+			if wantDial := tt.wantTLS || tt.dialErr != nil; (ntls == 1) != wantDial || ntls > 1 {
+				t.Errorf("TLS dialer called %d times, want dial=%v", ntls, wantDial)
+			} else if wantDial && (gotLaddr != wantLaddr || gotRaddr != tt.wantRaddr || gotHost != tt.wantHost) {
+				t.Errorf("TLS dialer got %v->%v host %q, want %v->%v host %q", gotLaddr, gotRaddr, gotHost, wantLaddr, tt.wantRaddr, tt.wantHost)
+			} else if wantDial && gotScratch == 0 {
+				t.Error("TLS dialer got no lookup scratch")
+			}
+
+			_, err = b.Send(fd, []byte("hi"), 0, time.Time{})
+			switch {
+			case tt.wantErr != nil:
+				if err == nil {
+					t.Error("Send on a socket that failed to connect succeeded")
+				}
+			case err != nil:
+				t.Fatal(err)
+			case tt.wantTLS && string(tlsConn.wrote) != "hi", !tt.wantTLS && string(tcpConn.wrote) != "hi":
+				t.Errorf("Send reached TLS %q, TCP %q; want TLS=%v", tlsConn.wrote, tcpConn.wrote, tt.wantTLS)
+			}
+		})
 	}
 }
 

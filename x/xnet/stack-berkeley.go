@@ -19,9 +19,12 @@ const (
 	SOCK_STREAM = 0x1
 	SOCK_DGRAM  = 0x2
 
-	// Made up, not a real IP protocol number.  This is used to create a
-	// TLS socket on the device, assuming the device supports mbed TLS.
+	// Made up, not a real IP protocol number. Creates a TLS socket, connected
+	// through NewBerkeleyStack's dialTLS.
 	_IPPROTO_TLS = 0xFE // TODO: is this a good idea?
+
+	// tlsLookupAddrs bounds the addresses an IPPROTO_TLS Connect looks its host up to and dials in turn.
+	tlsLookupAddrs = 2
 )
 
 // gosocket is the stack abstraction for the baremetal proposal.
@@ -29,6 +32,10 @@ const (
 // A nil remote address and defined local address means net.Listener is returned.
 // if remote address defined then is active connection, returns a net.Conn.
 type gosocket = func(ctx context.Context, network string, family, sotype int, laddr, raddr net.Addr) (c any, err error)
+
+// tlsdial dials raddr from laddr, zero for any, and secures the conn as a TLS client verifying host.
+// A raddr without address is looked up from host into scratch. See [StackGo.DialTLS].
+type tlsdial = func(ctx context.Context, laddr, raddr netip.AddrPort, host string, scratch []netip.Addr) (net.Conn, error)
 
 type socket[T any] struct {
 	sockfd int
@@ -49,6 +56,7 @@ type StackBerkeley struct {
 	nextFD   int
 	addr     netip.Addr
 	gosocket gosocket
+	dialTLS  tlsdial
 
 	pendingFDs   []socket[pendingSocket]
 	tcpListeners []socket[net.Listener]
@@ -56,12 +64,14 @@ type StackBerkeley struct {
 }
 
 // NewBerkeleyStack wraps the gostack with Berkeley-style calling convention. See [StackBerkeley].
-func NewBerkeleyStack(stack gosocket) *StackBerkeley {
+// dialTLS, i.e. [StackGo.DialTLS], connects IPPROTO_TLS sockets; nil makes them unsupported.
+func NewBerkeleyStack(stack gosocket, dialTLS tlsdial) *StackBerkeley {
 	if stack == nil {
 		panic("nil gostack")
 	}
 	return &StackBerkeley{
 		gosocket: stack,
+		dialTLS:  dialTLS,
 		nextFD:   3, // 0, 1, 2 are stdout, stdin, stderr.
 	}
 }
@@ -100,10 +110,12 @@ func (s *StackBerkeley) Socket(domain int, stype int, protocol int) (sockfd int,
 }
 
 // Connect establishes an active connection to the given host and address.
-// ip carries the numeric address and port. host is the expected peer identity for
+// ip carries the numeric address and port; for IPPROTO_TLS a zero address, as TinyGo's
+// net.DialTLS passes, is looked up from host by dialTLS. host is the expected peer identity for
 // IPPROTO_TLS: a DNS name, or empty when the peer is identified by ip alone, in which
 // case the leaf certificate must carry a matching iPAddress SAN and no server_name
-// extension is sent (RFC 6066 3 forbids IP literals there).
+// extension is sent (RFC 6066 3 forbids IP literals there). An IP literal host, as TinyGo's
+// net.DialTLS passes, moves into ip.
 // Promotes sockfd from pending to an active connection.
 func (s *StackBerkeley) Connect(sockfd int, host string, ip netip.AddrPort) error {
 	s.mu.Lock()
@@ -118,7 +130,26 @@ func (s *StackBerkeley) Connect(sockfd int, host string, ip netip.AddrPort) erro
 	var network string
 	var family, sotype int
 	switch lneto.IPProto(pending.sock.protocol) {
-	case lneto.IPProtoTCP, _IPPROTO_TLS:
+	case _IPPROTO_TLS:
+		if s.dialTLS == nil {
+			return fmt.Errorf("Connect: IPPROTO_TLS: %w", lneto.ErrUnsupported)
+		}
+		var bound netip.AddrPort
+		if pending.sock.boundAddr.IsValid() && pending.sock.boundAddr.Port() > 0 {
+			bound = pending.sock.boundAddr
+		}
+		ip, host, err := parseHostLiteral(ip, host)
+		if err != nil {
+			return err
+		}
+		var scratch [tlsLookupAddrs]netip.Addr
+		conn, err := s.dialTLS(context.Background(), bound, ip, host, scratch[:])
+		if err != nil {
+			return err
+		}
+		s.promote(sockfd, conn)
+		return nil
+	case lneto.IPProtoTCP:
 		if pending.sock.boundAddr.IsValid() && pending.sock.boundAddr.Port() > 0 {
 			laddr = &net.TCPAddr{IP: pending.sock.boundAddr.Addr().AsSlice(), Port: int(pending.sock.boundAddr.Port())}
 		}
@@ -145,11 +176,29 @@ func (s *StackBerkeley) Connect(sockfd int, host string, ip netip.AddrPort) erro
 	if !ok {
 		return fmt.Errorf("Connect: stack returned non-Conn for protocol %d", pending.sock.protocol)
 	}
+	s.promote(sockfd, conn)
+	return nil
+}
+
+// parseHostLiteral moves an IP literal host into ip and empties host.
+// Malformed literal or literal mismatching non-zero ip returns [lneto.ErrInvalidAddr].
+func parseHostLiteral(ip netip.AddrPort, host string) (netip.AddrPort, string, error) {
+	if !isIPLiteralLike(host) {
+		return ip, host, nil
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil || dialable(ip.Addr()) && ip.Addr() != addr {
+		return ip, host, lneto.ErrInvalidAddr
+	}
+	return netip.AddrPortFrom(addr, ip.Port()), "", nil
+}
+
+// promote moves pending sockfd to the active conn.
+func (s *StackBerkeley) promote(sockfd int, conn net.Conn) {
 	s.mu.Lock()
 	s.pendingFDs = deleteFD(s.pendingFDs, sockfd)
 	s.conns = append(s.conns, socket[net.Conn]{sockfd: sockfd, sock: conn})
 	s.mu.Unlock()
-	return nil
 }
 
 // Listen marks sockfd as passive, ready to accept incoming connections.
