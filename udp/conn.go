@@ -12,6 +12,15 @@ import (
 	"github.com/soypat/lneto"
 )
 
+// Pool lends configured [Conn]s to sockets. Must be safe for concurrent use.
+type Pool interface {
+	// GetUDP lends an aborted, configured Conn for local and remote (zero remote is unconnected), owned by caller until PutUDP.
+	// Must not block. Denied with [lneto.ErrExhausted] if a Conn may free up later; any other error is final.
+	GetUDP(local, remote netip.AddrPort) (conn *Conn, userData any, err error)
+	// PutUDP ends caller ownership of conn without changing its state. It is lent again once [Conn.IsRecyclable].
+	PutUDP(conn *Conn)
+}
+
 // lnetopacketconn is the lneto interpretation of
 // [net.PacketConn], making use of better types.
 type lnetopacketconn interface { // size=16 (0x10)
@@ -53,7 +62,7 @@ func (conn *Conn) Abort() {
 
 // Configure initializes the connection with the given buffer and queue configuration.
 // Must be called before [Conn.Open]. Calling Configure on an active connection aborts it.
-func (conn *Conn) Configure(cfg Config) (err error) {
+func (conn *Conn) Configure(cfg ConnConfig) (err error) {
 	if cfg.RWBackoff == nil {
 		return lneto.ErrMissingHALConfig
 	}
@@ -205,11 +214,17 @@ func (conn *Conn) readNext(handle uint32, b []byte) (n int, lport uint16, raddr 
 // Close marks the connection as closed. Subsequent calls to [Conn.Write] and
 // [Conn.Demux] return [net.ErrClosed]. [Conn.Read] continues to return buffered
 // data until exhausted, then returns [net.ErrClosed].
-func (conn *Conn) Close() error {
+func (conn *Conn) Close() error { return conn.close(conn.currentHandle()) }
+
+func (conn *Conn) close(handle uint32) (err error) {
 	conn.mu.Lock()
-	conn.mux.Close()
+	if handle != conn.mux.connid.Load() {
+		err = net.ErrClosed
+	} else {
+		conn.mux.Close()
+	}
 	conn.mu.Unlock()
-	return nil
+	return err
 }
 
 // Demux receives an incoming UDP payload into the rx ring buffer.
@@ -335,3 +350,89 @@ func (conn *Conn) backoff(consecutiveBackoffs uint) {
 
 // currentHandle returns the handle of the current connection.
 func (conn *Conn) currentHandle() uint32 { return conn.mux.connid.Load() }
+
+// HandleWith returns a handle bound to [Conn]'s current connection. Once that connection ends
+// (Configure, Open or Abort) all [ConnHandle] methods return [net.ErrClosed].
+// userData is attached to the [ConnHandle] for the duration of its life.
+func (conn *Conn) HandleWith(userData any) ConnHandle {
+	return ConnHandle{c: conn, handle: conn.currentHandle(), userdata: userData}
+}
+
+var _ lnetopacketconn = ConnHandle{}
+
+// ConnHandle is a [Conn] handle bound to a single connection. See [Conn.HandleWith].
+type ConnHandle struct {
+	c        *Conn
+	handle   uint32
+	userdata any
+}
+
+// IsValid reports whether the handle's connection has not been reopened or aborted since HandleWith.
+func (p ConnHandle) IsValid() bool { return p.c != nil && p.c.mux.connid.Load() == p.handle }
+
+// UserData returns the value [ConnHandle] was created with at [Conn.HandleWith].
+func (p ConnHandle) UserData() any { return p.userdata }
+
+// Conn returns the underlying [Conn], which may have been reopened for another connection.
+func (p ConnHandle) Conn() *Conn { return p.c }
+
+// Read is [Conn.Read] bound to the connection handle.
+func (p ConnHandle) Read(b []byte) (int, error) {
+	n, _, _, err := p.c.readNext(p.handle, b)
+	return n, err
+}
+
+// ReadFrom is [Conn.ReadFrom] bound to the connection handle.
+func (p ConnHandle) ReadFrom(b []byte) (n int, lport uint16, raddr netip.AddrPort, err error) {
+	return p.c.readNext(p.handle, b)
+}
+
+// Write is [Conn.Write] bound to the connection handle.
+func (p ConnHandle) Write(b []byte) (int, error) {
+	err := p.c.write(p.handle, b, 0, netip.AddrPort{}, true)
+	if err != nil {
+		return 0, err
+	}
+	return len(b), nil
+}
+
+// WriteTo is [Conn.WriteTo] bound to the connection handle.
+func (p ConnHandle) WriteTo(b []byte, lport uint16, raddr netip.AddrPort) error {
+	return p.c.write(p.handle, b, lport, raddr, false)
+}
+
+// Close is [Conn.Close] bound to the connection handle.
+func (p ConnHandle) Close() error { return p.c.close(p.handle) }
+
+// SetDeadline is [Conn.SetDeadline] bound to the connection handle.
+func (p ConnHandle) SetDeadline(t time.Time) error { return p.c.setDeadlines(p.handle, t, true, true) }
+
+// SetReadDeadline is [Conn.SetReadDeadline] bound to the connection handle.
+func (p ConnHandle) SetReadDeadline(t time.Time) error {
+	return p.c.setDeadlines(p.handle, t, true, false)
+}
+
+// SetWriteDeadline is [Conn.SetWriteDeadline] bound to the connection handle.
+func (p ConnHandle) SetWriteDeadline(t time.Time) error {
+	return p.c.setDeadlines(p.handle, t, false, true)
+}
+
+// LocalPort is [Conn.LocalPort] bound to the connection handle; zero if the connection ended.
+func (p ConnHandle) LocalPort() uint16 {
+	p.c.mu.Lock()
+	defer p.c.mu.Unlock()
+	if p.handle != p.c.mux.connid.Load() {
+		return 0
+	}
+	return p.c.mux.LocalPort()
+}
+
+// RemoteAddrPort is [Conn.RemoteAddrPort] bound to the connection handle; zero if the connection ended.
+func (p ConnHandle) RemoteAddrPort() netip.AddrPort {
+	p.c.mu.Lock()
+	defer p.c.mu.Unlock()
+	if p.handle != p.c.mux.connid.Load() {
+		return netip.AddrPort{}
+	}
+	return p.c.mux.RemoteAddrPort()
+}

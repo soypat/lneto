@@ -2,6 +2,7 @@ package udp
 
 import (
 	"encoding/binary"
+	"net"
 	"net/netip"
 	"testing"
 	"time"
@@ -24,7 +25,7 @@ func makeUDPFrame(src, dst uint16, payload []byte) []byte {
 func newTestConn(t *testing.T) *Conn {
 	t.Helper()
 	var conn Conn
-	err := conn.Configure(Config{
+	err := conn.Configure(ConnConfig{
 		RxBuf:       make([]byte, 256),
 		TxBuf:       make([]byte, 256),
 		RxQueueSize: 4,
@@ -234,7 +235,7 @@ func TestConn_OversizedDatagramStallsQueue(t *testing.T) {
 		carrierSize = mtu - 20 // UDP frame budget after IPv4 header.
 	)
 	var conn Conn
-	err := conn.Configure(Config{
+	err := conn.Configure(ConnConfig{
 		RxBuf:       make([]byte, 256),
 		TxBuf:       make([]byte, 256),
 		RxQueueSize: 4,
@@ -337,7 +338,7 @@ func TestConn_MTUBounds(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			var conn Conn
-			err := conn.Configure(Config{
+			err := conn.Configure(ConnConfig{
 				RxBuf:       make([]byte, 256),
 				TxBuf:       make([]byte, 1<<16), // Larger than any payload so only the MTU limits Write.
 				RxQueueSize: 4,
@@ -463,10 +464,113 @@ func TestConn_DemuxRemoteFilter(t *testing.T) {
 	}
 }
 
+// TestConn_DemuxErrors checks Demux error precedence and malformed carriers on a
+// conn opened on port 1234 to 10.0.0.1:8080 with a queue of 4.
+func TestConn_DemuxErrors(t *testing.T) {
+	var (
+		srcRemote = [4]byte{10, 0, 0, 1}
+		srcOther  = [4]byte{10, 0, 0, 9}
+		payload   = []byte("x")
+	)
+	v4Short := makeIPv4UDPCarrier(srcRemote, 8080, 1234, payload)[12:] // 8 byte "IP header" with v4 nibble.
+	v4Short[0] = 0x45
+	v6Short := makeIPv4UDPCarrier(srcRemote, 8080, 1234, payload)
+	v6Short[0] = 0x60 // 20 byte "IP header" with v6 nibble.
+	tests := []struct {
+		name    string
+		fill    int // datagrams queued from remote before the one under test.
+		carrier []byte
+		off     int
+		wantErr error
+	}{
+		{name: "full-other-port", fill: 4, carrier: makeIPv4UDPCarrier(srcRemote, 8080, 4321, payload), off: 20, wantErr: lneto.ErrMismatch},
+		{name: "full-other-ip", fill: 4, carrier: makeIPv4UDPCarrier(srcOther, 8080, 1234, payload), off: 20, wantErr: lneto.ErrMismatch},
+		{name: "full-other-rport", fill: 4, carrier: makeIPv4UDPCarrier(srcRemote, 9999, 1234, payload), off: 20, wantErr: lneto.ErrMismatch},
+		{name: "full-match", fill: 4, carrier: makeIPv4UDPCarrier(srcRemote, 8080, 1234, payload), off: 20, wantErr: lneto.ErrExhausted},
+		{name: "ipv4-header-short", carrier: v4Short, off: 8, wantErr: lneto.ErrTruncatedFrame},
+		{name: "ipv6-header-short", carrier: v6Short, off: 20, wantErr: lneto.ErrTruncatedFrame},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			conn := newTestConn(t)
+			for range tc.fill {
+				err := conn.Demux(makeIPv4UDPCarrier(srcRemote, 8080, 1234, payload), 20)
+				if err != nil {
+					t.Fatal("fill:", err)
+				}
+			}
+			err := conn.Demux(tc.carrier, tc.off)
+			if err != tc.wantErr {
+				t.Fatalf("Demux got err=%v, want %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// TestConnHandle_Stale checks a handle stops acting on its Conn once the connection
+// it was taken on ends, while the Conn itself serves its new connection.
+func TestConnHandle_Stale(t *testing.T) {
+	raddr := netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, 0, 0, 1}), 8080)
+	tests := []struct {
+		name   string
+		end    func(c *Conn) error // ends handle's connection; nil keeps it.
+		wantOK bool
+	}{
+		{name: "live", wantOK: true},
+		{name: "close", end: func(c *Conn) error { return c.Close() }, wantOK: true}, // Close is not a new connection.
+		{name: "abort", end: func(c *Conn) error { c.Abort(); return nil }},
+		{name: "abort-reopen", end: func(c *Conn) error { c.Abort(); return c.Open(1234, raddr) }},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			conn := newTestConn(t)
+			h := conn.HandleWith(tc.name)
+			if tc.end != nil {
+				if err := tc.end(conn); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if h.IsValid() != tc.wantOK {
+				t.Fatalf("IsValid got %v, want %v", h.IsValid(), tc.wantOK)
+			} else if h.UserData() != tc.name {
+				t.Fatalf("UserData got %v", h.UserData())
+			}
+			if tc.wantOK {
+				return
+			}
+			var buf [8]byte
+			if err := h.SetDeadline(time.Now().Add(time.Second)); err != net.ErrClosed {
+				t.Errorf("SetDeadline got %v", err)
+			}
+			if _, err := h.Write(buf[:]); err != net.ErrClosed {
+				t.Errorf("Write got %v", err)
+			}
+			if err := h.WriteTo(buf[:], 1234, raddr); err != net.ErrClosed {
+				t.Errorf("WriteTo got %v", err)
+			}
+			if _, err := h.Read(buf[:]); err != net.ErrClosed {
+				t.Errorf("Read got %v", err)
+			}
+			if err := h.Close(); err != net.ErrClosed {
+				t.Errorf("Close got %v", err)
+			}
+			if h.LocalPort() != 0 || h.RemoteAddrPort().IsValid() {
+				t.Errorf("stale handle addr got port=%d remote=%v", h.LocalPort(), h.RemoteAddrPort())
+			}
+			if conn.IsTxClosed() {
+				return // Aborted only: nothing to check on Conn.
+			}
+			if _, err := conn.Write(buf[:]); err != nil {
+				t.Errorf("reopened Conn Write got %v", err) // Stale Close must not have closed it.
+			}
+		})
+	}
+}
+
 func newTestConnBuf(t *testing.T, mtu uint16, bufSize int) *Conn {
 	t.Helper()
 	var conn Conn
-	err := conn.Configure(Config{
+	err := conn.Configure(ConnConfig{
 		RxBuf:       make([]byte, bufSize),
 		TxBuf:       make([]byte, bufSize),
 		RxQueueSize: 4,

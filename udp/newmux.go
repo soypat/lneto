@@ -14,8 +14,8 @@ const (
 	sizeIPv6Header = 40
 )
 
-// Config configures a [Mux] which is the basic building block for all UDP connections.
-type Config struct {
+// ConnConfig configures a [Mux] which is the basic building block for all UDP connections.
+type ConnConfig struct {
 	// RxBuf is the buffer for incoming datagrams.
 	RxBuf []byte
 	// TxBuf is the buffer for outgoing datagrams.
@@ -82,12 +82,10 @@ type Mux struct {
 	txDgrams []dgram
 	// lports are the ranges of local ports. On open a single port is set. More ports added with [Mux.AddLocalPortRange]
 	lports []struct{ start, n uint16 }
-	rport  uint16
 	mtu    uint16
 	// maxPayload is the largest datagram payload that fits in mtu after IP and UDP headers.
 	// Conservatively assumes IPv6 until [Conn.Open] sets the IP family.
 	maxPayload  uint16
-	ipID        uint16
 	remote      addrPort
 	closeCalled bool
 	noRxEmpty   bool
@@ -102,8 +100,6 @@ func (mux *Mux) reset() {
 	mux.txRing.Reset()
 	mux.txDgrams = mux.txDgrams[:0]
 	mux.lports = mux.lports[:0]
-	mux.ipID = 0
-	mux.rport = 0
 	mux.maxPayload = 0
 	mux.remote = addrPort{}
 	mux.closeCalled = false
@@ -112,7 +108,7 @@ func (mux *Mux) reset() {
 // Configure initializes the handler with the given buffer and queue configuration.
 // Increments the connection ID, invalidating any prior stack registration.
 // Needs Open call after configuration to work.
-func (mux *Mux) Configure(cfg Config) error {
+func (mux *Mux) Configure(cfg ConnConfig) error {
 	if len(cfg.RxBuf) == 0 || len(cfg.TxBuf) == 0 || cfg.RxQueueSize <= 0 || cfg.TxQueueSize <= 0 ||
 		int(cfg.MTU) <= sizeIPv6Header+sizeHeader {
 		return lneto.ErrInvalidConfig
@@ -228,19 +224,15 @@ func (mux *Mux) Demux(carrierData []byte, frameOffset int) error {
 	if mux.vld.HasError() {
 		return mux.vld.ErrPop()
 	}
-	payload := ufrm.Payload()
-	if mux.FreeInputQueue() == 0 || mux.rxRing.Free() < len(payload) {
-		return lneto.ErrExhausted
-	} else if mux.noRxEmpty && len(payload) == 0 {
-		return lneto.ErrPacketDrop
-	}
-
 	lport := ufrm.DestinationPort()
 	if mux.idxOfRange(lport) < 0 {
 		return lneto.ErrMismatch
 	}
 	peer := addrPort{port: ufrm.SourcePort()}
 	if frameOffset != 0 {
+		if frameOffset < sizeIPv4Header || (carrierData[0]>>4 == 6 && frameOffset < sizeIPv6Header) {
+			return lneto.ErrTruncatedFrame // Too short for IP header source address.
+		}
 		src, _, _, _, err := internal.GetIPAddr(carrierData)
 		if err != nil {
 			return err
@@ -253,6 +245,12 @@ func (mux *Mux) Demux(carrierData []byte, frameOffset int) error {
 		!internal.BytesEqual(peer.ip(), mux.remote.ip()) {
 		// Source IP unknown without IP header; multicast remotes are answered from unicast sources.
 		return lneto.ErrMismatch
+	}
+	payload := ufrm.Payload()
+	if mux.noRxEmpty && len(payload) == 0 {
+		return lneto.ErrPacketDrop
+	} else if mux.FreeInputQueue() == 0 || mux.rxRing.Free() < len(payload) {
+		return lneto.ErrExhausted
 	}
 	if len(payload) > 0 {
 		mux.rxRing.Write(payload)
@@ -290,11 +288,10 @@ func (mux *Mux) Encapsulate(carrierData []byte, offsetToIP, offsetToFrame int) (
 	ufrm.SetDestinationPort(dg.peer.port)
 	ufrm.SetLength(uint16(sizeHeader + dlen))
 	if offsetToIP >= 0 && dg.peer.addrlen != 0 {
-		err = internal.SetIPAddrs(carrierData[offsetToIP:], mux.ipID, nil, dg.peer.ip())
+		err = internal.SetIPAddrs(carrierData[offsetToIP:], 0, nil, dg.peer.ip()) // IP layer owns ID.
 		if err != nil {
 			return 0, err
 		}
-		mux.ipID++
 	}
 	return sizeHeader + dlen, nil
 }
