@@ -282,13 +282,18 @@ func TestConn_OversizedDatagramStallsQueue(t *testing.T) {
 	}
 }
 
+// makeIPv4UDPCarrier builds a minimal IPv4 header from src followed by a UDP frame.
+func makeIPv4UDPCarrier(src [4]byte, sport, dport uint16, payload []byte) []byte {
+	carrier := make([]byte, 20, 20+8+len(payload))
+	carrier[0] = 0x45 // IPv4, IHL=5.
+	copy(carrier[12:16], src[:])
+	return append(carrier, makeUDPFrame(sport, dport, payload)...)
+}
+
 func TestConn_FrameOffset(t *testing.T) {
 	conn := newTestConn(t)
-	// Demux with an offset simulating IP header before the UDP frame.
-	udpFrame := makeUDPFrame(8080, 1234, []byte("hi"))
-	carrier := make([]byte, 8+len(udpFrame)) // 8 bytes of "IP header" prefix
-	copy(carrier[8:], udpFrame)
-	err := conn.Demux(carrier, 8)
+	carrier := makeIPv4UDPCarrier([4]byte{10, 0, 0, 1}, 8080, 1234, []byte("hi"))
+	err := conn.Demux(carrier, 20)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -391,6 +396,70 @@ func TestConn_MTUReopenFamily(t *testing.T) {
 	_, err = conn.Write(payload[:mtu-48])
 	if err != nil {
 		t.Fatal("IPv6 write:", err)
+	}
+}
+
+// TestConn_WriteExceedsTxBuf checks a datagram within MTU but larger than TxBuf
+// fails permanently instead of retrying forever.
+func TestConn_WriteExceedsTxBuf(t *testing.T) {
+	const bufSize = 64
+	conn := newTestConnBuf(t, ethernet.MaxMTU, bufSize)
+	err := conn.Open(1234, netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, 0, 0, 1}), 8080))
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.SetWriteDeadline(time.Now().Add(time.Second)) // Regression fails instead of hanging.
+	_, err = conn.Write(make([]byte, bufSize+1))
+	if err != lneto.ErrShortBuffer {
+		t.Fatalf("Write(%d) got err=%v, want %v", bufSize+1, err, lneto.ErrShortBuffer)
+	}
+	n, err := conn.Write(make([]byte, bufSize))
+	if err != nil || n != bufSize {
+		t.Fatalf("Write(%d) got n=%d err=%v", bufSize, n, err)
+	}
+}
+
+// TestConn_DemuxRemoteFilter checks which sources a conn accepts given its remote.
+func TestConn_DemuxRemoteFilter(t *testing.T) {
+	var (
+		remote    = netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, 0, 0, 1}), 8080)
+		mcast     = netip.AddrPortFrom(netip.AddrFrom4([4]byte{224, 0, 0, 251}), 5353)
+		srcRemote = [4]byte{10, 0, 0, 1}
+		srcOther  = [4]byte{10, 0, 0, 9}
+	)
+	tests := []struct {
+		name    string
+		remote  netip.AddrPort
+		src     [4]byte
+		sport   uint16
+		noIP    bool // Demux at offset 0: source IP unknown.
+		wantErr error
+	}{
+		{name: "connected-match", remote: remote, src: srcRemote, sport: 8080},
+		{name: "connected-other-ip", remote: remote, src: srcOther, sport: 8080, wantErr: lneto.ErrMismatch},
+		{name: "connected-other-port", remote: remote, src: srcRemote, sport: 9999, wantErr: lneto.ErrMismatch},
+		{name: "connected-no-ip-header", remote: remote, sport: 8080, noIP: true},
+		{name: "connected-no-ip-header-other-port", remote: remote, sport: 9999, noIP: true, wantErr: lneto.ErrMismatch},
+		{name: "multicast-unicast-reply", remote: mcast, src: srcOther, sport: 5353},
+		{name: "multicast-other-port", remote: mcast, src: srcOther, sport: 9999, wantErr: lneto.ErrMismatch},
+		{name: "unconnected-any", src: srcOther, sport: 9999},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			conn := newTestConnBuf(t, ethernet.MaxMTU, 256)
+			err := conn.Open(1234, tc.remote)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.noIP {
+				err = conn.Demux(makeUDPFrame(tc.sport, 1234, []byte("x")), 0)
+			} else {
+				err = conn.Demux(makeIPv4UDPCarrier(tc.src, tc.sport, 1234, []byte("x")), 20)
+			}
+			if err != tc.wantErr {
+				t.Fatalf("Demux got err=%v, want %v", err, tc.wantErr)
+			}
+		})
 	}
 }
 

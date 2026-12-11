@@ -102,7 +102,6 @@ func (mux *Mux) reset() {
 	mux.txRing.Reset()
 	mux.txDgrams = mux.txDgrams[:0]
 	mux.lports = mux.lports[:0]
-	mux.mtu = 0
 	mux.ipID = 0
 	mux.rport = 0
 	mux.maxPayload = 0
@@ -124,9 +123,9 @@ func (mux *Mux) Configure(cfg Config) error {
 	mux.rxRing = internal.Ring{Buf: cfg.RxBuf}
 	mux.txRing = internal.Ring{Buf: cfg.TxBuf}
 	internal.SliceReuse(&mux.rxDgrams, cfg.RxQueueSize)
-	internal.SliceReuse(&mux.rxDgrams, cfg.TxQueueSize)
+	internal.SliceReuse(&mux.txDgrams, cfg.TxQueueSize)
 	mux.rxDgrams = mux.rxDgrams[:0:cfg.RxQueueSize] // Capacity bounds queue.
-	mux.rxDgrams = mux.rxDgrams[:0:cfg.TxQueueSize]
+	mux.txDgrams = mux.txDgrams[:0:cfg.TxQueueSize]
 	return nil
 }
 
@@ -248,11 +247,12 @@ func (mux *Mux) Demux(carrierData []byte, frameOffset int) error {
 		}
 		peer.addrlen = uint8(copy(peer.addr[:], src))
 	}
-	if mux.remote.addrlen != 0 || mux.remote.port != 0 {
-		// Remote address/port set, check strict equality.
-		if !equalAddrPort(&peer, &mux.remote) {
-			return lneto.ErrMismatch
-		}
+	if mux.remote.port != 0 && peer.port != mux.remote.port {
+		return lneto.ErrMismatch
+	} else if peer.addrlen != 0 && mux.remote.addrlen != 0 && !internal.IsMulticastIPAddr(mux.remote.ip()) &&
+		!internal.BytesEqual(peer.ip(), mux.remote.ip()) {
+		// Source IP unknown without IP header; multicast remotes are answered from unicast sources.
+		return lneto.ErrMismatch
 	}
 	if len(payload) > 0 {
 		mux.rxRing.Write(payload)
@@ -303,7 +303,7 @@ func (mux *Mux) Encapsulate(carrierData []byte, offsetToIP, offsetToFrame int) (
 //   - [lneto.ErrExhausted] if no datagram ready to read immediately.
 //   - [net.ErrClosed] if no datagram ready to read and none can arrive.
 func (mux *Mux) ReadNext(b []byte) (n int, lport uint16, raddr netip.AddrPort, err error) {
-	if mux.BufferedOutputQueue() == 0 {
+	if mux.BufferedInputQueue() == 0 {
 		if mux.IsRxClosed() {
 			return 0, 0, raddr, net.ErrClosed
 		}
@@ -352,8 +352,8 @@ func (mux *Mux) WriteTo(b []byte, lport uint16, raddr netip.AddrPort) error {
 }
 
 func (mux *Mux) write(b []byte, lport uint16, peer *addrPort) error {
-	if len(b) > int(mux.maxPayload) {
-		return lneto.ErrShortBuffer
+	if len(b) > int(mux.maxPayload) || len(b) > mux.txRing.Size() {
+		return lneto.ErrShortBuffer // Never fits: retrying would spin forever.
 	} else if mux.FreeOutputQueue() == 0 || mux.FreeOutput() < len(b) {
 		return lneto.ErrExhausted
 	}
