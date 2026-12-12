@@ -24,6 +24,11 @@ func (a Addr) AddrPort() netip.AddrPort { return netip.AddrPort(a) }
 // Conn is an accepted connection. Unsupported on this platform.
 type Conn struct{}
 
+// Dial is unsupported on this platform.
+func (c *Conn) Dial(raddr netip.AddrPort, timeout time.Duration) error {
+	return errors.ErrUnsupported
+}
+
 func (c *Conn) Read(b []byte) (int, error)  { return 0, errors.ErrUnsupported }
 func (c *Conn) Write(b []byte) (int, error) { return 0, errors.ErrUnsupported }
 func (c *Conn) Close() error                { return errors.ErrUnsupported }
