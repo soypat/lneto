@@ -125,11 +125,9 @@ func (conn *Conn) IsClosed() bool {
 	return fullClose
 }
 
+// isClosed reports handle's connection ended or has nothing left to exchange. Caller must hold conn.mu.
 func (conn *Conn) isClosed(handle uint32) bool {
-	conn.mu.Lock()
-	fullClose := conn.mux.IsClosed() || conn.mux.connid.Load() != handle
-	conn.mu.Unlock()
-	return fullClose
+	return conn.mux.IsClosed() || conn.mux.connid.Load() != handle
 }
 
 // LocalPort returns the local port set by [Conn.Open].
@@ -382,7 +380,15 @@ type ConnHandle struct {
 }
 
 // IsValid reports whether the handle's connection can still write or read data from original open connection.
-func (p ConnHandle) IsValid() bool { return p.c != nil && !p.c.isClosed(p.handle) }
+func (p ConnHandle) IsValid() bool {
+	if p.c == nil {
+		return false
+	}
+	p.c.mu.Lock()
+	closed := p.c.isClosed(p.handle)
+	p.c.mu.Unlock()
+	return !closed
+}
 
 // UserData returns the value [ConnHandle] was created with at [Conn.HandleWith].
 func (p ConnHandle) UserData() any { return p.userdata }

@@ -207,7 +207,7 @@ func (mux *Mux) IsTxClosed() bool {
 
 // IsClosed reports if Mux cannot send, receive nor has buffered data.
 func (mux *Mux) IsClosed() bool {
-	return mux.IsTxClosed() && mux.BufferedInput() == 0 // A closed Tx implies closed Rx.
+	return mux.IsTxClosed() && len(mux.rxDgrams) == 0 // A closed Tx implies closed Rx. Count dgrams: empty ones are readable.
 }
 
 // Demux implements [lneto.StackNode]. Writes UDP frame starting at carrierData[frameOffset].
