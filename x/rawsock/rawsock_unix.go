@@ -4,6 +4,7 @@ package rawsock
 
 import (
 	"errors"
+	"io"
 	"net"
 	"net/netip"
 	"syscall"
@@ -45,7 +46,10 @@ type Conn struct {
 	writeDeadline time.Time
 }
 
-// Read reads bytes from the connection into b.
+// Read reads bytes from the connection into b. Once the peer has shut down
+// its side gracefully and every byte it sent has been read, Read returns
+// [io.EOF], unwrapped as the net package returns it. A connection the peer
+// reset fails with ECONNRESET instead.
 func (c *Conn) Read(b []byte) (int, error) {
 	if len(b) == 0 {
 		return 0, nil
@@ -55,7 +59,7 @@ func (c *Conn) Read(b []byte) (int, error) {
 		return 0, c.opError("read", err)
 	}
 	if n == 0 {
-		return 0, syscall.ECONNRESET // Peer closed.
+		return 0, io.EOF // Peer sent FIN.
 	}
 	return n, nil
 }
