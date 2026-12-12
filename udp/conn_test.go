@@ -511,15 +511,23 @@ func TestConn_DemuxErrors(t *testing.T) {
 // it was taken on ends, while the Conn itself serves its new connection.
 func TestConnHandle_Stale(t *testing.T) {
 	raddr := netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, 0, 0, 1}), 8080)
+	closeUnread := func(c *Conn) error {
+		if err := c.Demux(makeUDPFrame(8080, 1234, []byte("x")), 0); err != nil {
+			return err
+		}
+		return c.Close()
+	}
 	tests := []struct {
-		name   string
-		end    func(c *Conn) error // ends handle's connection; nil keeps it.
-		wantOK bool
+		name       string
+		end        func(c *Conn) error // ends handle's connection; nil keeps it.
+		wantOK     bool
+		wantClosed bool
 	}{
 		{name: "live", wantOK: true},
-		{name: "close", end: func(c *Conn) error { return c.Close() }, wantOK: true}, // Close is not a new connection.
-		{name: "abort", end: func(c *Conn) error { c.Abort(); return nil }},
-		{name: "abort-reopen", end: func(c *Conn) error { c.Abort(); return c.Open(1234, raddr) }},
+		{name: "close", end: func(c *Conn) error { return c.Close() }, wantOK: true, wantClosed: true}, // Close is not a new connection.
+		{name: "close-unread", end: closeUnread, wantOK: true},                                         // Datagram left to read.
+		{name: "abort", end: func(c *Conn) error { c.Abort(); return nil }, wantClosed: true},
+		{name: "abort-reopen", end: func(c *Conn) error { c.Abort(); return c.Open(1234, raddr) }, wantClosed: true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -532,6 +540,8 @@ func TestConnHandle_Stale(t *testing.T) {
 			}
 			if h.IsValid() != tc.wantOK {
 				t.Fatalf("IsValid got %v, want %v", h.IsValid(), tc.wantOK)
+			} else if h.IsClosed() != tc.wantClosed {
+				t.Fatalf("IsClosed got %v, want %v", h.IsClosed(), tc.wantClosed)
 			} else if h.UserData() != tc.name {
 				t.Fatalf("UserData got %v", h.UserData())
 			}

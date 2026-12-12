@@ -717,13 +717,6 @@ func TestStackGoListenerHalfOpenTimeout(t *testing.T) {
 // testISS is a [tcp.Listener] ISS func for listeners not driven by a stack.
 func testISS(local, remote netip.AddrPort) tcp.Value { return 1 }
 
-func setIfZero[T comparable](a *T, v T) {
-	var z T
-	if *a == z {
-		*a = v
-	}
-}
-
 // newTestTCPPool returns a pool on stack's clock built from cfg.
 // Zero PoolSize, QueueSize, buffer sizes, timeouts and NewBackoff take test defaults.
 func newTestTCPPool(t testing.TB, stack *StackAsync, cfg TCPPoolConfig) *TCPPool {

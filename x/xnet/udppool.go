@@ -13,7 +13,7 @@ import (
 )
 
 // UDPPool implements [udp.Pool] with all conns and buffers allocated up front.
-// A conn returned with PutUDP is lent again once [udp.Conn.IsRecyclable].
+// A conn returned with PutUDP is lent again once recyclable: aborted, or closed with tx drained.
 type UDPPool struct {
 	mu        sync.Mutex
 	conns     []udp.Conn
@@ -181,7 +181,8 @@ func (p *UDPPool) free(i int) {
 	p.closingAt[i] = 0
 }
 
-// CheckTimeouts frees returned recyclable conns and aborts closed ones holding unsent datagrams past ClosingTimeout.
+// CheckTimeouts frees returned recyclable conns and aborts returned closed ones holding unsent datagrams past ClosingTimeout.
+// Conns still lent are left to their owner.
 func (p *UDPPool) CheckTimeouts() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -191,29 +192,29 @@ func (p *UDPPool) CheckTimeouts() {
 func (p *UDPPool) checkTimeouts() {
 	p.debug("UDPPool:checktimeouts")
 	for i := range p.conns {
-		if p.slots[i] == slotFree {
-			continue
+		if p.slots[i] != slotReturned {
+			continue // Lent conns are their owner's to manage.
 		}
 		conn := &p.conns[i]
+		closing := conn.IsRxClosed() && !conn.IsTxClosed() // Closed with unsent datagrams.
 		switch {
-		case p.isRecyclable(i):
-			p.closingAt[i] = 0
-		case !conn.IsRxClosed() && !conn.IsTxClosed():
-			p.closingAt[i] = 0 // Open conns are never reclaimed.
+		case !closing:
+			// Recyclable: freed below. Returned conns cannot reopen so never open here.
 		case p.closingAt[i] == 0:
-			p.closingAt[i] = p.now() // Closed with unsent datagrams.
+			p.closingAt[i] = p.now() // Start timer of newly closing conn; cleared by free and GetUDP.
 		case p.since(p.closingAt[i]) > p.closingTimeout:
 			p.debug("UDPPool:abort-unsent", slog.Uint64("lport", uint64(conn.LocalPort())), slog.Int("unsent", conn.BufferedOutput()))
 			conn.Abort()
 		}
-		if p.slots[i] == slotReturned && p.isRecyclable(i) {
+		if p.isRecyclable(i) {
 			p.free(i)
 		}
 	}
 }
 
+// isRecyclable reports conn aborted or closed with tx drained. Unread rx is discarded by GetUDP's Abort.
 func (p *UDPPool) isRecyclable(idx int) bool {
-	return p.conns[idx].IsRxClosed() && p.conns[idx].IsTxClosed()
+	return p.conns[idx].IsTxClosed() // Tx closed implies Rx closed.
 }
 
 func (p *UDPPool) since(t int64) time.Duration { return time.Duration(p.now() - t) }

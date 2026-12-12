@@ -17,7 +17,7 @@ type Pool interface {
 	// GetUDP lends an aborted, configured Conn for local and remote (zero remote is unconnected), owned by caller until PutUDP.
 	// Must not block. Denied with [lneto.ErrExhausted] if a Conn may free up later; any other error is final.
 	GetUDP(local, remote netip.AddrPort) (conn *Conn, userData any, err error)
-	// PutUDP ends caller ownership of conn without changing its state. It is lent again once [Conn.IsRecyclable].
+	// PutUDP ends caller ownership of conn without changing its state. It is lent again once the pool deems it recyclable, e.g. aborted, or closed with tx drained.
 	PutUDP(conn *Conn)
 }
 
@@ -379,15 +379,18 @@ type ConnHandle struct {
 	userdata any
 }
 
-// IsValid reports whether the handle's connection can still write or read data from original open connection.
-func (p ConnHandle) IsValid() bool {
+// IsValid reports whether the handle's connection was not reopened or aborted since HandleWith.
+func (p ConnHandle) IsValid() bool { return p.c != nil && p.c.mux.connid.Load() == p.handle }
+
+// IsClosed reports whether the handle's connection ended or can neither send, receive nor be read from.
+func (p ConnHandle) IsClosed() bool {
 	if p.c == nil {
-		return false
+		return true
 	}
 	p.c.mu.Lock()
 	closed := p.c.isClosed(p.handle)
 	p.c.mu.Unlock()
-	return !closed
+	return closed
 }
 
 // UserData returns the value [ConnHandle] was created with at [Conn.HandleWith].
