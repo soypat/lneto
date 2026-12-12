@@ -703,3 +703,42 @@ func TestHeaderV1ParseErrors(t *testing.T) {
 		}
 	}
 }
+
+// TestConnectionClose_Incremental verifies a header arriving in pieces, as
+// one spread over TCP segments does, keeps the connection as the same header
+// arriving whole would: waiting for more data is no reason to close it.
+func TestConnectionClose_Incremental(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		asResponse bool
+		header     string
+		wantClose  bool
+	}{
+		{name: "request keep-alive", header: "GET / HTTP/1.1\r\nHost: test\r\nAccept: */*\r\n\r\n"},
+		{name: "request close", header: "GET / HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n", wantClose: true},
+		{name: "response keep-alive", asResponse: true, header: "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n"},
+		{name: "response close", asResponse: true, header: "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n", wantClose: true},
+		{name: "response http/1.0", asResponse: true, header: "HTTP/1.0 200 OK\r\nContent-Length: 5\r\n\r\n", wantClose: true},
+	} {
+		for _, step := range []int{1, 2, 7, len(tc.header)} {
+			var hdr HeaderV1
+			hdr.Reset(make([]byte, 0, 256), 8)
+			needMore := true
+			var err error
+			for off := 0; needMore && off < len(tc.header); off += step {
+				if err = hdr.ReadFromBytes([]byte(tc.header[off:min(off+step, len(tc.header))])); err != nil {
+					t.Fatal(err)
+				}
+				if needMore, err = hdr.TryParse(tc.asResponse); err != nil && !needMore {
+					t.Fatalf("%s step %d: %v", tc.name, step, err)
+				}
+			}
+			if needMore {
+				t.Fatalf("%s step %d: header incomplete", tc.name, step)
+			}
+			if got := hdr.ConnectionClose(); got != tc.wantClose {
+				t.Errorf("%s step %d: ConnectionClose = %v, want %v", tc.name, step, got, tc.wantClose)
+			}
+		}
+	}
+}
