@@ -197,7 +197,7 @@ func (mux *Mux) LocalPort() uint16 {
 // RemoteAddrPort returns remote address handler Opened with.
 func (mux *Mux) RemoteAddrPort() netip.AddrPort { return mux.remote.netip() }
 
-// IsClosed reports if handler cannot receive more data.
+// IsClosed reports if handler cannot receive more data. User can still read data received previous to closing from buffer.
 func (mux *Mux) IsRxClosed() bool { return len(mux.lports) == 0 || mux.closeCalled }
 
 // IsTxClosed reports if handler cannot send more data.
@@ -205,7 +205,10 @@ func (mux *Mux) IsTxClosed() bool {
 	return len(mux.lports) == 0 || (mux.closeCalled && len(mux.txDgrams) == 0)
 }
 
-func (mux *Mux) isclosed() bool { return mux.IsRxClosed() && mux.IsTxClosed() }
+// IsClosed reports if Mux cannot send, receive nor has buffered data.
+func (mux *Mux) IsClosed() bool {
+	return mux.IsTxClosed() && mux.BufferedInput() == 0 // A closed Tx implies closed Rx.
+}
 
 // Demux implements [lneto.StackNode]. Writes UDP frame starting at carrierData[frameOffset].
 // carrierData starts with IP header if frameOffset is non-zero.

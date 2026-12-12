@@ -101,6 +101,7 @@ func (conn *Conn) AddLocalPortRange(startLocalPort, nPortsInRange uint16) error 
 	return err
 }
 
+// IsClosed reports if handler cannot receive more data. User can still read data received previous to closing from buffer.
 func (conn *Conn) IsRxClosed() bool {
 	conn.mu.Lock()
 	rxClosed := conn.mux.IsRxClosed()
@@ -108,11 +109,27 @@ func (conn *Conn) IsRxClosed() bool {
 	return rxClosed
 }
 
+// IsTxClosed reports if handler cannot send more data.
 func (conn *Conn) IsTxClosed() bool {
 	conn.mu.Lock()
 	txClosed := conn.mux.IsTxClosed()
 	conn.mu.Unlock()
 	return txClosed
+}
+
+// IsClosed reports if Mux cannot send, receive nor has buffered data.
+func (conn *Conn) IsClosed() bool {
+	conn.mu.Lock()
+	fullClose := conn.isClosed(conn.currentHandle())
+	conn.mu.Unlock()
+	return fullClose
+}
+
+func (conn *Conn) isClosed(handle uint32) bool {
+	conn.mu.Lock()
+	fullClose := conn.mux.IsClosed() || conn.mux.connid.Load() != handle
+	conn.mu.Unlock()
+	return fullClose
 }
 
 // LocalPort returns the local port set by [Conn.Open].
@@ -257,9 +274,6 @@ func (conn *Conn) SetReadDeadline(t time.Time) (err error) {
 func (conn *Conn) SetWriteDeadline(t time.Time) (err error) {
 	return conn.setDeadlines(conn.currentHandle(), t, false, true)
 }
-func (conn *Conn) isClosed(handle uint32) bool {
-	return conn.mux.isclosed() || conn.mux.connid.Load() != handle
-}
 
 func (conn *Conn) setDeadlines(handle uint32, t time.Time, read, write bool) (err error) {
 	conn.mu.Lock()
@@ -367,8 +381,8 @@ type ConnHandle struct {
 	userdata any
 }
 
-// IsValid reports whether the handle's connection has not been reopened or aborted since HandleWith.
-func (p ConnHandle) IsValid() bool { return p.c != nil && p.c.mux.connid.Load() == p.handle }
+// IsValid reports whether the handle's connection can still write or read data from original open connection.
+func (p ConnHandle) IsValid() bool { return p.c != nil && !p.c.isClosed(p.handle) }
 
 // UserData returns the value [ConnHandle] was created with at [Conn.HandleWith].
 func (p ConnHandle) UserData() any { return p.userdata }
