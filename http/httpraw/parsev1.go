@@ -142,7 +142,12 @@ func (h *HeaderV1) parseNextHeaders(flags Flags) error {
 	var ss scannerState
 	h.hbuf.parseNextHeaders(&ss, flags)
 	if ss.err != nil {
-		h.hbuf.kv.flags |= flagConnClose
+		if ss.err != ErrNeedMoreData {
+			// A malformed header leaves the stream unusable. Waiting for the
+			// rest of one, as a header spread over TCP segments makes us do,
+			// does not.
+			h.hbuf.kv.flags |= flagConnClose
+		}
 		return ss.err
 	}
 	h.hbuf.kv.flags |= flagDoneParsingHeader

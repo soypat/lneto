@@ -1,6 +1,7 @@
-// Package rawsock listens and reads over Linux sockets through syscalls
-// directly, without the net package. It exists so a server can be measured
-// without net.TCPConn, its netFD and its poller on the path.
+// Package rawsock listens, dials and reads over Linux and Darwin sockets
+// through syscalls directly, without the net package. It exists so a server or
+// client can be measured without net.TCPConn, its netFD and its poller on the
+// path, and so neither allocates per connection.
 //
 // [Conn] and [Listener] implement [net.Conn] and [net.Listener] the way
 // TinyGo's net package does: a connection is its file descriptor plus its

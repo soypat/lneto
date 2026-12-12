@@ -3,6 +3,8 @@
 package rawsock
 
 import (
+	"errors"
+	"io"
 	"net"
 	"net/netip"
 	"syscall"
@@ -30,9 +32,9 @@ func (a Addr) String() string { return netip.AddrPort(a).String() }
 // AddrPort returns the address as a [netip.AddrPort].
 func (a Addr) AddrPort() netip.AddrPort { return netip.AddrPort(a) }
 
-// Conn is an accepted TCP connection over a raw socket file descriptor. It
-// implements [net.Conn], so both an [net/http.Server] and a heapless router can
-// be handed the same connection.
+// Conn is a TCP connection over a raw socket file descriptor, accepted by a
+// [Listener] or made by [Conn.Dial]. It implements [net.Conn], so both an
+// [net/http.Server] and a heapless router can be handed the same connection.
 //
 // Deadlines are enforced by the socket itself through SO_RCVTIMEO and
 // SO_SNDTIMEO: a read that runs out of time fails with a [net.Error] that
@@ -44,7 +46,10 @@ type Conn struct {
 	writeDeadline time.Time
 }
 
-// Read reads bytes from the connection into b.
+// Read reads bytes from the connection into b. Once the peer has shut down
+// its side gracefully and every byte it sent has been read, Read returns
+// [io.EOF], unwrapped as the net package returns it. A connection the peer
+// reset fails with ECONNRESET instead.
 func (c *Conn) Read(b []byte) (int, error) {
 	if len(b) == 0 {
 		return 0, nil
@@ -54,7 +59,7 @@ func (c *Conn) Read(b []byte) (int, error) {
 		return 0, c.opError("read", err)
 	}
 	if n == 0 {
-		return 0, syscall.ECONNRESET // Peer closed.
+		return 0, io.EOF // Peer sent FIN.
 	}
 	return n, nil
 }
@@ -77,7 +82,103 @@ func (c *Conn) Close() error {
 	return syscall.Close(c.fd)
 }
 
-// LocalAddr returns the address the connection was accepted on.
+// Dial connects c to the TCP server listening at raddr, an IPv4 or IPv6
+// address, replacing whatever c held: close a connection before dialing
+// another over the same Conn. A positive timeout bounds the handshake, which
+// then fails with a [net.Error] that reports Timeout; zero waits as long as
+// the kernel keeps retrying it, which is minutes. Nothing is allocated, except
+// on linux/386 and on failure.
+//
+// An IPv4-mapped IPv6 address is dialed over IPv4. An IPv6 address with a zone
+// is not supported.
+func (c *Conn) Dial(raddr netip.AddrPort, timeout time.Duration) error {
+	ip := raddr.Addr().Unmap()
+	raddr = netip.AddrPortFrom(ip, raddr.Port())
+	switch {
+	case !ip.IsValid():
+		return dialError(raddr, syscall.EINVAL)
+	case ip.Zone() != "":
+		return dialError(raddr, errors.ErrUnsupported)
+	}
+	family := syscall.AF_INET
+	if ip.Is6() {
+		family = syscall.AF_INET6
+	}
+	fd, err := syscall.Socket(family, syscall.SOCK_STREAM, syscall.IPPROTO_TCP)
+	if err != nil {
+		return dialError(raddr, err)
+	}
+	local, err := connect(fd, raddr, timeout)
+	if err != nil {
+		syscall.Close(fd)
+		return dialError(raddr, err)
+	}
+	*c = Conn{fd: fd, local: local, remote: Addr(raddr)}
+	return nil
+}
+
+// connect connects fd to raddr and returns the local address the kernel bound
+// it to. The socket is non-blocking for the handshake, so that waiting for it
+// is a poll(2) a timeout can bound and a signal cannot cut short: a blocking
+// connect(2) interrupted by a signal cannot be resumed on every kernel. It is
+// left blocking, as Read and Write expect.
+func connect(fd int, raddr netip.AddrPort, timeout time.Duration) (Addr, error) {
+	if err := syscall.SetNonblock(fd, true); err != nil {
+		return Addr{}, err
+	}
+	err := rawConnect(fd, raddr)
+	if err == syscall.EINPROGRESS || err == syscall.EINTR {
+		// The handshake goes on without us: wait for its outcome.
+		if err = waitWritable(fd, timeout); err == nil {
+			var soerr int
+			soerr, err = syscall.GetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_ERROR)
+			if err == nil && soerr != 0 {
+				err = syscall.Errno(soerr)
+			}
+		}
+	}
+	if err != nil {
+		return Addr{}, err
+	}
+	if err := syscall.SetNonblock(fd, false); err != nil {
+		return Addr{}, err
+	}
+	return sockname(fd)
+}
+
+// waitWritable blocks until fd is writable, which a connecting socket becomes
+// once its handshake succeeds or fails, or until timeout passes. A zero
+// timeout waits indefinitely.
+func waitWritable(fd int, timeout time.Duration) error {
+	var deadline time.Time
+	if timeout > 0 {
+		deadline = time.Now().Add(timeout)
+	}
+	for {
+		var remaining time.Duration
+		if timeout > 0 {
+			remaining = time.Until(deadline)
+			if remaining <= 0 {
+				return errTimeout{}
+			}
+		}
+		ready, err := pollWritable(fd, remaining)
+		switch {
+		case err == syscall.EINTR:
+			// A signal cut the wait short. Wait out the rest.
+		case err != nil:
+			return err
+		case ready:
+			return nil
+		}
+	}
+}
+
+func dialError(raddr netip.AddrPort, err error) error {
+	return &net.OpError{Op: "dial", Net: "tcp", Addr: Addr(raddr), Err: err}
+}
+
+// LocalAddr returns the connection's local address.
 func (c *Conn) LocalAddr() net.Addr { return c.local }
 
 // RemoteAddr returns the peer address of the connection.
