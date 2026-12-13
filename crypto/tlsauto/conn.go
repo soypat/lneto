@@ -19,6 +19,8 @@ type Transport interface {
 	// Generation returns the generation of the connection Transport is bound to and the counter that moves on
 	// when it is reset, i.e. tcp's handle. Views from BufferedData are invalid once current.Load() != initial.
 	// current is read-only, never nil; initial never changes.
+
+	// Genera
 	Generation() (initial uint32, current *atomic.Uint32)
 	// WaitInput blocks until n bytes are buffered. io.EOF once no more can arrive; the read deadline applies.
 	WaitInput(n int) error
@@ -57,6 +59,9 @@ type ConnConfig struct {
 type Conn struct {
 	mu  sync.Mutex // Guards h, rec and app. Never held while blocked on tr.
 	wmu sync.Mutex // Serializes writers so records reach transport in sealed order. Taken before mu.
+	// hmu serializes handshake drivers: held while waiting on the peer, which wmu is not, so Close
+	// and Reset never wait on the peer. Taken before wmu.
+	hmu sync.Mutex
 	h   Handler
 	// Transport set by Open and cleared by Reset only, holding both locks.
 	// Conn methods will often receive this transport in spite of it being a field to omit nil-check and instead rely on [Transport.Generation] method.
@@ -75,6 +80,7 @@ type Conn struct {
 
 // Reset wipes state of Conn and Handler and zeroes used [Transport] buffers.
 // Reset MUST be called before reusing Transport and Conn. A Transport reset under Conn is not written to: its memory may be another connection's.
+// Reset waits on a Write blocked in the Transport: a past write deadline unblocks it.
 func (c *Conn) Reset() {
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
@@ -159,7 +165,9 @@ func (c *Conn) handshake(tr Transport) error {
 		return lneto.ErrBadState
 	}
 
-	c.wmu.Lock() // Writers wait on the handshake; a second caller finds it done.
+	c.hmu.Lock() // Writers wait on the handshake; a second caller finds it done.
+	defer c.hmu.Unlock()
+	c.wmu.Lock() // Released while waiting on the peer in recv.
 	defer c.wmu.Unlock()
 	for {
 		if err := c.flush(tr); err != nil {
@@ -175,7 +183,7 @@ func (c *Conn) handshake(tr Transport) error {
 		case c.rec != nil:
 			err = lneto.ErrBadState // Application data before the handshake's end.
 		default:
-			_, err = c.recv(tr, true)
+			_, err = c.recv(tr, true, true)
 		}
 		c.mu.Unlock()
 		if err != nil {
@@ -187,6 +195,7 @@ func (c *Conn) handshake(tr Transport) error {
 
 // Close owes the peer close_notify, writes it and closes the Transport, which for tcp.Conn is a
 // half-close too: Read goes on until the peer's close_notify. An alert owed is written all the same.
+// Close waits on a Write blocked in the Transport, as tcp.Conn's does: a past write deadline unblocks it.
 func (c *Conn) Close() error {
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
@@ -308,7 +317,7 @@ func (c *Conn) WaitInput(n int) error {
 func (c *Conn) fill(tr Transport, wait bool) error {
 	for len(c.app) == 0 {
 		c.releaseRecord(tr)
-		handled, err := c.recv(tr, wait)
+		handled, err := c.recv(tr, wait, false)
 		if err != nil || !handled && !wait {
 			return err
 		}
@@ -317,8 +326,9 @@ func (c *Conn) fill(tr Transport, wait bool) error {
 }
 
 // recv handles tr's next record, left in transport for app to view when it is application data, waiting
-// for it whole when wait. Called holding mu with no record held; mu is released while transport blocks.
-func (c *Conn) recv(tr Transport, wait bool) (handled bool, err error) {
+// for it whole when wait. Called holding mu with no record held; mu is released while transport blocks,
+// and wmu too when wlocked: Close and Reset need not wait on the peer.
+func (c *Conn) recv(tr Transport, wait, wlocked bool) (handled bool, err error) {
 	for {
 		d0, d1, _ := tr.BufferedData() // Its error is WaitInput's to report: rings return io.EOF when empty.
 		if err := c.isStale(tr); err != nil {
@@ -349,7 +359,13 @@ func (c *Conn) recv(tr Transport, wait bool) (handled bool, err error) {
 			return false, nil
 		}
 		c.mu.Unlock()
+		if wlocked {
+			c.wmu.Unlock()
+		}
 		err = tr.WaitInput(want)
+		if wlocked {
+			c.wmu.Lock() // Taken before mu.
+		}
 		c.mu.Lock()
 		serr := c.isStale(tr)
 		switch {
@@ -397,7 +413,9 @@ func (c *Conn) isStale(currentTr Transport) error {
 // Write seals p into records of up to len(sendBuf) and writes them to the Transport, completing
 // the handshake first. A failed Transport write fails every later Write.
 func (c *Conn) Write(p []byte) (n int, err error) {
-	if err = c.Handshake(); err != nil {
+	if err = c.Handshake(); err == io.EOF {
+		return 0, net.ErrClosed // Session closed: io.EOF is a read's clean end, never a write's.
+	} else if err != nil {
 		return 0, err
 	}
 	c.wmu.Lock()

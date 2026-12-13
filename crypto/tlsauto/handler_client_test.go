@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"slices"
 	"testing"
 
@@ -215,7 +216,7 @@ type handlerStep struct {
 // from its zero value: each returns an error out of state, never panics, and only Reset leaves
 // a failed or closed client.
 func TestHandlerClientLifecycle(t *testing.T) {
-	bad, eof, unexpected := lneto.ErrBadState, io.EOF, tlsraw.AlertUnexpectedMessage
+	bad, eof, unexpected, closed := lneto.ErrBadState, io.EOF, tlsraw.AlertUnexpectedMessage, net.ErrClosed
 	tests := []struct {
 		name  string
 		steps []handlerStep
@@ -239,7 +240,7 @@ func TestHandlerClientLifecycle(t *testing.T) {
 			{hRecv, nil}, {hReset, nil}, {hConfigure, nil}, {hOpen, nil},
 		}},
 		{name: "client closes first", steps: []handlerStep{
-			{hConfigure, nil}, {hOpen, nil}, {hServer, nil}, {hClose, nil}, {hClose, bad}, {hSeal, bad}, {hSendRecord, nil},
+			{hConfigure, nil}, {hOpen, nil}, {hServer, nil}, {hClose, nil}, {hClose, bad}, {hSeal, closed}, {hSendRecord, nil},
 			{hSend, nil}, {hRecv, nil}, {hServerClose, eof}, {hRecv, eof}, {hSend, nil}, {hClose, bad}, {hReset, nil}, {hOpen, nil},
 		}},
 		// Out keys wiped by Close: the alert cannot be sealed and never goes plaintext.
@@ -253,7 +254,7 @@ func TestHandlerClientLifecycle(t *testing.T) {
 		}},
 		{name: "server closes first", steps: []handlerStep{
 			{hConfigure, nil}, {hOpen, nil}, {hServer, nil}, {hServerClose, eof}, {hRecv, eof}, {hSeal, nil}, {hClose, nil},
-			{hSendRecord, nil}, {hSend, nil}, {hSeal, bad}, {hRecv, eof},
+			{hSendRecord, nil}, {hSend, nil}, {hSeal, closed}, {hRecv, eof},
 		}},
 		{name: "failed mid handshake", steps: []handlerStep{
 			{hConfigure, nil}, {hOpen, nil}, {hRecvBad, unexpected}, {hSendRecord, unexpected}, {hSend, unexpected},
@@ -582,7 +583,7 @@ func (test *handlerTest) run(scfg *Config) error {
 		return fmt.Errorf("server read %v for close_notify: %v", desc, err)
 	} else if n, err = client.Send(out); n != 0 || err != nil {
 		return fmt.Errorf("client Send after close_notify: %d %v", n, err)
-	} else if _, _, err = client.Seal(out, []byte("x")); err != lneto.ErrBadState {
+	} else if _, _, err = client.Seal(out, []byte("x")); err != net.ErrClosed {
 		return fmt.Errorf("client Seal after Close: %v", err)
 	}
 	s.reset()

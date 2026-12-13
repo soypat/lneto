@@ -2,6 +2,7 @@ package tlsauto
 
 import (
 	"io"
+	"net"
 
 	"github.com/soypat/lneto"
 	"github.com/soypat/lneto/crypto/tlsraw"
@@ -261,11 +262,14 @@ func (h *HandlerClient) Send(dst []byte) (n int, err error) {
 
 // Seal seals plaintext p as application data records into dst, as much of p as fits, after a
 // KeyUpdate owed or due by the AEAD limit, RFC 8446 5.5. It returns the bytes written to dst and
-// of p consumed. A dst fitting no record returns [lneto.ErrShortBuffer]. Valid connected until Close.
+// of p consumed. A dst fitting no record returns [lneto.ErrShortBuffer]. Valid connected until Close,
+// after which it returns [net.ErrClosed].
 func (h *HandlerClient) Seal(dst, p []byte) (n, np int, err error) {
 	if h.err != nil {
 		return 0, 0, h.err
-	} else if !h.hs.done() || !h.keys.out.HasKeys() {
+	} else if h.hs.ended() || h.hs.done() && !h.keys.out.HasKeys() {
+		return 0, 0, net.ErrClosed // Our close_notify went out, or Close ended the handshake.
+	} else if !h.hs.done() {
 		return 0, 0, lneto.ErrBadState
 	}
 	update := h.oweKeyUpdate || h.keys.out.Seq() >= keyUpdateAfter

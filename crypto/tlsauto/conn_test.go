@@ -354,7 +354,7 @@ type connStep struct {
 // error out of state, never panics, and Reset leaves any state ready to Open again.
 func TestConnLifecycle(t *testing.T) {
 	bad, eof, short := lneto.ErrBadState, io.EOF, lneto.ErrShortBuffer
-	unexpected, deadline := tlsraw.AlertUnexpectedMessage, os.ErrDeadlineExceeded
+	unexpected, deadline, closed := tlsraw.AlertUnexpectedMessage, os.ErrDeadlineExceeded, net.ErrClosed
 	tests := []struct {
 		name  string
 		steps []connStep
@@ -368,19 +368,21 @@ func TestConnLifecycle(t *testing.T) {
 			{cConfigure, nil}, {cOpenSmall, short}, {cOpen, nil}, {cOpen, bad}, {cConfigure, bad},
 		}},
 		{name: "untrusted transport", steps: []connStep{
-			{cConfigure, nil}, {cOpenUntracked, lneto.ErrInvalidConfig}, {cOpenRecycled, net.ErrClosed},
+			{cConfigure, nil}, {cOpenUntracked, lneto.ErrInvalidConfig}, {cOpenRecycled, closed},
 			{cRead, bad}, {cOpen, nil}, {cServer, nil},
 		}},
+		// Writes after Close fail with net.ErrClosed like tcp.Conn's, never io.EOF, a read's clean end.
 		{name: "client closes first", steps: []connStep{
 			{cConfigure, nil}, {cOpen, nil}, {cServer, nil}, {cWrite, nil}, {cRead, deadline}, {cHandshake, nil},
-			{cClose, nil}, {cWrite, bad}, {cClose, bad}, {cServerClose, eof}, {cRead, eof}, {cReset, nil}, {cOpen, nil},
+			{cClose, nil}, {cWrite, closed}, {cClose, bad}, {cServerClose, eof}, {cRead, eof}, {cWrite, closed},
+			{cReset, nil}, {cOpen, nil},
 		}},
 		{name: "server closes first", steps: []connStep{
 			{cConfigure, nil}, {cOpen, nil}, {cServer, nil}, {cServerClose, eof}, {cRead, eof}, {cWrite, nil},
-			{cClose, nil}, {cRead, eof}, {cReset, nil}, {cOpen, nil},
+			{cClose, nil}, {cRead, eof}, {cWrite, closed}, {cReset, nil}, {cOpen, nil},
 		}},
 		{name: "close mid handshake", steps: []connStep{
-			{cConfigure, nil}, {cOpen, nil}, {cClose, nil}, {cRead, eof}, {cHandshake, eof}, {cWrite, eof},
+			{cConfigure, nil}, {cOpen, nil}, {cClose, nil}, {cRead, eof}, {cHandshake, eof}, {cWrite, closed},
 			{cClose, bad}, {cReset, nil}, {cOpen, nil},
 		}},
 		{name: "failed", steps: []connStep{
@@ -761,6 +763,52 @@ func TestConnResetUnderRead(t *testing.T) {
 				t.Fatalf("new session Handshake: want it waiting on its transport, got %v", err)
 			} else if !bytes.Equal(out2.Bytes(), hello) {
 				t.Fatal("stale Read wrote to the new session's transport")
+			}
+		})
+	}
+}
+
+// TestConnStalledHandshake has the server stall mid handshake with no deadline set: Close and Reset
+// return without waiting on it, and the stalled Handshake ends once input arrives.
+func TestConnStalledHandshake(t *testing.T) {
+	tests := []struct {
+		name          string
+		op            func(c *Conn) error
+		wantHandshake error
+	}{
+		{name: "Close", op: (*Conn).Close, wantHandshake: io.EOF},
+		{name: "Reset", op: func(c *Conn) error { c.Reset(); return nil }, wantHandshake: lneto.ErrBadState},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var c Conn
+			var hc HandlerClient
+			cfg := testConfig(nil)
+			if err := hc.Configure(&cfg, testResources()); err != nil {
+				t.Fatal(err)
+			} else if err = c.Configure(&hc, make([]byte, hc.MinSendBuffer()), nil); err != nil {
+				t.Fatal(err)
+			}
+			src := &blockingStream{waiting: make(chan struct{}), feed: make(chan []byte)}
+			if err := c.Open(newTestTransport(hc.MinRecvBuffer(), 0, src, new(bytes.Buffer))); err != nil {
+				t.Fatal(err)
+			}
+			handshook := make(chan error, 1)
+			go func() { handshook <- c.Handshake() }()
+			<-src.waiting // Handshake waits on a server that never answers.
+			done := make(chan error, 1)
+			go func() { done <- test.op(&c) }()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("%s: %v", test.name, err)
+				}
+			case <-time.After(time.Second):
+				t.Fatalf("%s waits on the stalled Handshake", test.name)
+			}
+			src.feed <- []byte{byte(tlsraw.ContentTypeHandshake), 3, 3, 0, 1} // A header ends the wait.
+			if err := <-handshook; err != test.wantHandshake {
+				t.Fatalf("stalled Handshake: want %v, got %v", test.wantHandshake, err)
 			}
 		})
 	}
