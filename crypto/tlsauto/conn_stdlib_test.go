@@ -1,3 +1,5 @@
+//go:build !tinygo
+
 package tlsauto
 
 import (
@@ -13,15 +15,14 @@ import (
 // it back concurrently, then closes each way: the client's close_notify and FIN, then the server's.
 func TestConnStdlib(t *testing.T) {
 	tests := []struct {
-		name     string
-		size     int  // Bytes echoed.
-		chunk    int  // Most bytes a WaitInput read adds; 0 for no limit.
-		sendBuf  int  // SendBuf length.
-		zeroCopy bool // Read with WaitInput, BufferedData and ReadDiscard.
+		name    string
+		size    int // Bytes echoed.
+		chunk   int // Most bytes a transport read adds; 0 for no limit.
+		sendBuf int // SendBuf length.
 	}{
 		{name: "one byte", size: 1, sendBuf: 4096},
 		{name: "1MiB", size: 1 << 20, sendBuf: 1 << 15},
-		{name: "chunks zero-copy", size: 100000, chunk: 1000, sendBuf: 4096, zeroCopy: true},
+		{name: "chunks", size: 100000, chunk: 1000, sendBuf: 4096},
 	}
 	der, cert := stdlibCert(t)
 	for _, test := range tests {
@@ -86,15 +87,9 @@ func TestConnStdlib(t *testing.T) {
 			var got []byte
 			buf := make([]byte, 1500)
 			for err == nil {
-				if !test.zeroCopy {
-					var n int
-					n, err = c.Read(buf)
-					got = append(got, buf[:n]...)
-				} else if err = c.WaitInput(1); err == nil {
-					data, _, _ := c.BufferedData()
-					got = append(got, data...)
-					c.ReadDiscard(len(data))
-				}
+				var n int
+				n, err = c.Read(buf)
+				got = append(got, buf[:n]...)
 			}
 			if err != io.EOF {
 				t.Fatalf("read %d of %d bytes: %v (%v)", len(got), len(sent), err, connReason(&c))

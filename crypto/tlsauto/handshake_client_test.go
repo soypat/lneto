@@ -22,6 +22,11 @@ import (
 // errStillWaiting is a handshake the server stopped answering: the client never owes its flight.
 var errStillWaiting = errors.New("test: client still waiting on the server")
 
+func errReason(client *HandlerClient) string {
+	alert, side, err := client.ErrReason()
+	return fmt.Sprintf("ErrReason %v %v %v", alert, side, err)
+}
+
 type clientTest struct {
 	name         string
 	client       func(cfg *Config, res *ConnResources) // Changes the client's valid baseline; nil keeps it.

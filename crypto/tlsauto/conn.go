@@ -18,9 +18,7 @@ type Transport interface {
 	lneto.ReaderBuffered
 	// Generation returns the generation of the connection Transport is bound to and the counter that moves on
 	// when it is reset, i.e. tcp's handle. Views from BufferedData are invalid once current.Load() != initial.
-	// current is read-only, never nil; initial never changes.
-
-	// Genera
+	// current is read-only, initial never changes.
 	Generation() (initial uint32, current *atomic.Uint32)
 	// WaitInput blocks until n bytes are buffered. io.EOF once no more can arrive; the read deadline applies.
 	WaitInput(n int) error
@@ -50,8 +48,10 @@ type Handler interface {
 
 var _ Handler = (*HandlerClient)(nil) // compile-time check of interface implementation.
 
-// ConnConfig holds a [Conn]'s optional settings, each off at its zero value. None yet.
+// ConnConfig holds a [Conn]'s optional settings, each off at its zero value.
 type ConnConfig struct {
+	// KeepTransportOpen has [Conn.Close] write close_notify and leave the Transport for its owner to close.
+	KeepTransportOpen bool
 }
 
 // Conn is a concurrency-safe TLS 1.3 connection over a [Transport]. Received records are decrypted
@@ -60,7 +60,7 @@ type Conn struct {
 	mu  sync.Mutex // Guards h, rec and app. Never held while blocked on tr.
 	wmu sync.Mutex // Serializes writers so records reach transport in sealed order. Taken before mu.
 	// hmu serializes handshake drivers: held while waiting on the peer, which wmu is not, so Close
-	// and Reset never wait on the peer. Taken before wmu; BufferedData only tries it, holding mu.
+	// and Reset never wait on the peer. Taken before wmu.
 	hmu sync.Mutex
 	h   Handler
 	// Transport set by Open and cleared by Reset only, holding both locks.
@@ -72,10 +72,13 @@ type Conn struct {
 	gen        uint32
 	genCounter *atomic.Uint32
 
-	sbuf []byte // sendBuf of Configure. Owned by this Conn.
-	rec  []byte // Record in tr's buffer app views; wiped and discarded once app is read. Owned by [Transport].
-	app  []byte // View of unread plaintext of rec. Owned by [Transport].
-	werr error  // A failed tr.Write left a partial record on the wire: writes fail until Reset.
+	sbuf []byte     // sendBuf of Configure. Owned by this Conn.
+	cfg  ConnConfig // cfg of Configure.
+	rec  []byte     // Record in tr's buffer app views; wiped and discarded once app is read. Owned by [Transport].
+	app  []byte     // View of unread plaintext of rec. Owned by [Transport].
+	// Writes fail with werr until Reset: a failed tr.Write left a partial record on the wire, or
+	// [net.ErrClosed] once closed.
+	werr error
 }
 
 // Reset wipes state of Conn and Handler and zeroes used [Transport] buffers.
@@ -118,7 +121,10 @@ func (c *Conn) Configure(h Handler, sendBuf []byte, cfg *ConnConfig) error {
 	case len(sendBuf) < h.MinSendBuffer():
 		return lneto.ErrShortBuffer
 	}
-	c.h, c.sbuf = h, sendBuf
+	c.h, c.sbuf, c.cfg = h, sendBuf, ConnConfig{}
+	if cfg != nil {
+		c.cfg = *cfg
+	}
 	return nil
 }
 
@@ -155,9 +161,9 @@ func (c *Conn) Open(tr Transport) (err error) {
 	return c.write(tr, c.sbuf[:n])
 }
 
-// Handshake completes the handshake, which Read, Write and WaitInput do on their first call.
+// Handshake completes the handshake, which Read and Write do on their first call.
 func (c *Conn) Handshake() error {
-	return c.handshake(c.transport())
+	return c.handshake(c.Transport())
 }
 
 func (c *Conn) handshake(tr Transport) error {
@@ -188,7 +194,7 @@ func (c *Conn) handshake(tr Transport) error {
 		case c.rec != nil:
 			err = lneto.ErrBadState // Application data before the handshake's end.
 		default:
-			_, err = c.recv(tr, true, true)
+			err = c.recv(tr, true)
 		}
 		c.mu.Unlock()
 		if err != nil {
@@ -198,26 +204,38 @@ func (c *Conn) handshake(tr Transport) error {
 	}
 }
 
-// Close owes the peer close_notify, writes it and closes the Transport, which for tcp.Conn is a
-// half-close too: Read goes on until the peer's close_notify. An alert owed is written all the same.
+// Close writes close_notify, or the alert owed after a failure, and closes the Transport unless
+// [ConnConfig.KeepTransportOpen]; for tcp.Conn a half-close: Read goes on until the peer's close_notify.
+// [net.ErrClosed] once closed, [lneto.ErrBadState] with no Transport bound.
 // Close waits on a Write blocked in the Transport, as tcp.Conn's does: a past write deadline unblocks it.
 func (c *Conn) Close() error {
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
 	c.mu.Lock()
 	tr := c._tr
-	if err := c.isStale(tr); err != nil {
+	err := c.isStale(tr)
+	if err == nil && c.werr == net.ErrClosed {
+		err = net.ErrClosed // Closed before, or the Transport refused a write as closed.
+	}
+	if err != nil {
 		c.mu.Unlock()
 		return err
 	}
-	err := c.h.Close()
+	err = c.h.Close()
+	_, _, herr := c.h.ErrReason()
+	if err == lneto.ErrBadState && herr != nil {
+		err = nil // Failed before: the alert owed and the Transport are left to close.
+	}
 	c.mu.Unlock()
-	if ferr := c.flush(tr); err == nil {
-		err = ferr
+	if ferr := c.flush(tr); err == nil && ferr != herr {
+		err = ferr // Send repeats the failure, which is not Close's.
 	}
-	if cerr := tr.Close(); err == nil {
-		err = cerr
+	if !c.cfg.KeepTransportOpen {
+		if cerr := tr.Close(); err == nil {
+			err = cerr
+		}
 	}
+	c.werr = net.ErrClosed
 	return err
 }
 
@@ -230,7 +248,7 @@ func (c *Conn) Read(p []byte) (n int, err error) {
 	c.mu.Lock()
 	tr := c._tr
 	if err = c.isStale(tr); err == nil {
-		err = c.fill(tr, true)
+		err = c.fill(tr)
 	}
 	if err == nil {
 		n = copy(p, c.app)
@@ -251,85 +269,11 @@ func (c *Conn) Read(p []byte) (n int, err error) {
 	return n, err
 }
 
-// BufferedData returns the unread plaintext of the record received, handling buffered records
-// without blocking when there is none. Implements [lneto.ReaderBuffered]. None while Handshake runs.
-// A Transport reset under the view changes it: act on it once ReadDiscard returns nil.
-func (c *Conn) BufferedData() (data0, data1 []byte, err error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	tr := c._tr
-	if tr == nil {
-		return nil, nil, lneto.ErrBadState
-	} else if !c.h.HandshakeDone() {
-		// A record handled here would leave a running Handshake waiting on it. Holding mu, none starts until return.
-		if !c.hmu.TryLock() {
-			return nil, nil, c.isStale(tr)
-		}
-		c.hmu.Unlock()
-	}
-	if err = c.fill(tr, false); err == nil {
-		err = c.isStale(tr)
-	}
-	return c.app, nil, err
-}
-
-// ReadDiscard consumes up to n bytes of BufferedData. Implements [lneto.ReaderBuffered].
-// [net.ErrClosed] if the Transport was reset under the data: drop what was made of it.
-func (c *Conn) ReadDiscard(n int) (int, error) {
-	if n < 0 {
-		return 0, lneto.ErrInvalidLengthField
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	tr := c._tr
-	if err := c.isStale(tr); err != nil {
-		return 0, err
-	}
-	n = min(n, len(c.app))
-	c.app = c.app[n:]
-	if len(c.app) == 0 {
-		c.releaseRecord(tr)
-	}
-	return n, nil
-}
-
-// WaitInput blocks until BufferedData holds n bytes. Records never coalesce: a record holding fewer
-// returns [lneto.ErrShortBuffer], n past SizeInput [lneto.ErrBufferFull]. Conn is no Transport.
-func (c *Conn) WaitInput(n int) error {
-	c.mu.Lock()
-	size := c.sizeInput()
-	c.mu.Unlock()
-	if n > size {
-		return lneto.ErrBufferFull
-	} else if err := c.Handshake(); err != nil {
-		return err
-	}
-	c.mu.Lock()
-	tr := c._tr
-	err := c.isStale(tr)
-	if err == nil {
-		err = c.fill(tr, true)
-	}
-	if err == nil {
-		err = c.isStale(tr)
-	}
-	if err == nil && len(c.app) < n {
-		err = lneto.ErrShortBuffer
-	}
-	c.mu.Unlock()
-	if err != nil && err != lneto.ErrShortBuffer {
-		c.sendOwed(tr, false)
-	}
-	return err
-}
-
-// fill has app view plaintext, handling records until one carries application data or, unless
-// wait, until transport holds no whole record. Called holding mu.
-func (c *Conn) fill(tr Transport, wait bool) error {
+// fill has app view plaintext, handling records until one carries application data. Called holding mu.
+func (c *Conn) fill(tr Transport) error {
 	for len(c.app) == 0 {
 		c.releaseRecord(tr)
-		handled, err := c.recv(tr, wait, false)
-		if err != nil || !handled && !wait {
+		if err := c.recv(tr, false); err != nil {
 			return err
 		}
 	}
@@ -337,37 +281,35 @@ func (c *Conn) fill(tr Transport, wait bool) error {
 }
 
 // recv handles tr's next record, left in transport for app to view when it is application data, waiting
-// for it whole when wait. Called holding mu with no record held; mu is released while transport blocks,
+// for it whole. Called holding mu with no record held; mu is released while transport blocks,
 // and wmu too when wlocked: Close and Reset need not wait on the peer.
-func (c *Conn) recv(tr Transport, wait, wlocked bool) (handled bool, err error) {
+func (c *Conn) recv(tr Transport, wlocked bool) error {
 	for {
 		d0, d1, _ := tr.BufferedData() // Its error is WaitInput's to report: rings return io.EOF when empty.
 		if err := c.isStale(tr); err != nil {
-			return false, err // Checked right before Recv decrypts d0 in place too, narrowing a write to reused memory.
+			return err // Checked right before Recv decrypts d0 in place too, narrowing a write to reused memory.
 		}
 		n, app, err := c.h.Recv(d0)
 		if c.isStale(tr) != nil {
-			return false, net.ErrClosed // Reset under d0: what Recv made of it is not this connection's.
+			return net.ErrClosed // Reset under d0: what Recv made of it is not this connection's.
 		} else if n > 0 {
 			if app != nil {
 				c.rec, c.app = d0[:n], app
 			} else {
 				tr.ReadDiscard(n) // Recv wiped it. An error is a closed tr, which WaitInput reports.
 			}
-			return true, err
+			return err
 		} else if err != nil {
-			return false, err
+			return err
 		}
 		_, _, want, _ := tlsraw.NextRecord(d0) // The record's length once its header is in d0.
 		want = max(want, tlsraw.SizeHeaderRecord)
 		if len(d0)+len(d1) >= want {
 			// The record or its header wraps tr's buffer: join it so Recv checks the header first.
 			if !tr.LinearizeInput() {
-				return false, lneto.ErrUnsupported
+				return lneto.ErrUnsupported
 			}
 			continue
-		} else if !wait {
-			return false, nil
 		}
 		c.mu.Unlock()
 		if wlocked {
@@ -383,12 +325,12 @@ func (c *Conn) recv(tr Transport, wait, wlocked bool) (handled bool, err error) 
 		case serr != nil:
 			err = serr // Conn or tr reset meanwhile: rec, if any, is another Open's.
 		case c.rec != nil:
-			return false, nil // Another reader received a record meanwhile.
+			return nil // Another reader received a record meanwhile.
 		case err == io.EOF:
 			err = io.ErrUnexpectedEOF // Only close_notify ends the stream, RFC 8446 6.1.
 		}
 		if err != nil {
-			return false, err
+			return err
 		}
 	}
 }
@@ -431,7 +373,7 @@ func (c *Conn) Write(p []byte) (n int, err error) {
 	}
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
-	tr := c.transport()
+	tr := c.Transport()
 	if tr == nil {
 		return 0, lneto.ErrBadState
 	} else if c.werr != nil {
@@ -524,16 +466,16 @@ func (c *Conn) ALPN() string {
 
 // SetDeadline sets the Transport's read and write deadlines.
 func (c *Conn) SetDeadline(t time.Time) error {
-	tr := c.transport()
+	tr := c.Transport()
 	if tr == nil {
 		return lneto.ErrBadState
 	}
 	return tr.SetDeadline(t)
 }
 
-// SetReadDeadline sets the Transport's read deadline, which bounds Read, Handshake and WaitInput.
+// SetReadDeadline sets the Transport's read deadline, which bounds Read and Handshake.
 func (c *Conn) SetReadDeadline(t time.Time) error {
-	tr := c.transport()
+	tr := c.Transport()
 	if tr == nil {
 		return lneto.ErrBadState
 	}
@@ -542,33 +484,18 @@ func (c *Conn) SetReadDeadline(t time.Time) error {
 
 // SetWriteDeadline sets the Transport's write deadline, which bounds Write, Handshake and Close.
 func (c *Conn) SetWriteDeadline(t time.Time) error {
-	tr := c.transport()
+	tr := c.Transport()
 	if tr == nil {
 		return lneto.ErrBadState
 	}
 	return tr.SetWriteDeadline(t)
 }
 
-func (c *Conn) transport() Transport {
+// Transport returns the underlying transport being used set in [Conn.Open].
+// Transport is owned by Conn and must not be used until after [Conn.Close] finishes.
+func (c *Conn) Transport() Transport {
 	c.mu.Lock()
 	tr := c._tr
 	c.mu.Unlock()
 	return tr
-}
-
-// LinearizeInput returns false: BufferedData is always one record's contiguous plaintext.
-func (c *Conn) LinearizeInput() bool { return false }
-
-// SizeInput returns the most plaintext a record holds, 0 before Configure.
-func (c *Conn) SizeInput() int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.sizeInput()
-}
-
-func (c *Conn) sizeInput() int {
-	if c.h == nil {
-		return 0
-	}
-	return c.h.MinRecvBuffer() - tlsraw.SizeHeaderRecord - recordSlack
 }

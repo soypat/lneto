@@ -1,3 +1,5 @@
+//go:build !tinygo
+
 package tlsauto
 
 import (
@@ -156,11 +158,6 @@ func (p *pipeReader) recv(client *HandlerClient) ([]byte, error) {
 		}
 		p.filled += m
 	}
-}
-
-func errReason(client *HandlerClient) string {
-	alert, side, err := client.ErrReason()
-	return fmt.Sprintf("ErrReason %v %v %v", alert, side, err)
 }
 
 // x509Verifier trusts one pinned self-signed Ed25519 leaf for the name it holds.

@@ -41,8 +41,6 @@ type testTransport struct {
 	initial uint32
 	// recycleOnView recycles tr once BufferedData handed out a non-empty view.
 	recycleOnView bool
-	// onInput runs once WaitInput took input, before it checks it: another reader getting in first.
-	onInput func()
 }
 
 var (
@@ -133,11 +131,6 @@ func (tr *testTransport) WaitInput(n int) error {
 		if k > 0 {
 			tr.ring.Write(tr.tmp[:k])
 		}
-		tr.mu.Unlock()
-		if k > 0 && tr.onInput != nil {
-			tr.onInput()
-		}
-		tr.mu.Lock()
 		buffered = tr.ring.Buffered()
 		tr.mu.Unlock()
 		if err != nil && buffered < n {
@@ -254,14 +247,14 @@ type connPeer struct {
 	server *testServer
 }
 
-// newConnPeer opens a Conn with a SendBuf of sendBuf bytes, MinSendBuffer when 0, over a ring of
-// MinRecvBuffer+extra bytes, see newTestTransport, and handshakes with a test server.
-func newConnPeer(scfg *Config, sendBuf, extra, skewEnd int) (*connPeer, error) {
+// newConnPeer opens a Conn configured with ccfg and a SendBuf of sendBuf bytes, MinSendBuffer when 0, over
+// a ring of MinRecvBuffer+extra bytes, see newTestTransport, and handshakes with a test server.
+func newConnPeer(scfg *Config, ccfg *ConnConfig, sendBuf, extra, skewEnd int) (*connPeer, error) {
 	p := new(connPeer)
 	cfg := testConfig(nil)
 	if err := p.hc.Configure(&cfg, testResources()); err != nil {
 		return nil, err
-	} else if err = p.c.Configure(&p.hc, make([]byte, max(sendBuf, p.hc.MinSendBuffer())), nil); err != nil {
+	} else if err = p.c.Configure(&p.hc, make([]byte, max(sendBuf, p.hc.MinSendBuffer())), ccfg); err != nil {
 		return nil, err
 	}
 	p.tr = newTestTransport(p.hc.MinRecvBuffer()+extra, skewEnd, &p.in, &p.out)
@@ -379,22 +372,23 @@ func TestConnLifecycle(t *testing.T) {
 			{cRead, bad}, {cOpen, nil}, {cServer, nil},
 		}},
 		// Writes after Close fail with net.ErrClosed like tcp.Conn's, never io.EOF, a read's clean end.
+		// Close succeeds once per Open whatever the session's state; ErrBadState only when unbound.
 		{name: "client closes first", steps: []connStep{
 			{cConfigure, nil}, {cOpen, nil}, {cServer, nil}, {cWrite, nil}, {cRead, deadline}, {cHandshake, nil},
-			{cClose, nil}, {cWrite, closed}, {cClose, bad}, {cServerClose, eof}, {cRead, eof}, {cWrite, closed},
-			{cReset, nil}, {cOpen, nil},
+			{cClose, nil}, {cWrite, closed}, {cClose, closed}, {cServerClose, eof}, {cRead, eof}, {cWrite, closed},
+			{cClose, closed}, {cReset, nil}, {cClose, bad}, {cOpen, nil},
 		}},
 		{name: "server closes first", steps: []connStep{
 			{cConfigure, nil}, {cOpen, nil}, {cServer, nil}, {cServerClose, eof}, {cRead, eof}, {cWrite, nil},
-			{cClose, nil}, {cRead, eof}, {cWrite, closed}, {cReset, nil}, {cOpen, nil},
+			{cClose, nil}, {cRead, eof}, {cWrite, closed}, {cClose, closed}, {cReset, nil}, {cOpen, nil},
 		}},
 		{name: "close mid handshake", steps: []connStep{
 			{cConfigure, nil}, {cOpen, nil}, {cClose, nil}, {cRead, eof}, {cHandshake, eof}, {cWrite, closed},
-			{cClose, bad}, {cReset, nil}, {cOpen, nil},
+			{cClose, closed}, {cReset, nil}, {cOpen, nil},
 		}},
 		{name: "failed", steps: []connStep{
 			{cConfigure, nil}, {cOpen, nil}, {cServerBad, unexpected}, {cRead, unexpected}, {cWrite, unexpected},
-			{cHandshake, unexpected}, {cClose, bad}, {cReset, nil}, {cOpen, nil},
+			{cHandshake, unexpected}, {cClose, nil}, {cClose, closed}, {cRead, unexpected}, {cReset, nil}, {cOpen, nil},
 		}},
 	}
 	scfg := testServerConfig(newTestCred(t, 's'))
@@ -479,9 +473,9 @@ func TestConn(t *testing.T) {
 		chunk     int  // Most bytes a WaitInput read adds; 0 for no limit.
 		sendBuf   int  // SendBuf length; 0 for MinSendBuffer.
 		up, down  int  // Plaintext the client writes and the server sends it.
-		zeroCopy  bool // The client reads with WaitInput, BufferedData and ReadDiscard.
 		keyUpdate bool // The server requests a KeyUpdate before its data.
 		empty     bool // The server sends an empty application data record before its data.
+		keepOpen  bool // ConnConfig.KeepTransportOpen: Close leaves the transport open.
 	}{
 		{name: "one record", up: 100, down: 100},
 		{name: "byte at a time", chunk: 1, up: 10, down: 300},
@@ -491,15 +485,15 @@ func TestConn(t *testing.T) {
 		{name: "roomy ring", extra: 1 << 14, skewEnd: 5000, chunk: 3000, down: 50000},
 		{name: "records past SendBuf", up: 5000, down: 10},
 		{name: "past MaxPlaintext", sendBuf: 1 << 15, up: tlsraw.MaxPlaintext + 1, down: tlsraw.MaxPlaintext + 1},
-		{name: "zero-copy", zeroCopy: true, skewEnd: 1000, chunk: 999, up: 10, down: 40000},
 		{name: "KeyUpdate requested", keyUpdate: true, up: 100, down: 100},
 		{name: "empty record", empty: true, up: 1, down: 1},
-		{name: "empty record zero-copy", empty: true, zeroCopy: true, up: 1, down: 1},
+		{name: "transport kept open", keepOpen: true, up: 100, down: 100},
 	}
 	scfg := testServerConfig(newTestCred(t, 's'))
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			p, err := newConnPeer(&scfg, test.sendBuf, test.extra, test.skewEnd)
+			ccfg := ConnConfig{KeepTransportOpen: test.keepOpen}
+			p, err := newConnPeer(&scfg, &ccfg, test.sendBuf, test.extra, test.skewEnd)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -520,25 +514,9 @@ func TestConn(t *testing.T) {
 			var got []byte
 			buf := make([]byte, 777)
 			for len(got) < len(down) && err == nil {
-				if !test.zeroCopy {
-					var n int
-					n, err = c.Read(buf)
-					got = append(got, buf[:n]...)
-					continue
-				} else if err = c.WaitInput(c.SizeInput() + 1); err != lneto.ErrBufferFull {
-					t.Fatalf("WaitInput past SizeInput: %v", err)
-				} else if err = c.WaitInput(1); err != nil {
-					break
-				}
-				var data, data1 []byte
-				if data, data1, err = c.BufferedData(); len(data) == 0 || data1 != nil {
-					t.Fatalf("BufferedData after WaitInput: %d %d bytes, %v", len(data), len(data1), err)
-				}
-				got = append(got, data...)
 				var n int
-				if n, err = c.ReadDiscard(len(data)); n != len(data) {
-					t.Fatalf("ReadDiscard %d of %d bytes: %v", n, len(data), err)
-				}
+				n, err = c.Read(buf)
+				got = append(got, buf[:n]...)
 			}
 			if err != nil {
 				t.Fatalf("read %d of %d bytes: %v (%v)", len(got), len(down), err, connReason(c))
@@ -568,8 +546,8 @@ func TestConn(t *testing.T) {
 				t.Fatalf("Close: %v", err)
 			} else if desc, err := p.server.readAlert(p.out.Bytes()); err != nil || desc != tlsraw.AlertCloseNotify {
 				t.Fatalf("server read %v for close_notify: %v", desc, err)
-			} else if !p.tr.closed {
-				t.Fatal("Close left the transport open")
+			} else if p.tr.closed == test.keepOpen {
+				t.Fatalf("Close left the transport closed=%v, want %v", p.tr.closed, !test.keepOpen)
 			}
 			p.send(tlsraw.ContentTypeAlert, []byte{1, 0})
 			if n, err := c.Read(buf); n != 0 || err != io.EOF {
@@ -592,10 +570,6 @@ func TestConnTransport(t *testing.T) {
 		tEnd                      // The stream ends after what was sent.
 		tRead                     // Read, of "pong" when it succeeds.
 		tRead1                    // Read of one byte, "p" when it succeeds.
-		tWait4                    // WaitInput(4).
-		tWait5                    // WaitInput(5).
-		tView                     // BufferedData, "pong" when it succeeds.
-		tDiscard                  // ReadDiscard(1).
 		tWrite                    // Write of one byte.
 		tBreakWrite               // Transport writes fail.
 		tFixWrite                 // Transport writes succeed.
@@ -619,12 +593,9 @@ func TestConnTransport(t *testing.T) {
 		{name: "deadline before record", steps: []step{{tRead, deadline}, {tPong, nil}, {tRest, nil}, {tRead, nil}}},
 		{name: "write fails for good", steps: []step{
 			{tBreakWrite, nil}, {tWrite, errTestWrite}, {tFixWrite, nil}, {tWrite, errTestWrite}, {tPong, nil}, {tRest, nil}, {tRead, nil},
+			{tClose, errTestWrite}, {tClose, closed}, {tWrite, closed},
 		}},
-		{name: "WaitInput past record", steps: []step{{tPong, nil}, {tRest, nil}, {tWait5, lneto.ErrShortBuffer}, {tWait4, nil}, {tRead, nil}}},
 		{name: "recycled under Read", steps: []step{{tPong, nil}, {tRest, nil}, {tRead1, nil}, {tRecycle, nil}, {tRead, closed}, {tRead, closed}}},
-		{name: "recycled under WaitInput", steps: []step{{tPong, nil}, {tRest, nil}, {tRead1, nil}, {tRecycle, nil}, {tWait4, closed}}},
-		{name: "recycled under view", steps: []step{{tPong, nil}, {tRest, nil}, {tWait4, nil}, {tView, nil}, {tRecycle, nil}, {tDiscard, closed}}},
-		{name: "recycled before view", steps: []step{{tPong, nil}, {tRest, nil}, {tWait4, nil}, {tView, nil}, {tRecycle, nil}, {tView, closed}}},
 		{name: "recycled under Recv", steps: []step{{tPong, nil}, {tRest, nil}, {tRecycleOnView, nil}, {tRead, closed}}},
 		{name: "recycled before Reset", steps: []step{{tPong, nil}, {tRest, nil}, {tRead1, nil}, {tRecycle, nil}, {tReset, nil}}},
 		{name: "recycled before Write", steps: []step{{tRecycle, nil}, {tWrite, closed}, {tWrite, closed}}},
@@ -633,7 +604,7 @@ func TestConnTransport(t *testing.T) {
 	scfg := testServerConfig(newTestCred(t, 's'))
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			p, err := newConnPeer(&scfg, 0, 0, 0)
+			p, err := newConnPeer(&scfg, nil, 0, 0, 0)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -661,17 +632,6 @@ func TestConnTransport(t *testing.T) {
 					if n, err = p.c.Read(buf[:1]); err == nil && string(buf[:n]) != "p" {
 						t.Fatalf("step %d: read %q", i, buf[:n])
 					}
-				case tWait4:
-					err = p.c.WaitInput(4)
-				case tWait5:
-					err = p.c.WaitInput(5)
-				case tView:
-					var data []byte
-					if data, _, err = p.c.BufferedData(); err == nil && string(data) != "pong" {
-						t.Fatalf("step %d: view %q", i, data)
-					}
-				case tDiscard:
-					_, err = p.c.ReadDiscard(1)
 				case tWrite:
 					_, err = p.c.Write([]byte("x"))
 				case tBreakWrite:
@@ -736,7 +696,7 @@ func TestConnResetUnderRead(t *testing.T) {
 	scfg := testServerConfig(newTestCred(t, 's'))
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			p, err := newConnPeer(&scfg, 0, 0, 0)
+			p, err := newConnPeer(&scfg, nil, 0, 0, 0)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -813,9 +773,20 @@ func TestConnStalledHandshake(t *testing.T) {
 			case <-time.After(time.Second):
 				t.Fatalf("%s waits on the stalled Handshake", test.name)
 			}
-			src.feed <- []byte{byte(tlsraw.ContentTypeHandshake), 3, 3, 0, 1} // A header ends the wait.
-			if err := <-handshook; err != test.wantHandshake {
-				t.Fatalf("stalled Handshake: want %v, got %v", test.wantHandshake, err)
+			select {
+			case src.feed <- []byte{byte(tlsraw.ContentTypeHandshake), 3, 3, 0, 1}: // A header ends the wait.
+			case err := <-handshook:
+				t.Fatalf("stalled Handshake ended before input: %v", err)
+			case <-time.After(time.Second):
+				t.Fatal("stalled Handshake no longer waits on input")
+			}
+			select {
+			case err := <-handshook:
+				if err != test.wantHandshake {
+					t.Fatalf("stalled Handshake: want %v, got %v", test.wantHandshake, err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("stalled Handshake never ends")
 			}
 		})
 	}
@@ -882,47 +853,6 @@ func TestConnResetStalledHandshake(t *testing.T) {
 	}
 }
 
-// TestConnViewMidHandshake has BufferedData called as another goroutine would each time input
-// arrives while Handshake waits on it: it handles none of the handshake's records, whose loss
-// would leave Handshake waiting on bytes the server never sends.
-func TestConnViewMidHandshake(t *testing.T) {
-	scfg := testServerConfig(newTestCred(t, 's'))
-	for _, chunk := range []int{0, 1, 100} {
-		t.Run(fmt.Sprintf("chunk=%d", chunk), func(t *testing.T) {
-			var c Conn
-			var hc HandlerClient
-			cfg := testConfig(nil)
-			if err := hc.Configure(&cfg, testResources()); err != nil {
-				t.Fatal(err)
-			} else if err = c.Configure(&hc, make([]byte, hc.MinSendBuffer()), nil); err != nil {
-				t.Fatal(err)
-			}
-			var in testStream
-			var out bytes.Buffer
-			tr := newTestTransport(hc.MinRecvBuffer(), 0, &in, &out)
-			tr.chunk = chunk
-			if err := c.Open(tr); err != nil {
-				t.Fatal(err)
-			}
-			server, err := connServer(&scfg, out.Bytes(), &in)
-			if err != nil {
-				t.Fatal(err)
-			}
-			out.Reset()
-			tr.onInput = func() {
-				if data, data1, err := c.BufferedData(); len(data) != 0 || data1 != nil || err != nil {
-					t.Errorf("BufferedData mid handshake: %d, %d bytes, %v", len(data), len(data1), err)
-				}
-			}
-			if err = c.Handshake(); err != nil {
-				t.Fatalf("Handshake: %v", err)
-			} else if err = server.read(out.Bytes()); err != nil {
-				t.Fatalf("server read flight: %v", err)
-			}
-		})
-	}
-}
-
 // TestConnHeaderStraddle has a header claiming a record past MaxCiphertext straddle the ring's
 // end: Conn joins it so the client refuses it with record_overflow, never waiting for its body.
 func TestConnHeaderStraddle(t *testing.T) {
@@ -960,7 +890,7 @@ func TestConnHeaderStraddle(t *testing.T) {
 func TestConnAllocs(t *testing.T) {
 	const runs = 50
 	scfg := testServerConfig(newTestCred(t, 's'))
-	p, err := newConnPeer(&scfg, 0, 0, 0)
+	p, err := newConnPeer(&scfg, nil, 0, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
