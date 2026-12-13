@@ -174,11 +174,23 @@ func (h *HeaderV1) parseFirstLine(asResponse bool) (err error) {
 	if len(h.hbuf.kv.buf) > MaxKVBufferLen {
 		return errBufferTooLarge // Offsets would overflow uint16 tokint.
 	}
+	h.hbuf.off = 0 // Parsing first line resets offset.
+	h.hbuf.skipLeadingCRLF()
+	if bytes.IndexByte(h.hbuf.offBuf(), '\n') < 0 {
+		return ErrNeedMoreData // Incomplete line.
+	}
+	b := h.hbuf.scanLine()
+	if len(b) < 5 {
+		if asResponse {
+			return errInvalidResponseLine
+		}
+		return errInvalidRequestLine
+	}
 	flags := h.Flags()
 	if asResponse {
-		h.proto, h.statusCode, h.statusText, flags, err = h.hbuf.parseFirstLineResponse(flags)
+		h.proto, h.statusCode, h.statusText, flags, err = h.hbuf.parseFirstLineResponse(b, flags)
 	} else {
-		h.method, h.requestTarget, h.proto, flags, err = h.hbuf.parseFirstLineRequest(flags)
+		h.method, h.requestTarget, h.proto, flags, err = h.hbuf.parseFirstLineRequest(b, flags)
 	}
 	h.hbuf.kv.flags = flags
 	return err
@@ -247,18 +259,10 @@ func (hb *headerv1Buf) scanUntilByte(c byte) []byte {
 	return buf
 }
 
-func (hb *headerv1Buf) parseFirstLineRequest(initFlags Flags) (method, uri, proto view, flags Flags, err error) {
+func (hb *headerv1Buf) parseFirstLineRequest(b []byte, initFlags Flags) (method, uri, proto view, flags Flags, err error) {
 	debuglog("http:req:scan")
-	hb.off = 0 // Parsing first line resets offset.
-	hb.skipLeadingCRLF()
 	flags = initFlags
-	if bytes.IndexByte(hb.offBuf(), '\n') < 0 {
-		return method, uri, proto, flags, ErrNeedMoreData // Incomplete line.
-	}
-	b := hb.scanLine()
-	if len(b) < 5 {
-		return method, uri, proto, flags, ErrNeedMoreData
-	} else if ctl.IndexAny(b2s(b)) >= 0 {
+	if ctl.IndexAny(b2s(b)) >= 0 {
 		return method, uri, proto, flags, errInvalidRequestLine // No control bytes, bare CR included, RFC 9112 3.
 	}
 	debuglog("http:req:parse")
@@ -298,19 +302,9 @@ func (hb *headerv1Buf) parseFirstLineRequest(initFlags Flags) (method, uri, prot
 	return method, uri, proto, flags, nil
 }
 
-func (hb *headerv1Buf) parseFirstLineResponse(initFlags Flags) (proto, statusCode, statusText view, flags Flags, err error) {
+func (hb *headerv1Buf) parseFirstLineResponse(b []byte, initFlags Flags) (proto, statusCode, statusText view, flags Flags, err error) {
 	debuglog("http:resp:scan")
-	hb.off = 0 // Parsing first line resets offset.
-	hb.skipLeadingCRLF()
 	flags = initFlags
-	if bytes.IndexByte(hb.offBuf(), '\n') < 0 {
-		return proto, statusCode, statusText, flags, ErrNeedMoreData // Incomplete line.
-	}
-	b := hb.scanLine()
-	if len(b) < 5 {
-		return proto, statusCode, statusText, flags, ErrNeedMoreData
-	}
-
 	// HTAB allowed in reason-phrase, so reuse ctl excluding \t
 	ctlSearch := b
 	for len(ctlSearch) > 0 {
@@ -328,7 +322,7 @@ func (hb *headerv1Buf) parseFirstLineResponse(initFlags Flags) (proto, statusCod
 	// Parse protocol (e.g. "HTTP/1.1"), then status code, then status text.
 	protoEnd := bytes.IndexByte(b, ' ')
 	if protoEnd < 0 {
-		return proto, statusCode, statusText, flags, ErrNeedMoreData
+		return proto, statusCode, statusText, flags, errInvalidResponseLine
 	}
 	proto = hb.kv.view(b[:protoEnd]) // Set before version check so caller can name refused version.
 	if !protoIsV1(b2s(b[:protoEnd])) {
