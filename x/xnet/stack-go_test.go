@@ -40,7 +40,7 @@ func (f *fakeTLS) DialTLS(ctx context.Context, conn net.Conn, host string) (net.
 type tlsTransport interface {
 	net.Conn
 	lneto.ReaderBuffered
-	IsValid() bool
+	Generation() (initial uint32, current *atomic.Uint32)
 	WaitInput(n int) error
 	LnetoConn() tcp.ConnHandle
 }

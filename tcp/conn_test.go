@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -213,6 +214,8 @@ func TestConn_PinnedStaleAfterReopen(t *testing.T) {
 	}
 	if stale.IsValid() {
 		t.Error("stale handle valid after reopen")
+	} else if initial, current := stale.Generation(); current == nil || current.Load() == initial {
+		t.Error("stale handle generation valid after reopen")
 	}
 
 	// New connection is untouched by the stale handle.
@@ -227,6 +230,13 @@ func TestConn_PinnedStaleAfterReopen(t *testing.T) {
 		t.Errorf("fresh LocalPort=%d, want 1235", got)
 	} else if !fresh.IsValid() {
 		t.Error("fresh handle invalid")
+	} else if initial, current := fresh.Generation(); current.Load() != initial {
+		t.Error("fresh handle generation invalid")
+	} else if staleInitial, staleCurrent := stale.Generation(); staleCurrent != current || staleInitial == initial {
+		t.Error("stale and fresh handles must share the counter, at different generations")
+	}
+	if _, current := (ConnHandle{}).Generation(); current != nil {
+		t.Error("zero ConnHandle has a generation counter: a Transport over it would never go stale")
 	}
 }
 
@@ -237,7 +247,7 @@ func TestConn_WaitInput(t *testing.T) {
 	type transport interface {
 		lneto.ReaderBuffered
 		WaitInput(n int) error
-		IsValid() bool
+		Generation() (initial uint32, current *atomic.Uint32)
 		io.Writer
 		io.Closer
 		SetDeadline(t time.Time) error
@@ -347,8 +357,8 @@ func TestConn_WaitInput(t *testing.T) {
 				t.Fatalf("WaitInput(%d)=%v, want %v", tt.n, err, tt.wantErr)
 			} else if tr.SizeInput() != sizeRx {
 				t.Fatalf("SizeInput=%d, want %d", tr.SizeInput(), sizeRx)
-			} else if valid := tr.IsValid(); valid == tt.abort {
-				t.Fatalf("Valid=%v, want %v: only reset invalidates views", valid, !tt.abort)
+			} else if initial, current := tr.Generation(); (current.Load() == initial) == tt.abort {
+				t.Fatalf("generation valid=%v, want %v: only reset invalidates views", tt.abort, !tt.abort)
 			} else if err != nil {
 				return
 			}

@@ -651,6 +651,15 @@ type ConnHandle struct {
 // IsValid reports p's connection was not reset since HandleWith. BufferedData view only valid while true- callers should call IsValid after using buffer.
 func (p ConnHandle) IsValid() bool { return p.c != nil && p.c.h.handle.Load() == p.handle }
 
+// Generation returns ConnHandle instantiation handle(uint32) and pointer to [Conn]'s current handle.
+// ConnHandle valid while initial==current.Load(). Users must not mutate current, a Conn reset increments it. Clean close does not increment current.
+func (p ConnHandle) Generation() (initial uint32, current *atomic.Uint32) {
+	if p.c == nil {
+		return p.handle, nil
+	}
+	return p.handle, &p.c.h.handle
+}
+
 // UserData returns the empty interface that [ConnHandle] was created with at [Conn.HandleWith].
 func (p ConnHandle) UserData() any { return p.userdata }
 

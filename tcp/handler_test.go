@@ -2230,6 +2230,7 @@ func TestConn_ReadEOFAfterCleanClose(t *testing.T) {
 			var buf [mtu]byte
 			establish(t, client, server, buf[:])
 			stackID := server.ConnectionID().Load()
+			handle := conn.HandleWith(nil)
 
 			closeServer := func() {
 				t.Helper()
@@ -2282,6 +2283,8 @@ func TestConn_ReadEOFAfterCleanClose(t *testing.T) {
 				t.Fatalf("server state %s, want %s", server.State(), tt.wantState)
 			} else if server.ConnectionID().Load() == stackID {
 				t.Fatal("ConnectionID unchanged after close: stack keeps port registered")
+			} else if initial, current := handle.Generation(); (current.Load() == initial) == tt.abort {
+				t.Fatalf("handle generation valid=%v after close, want %v: only an abort ends what Read drains", !tt.abort, tt.abort)
 			}
 
 			got := make([]byte, 16)
