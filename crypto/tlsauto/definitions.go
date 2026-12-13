@@ -12,7 +12,7 @@ import (
 	"github.com/soypat/lneto/internal"
 )
 
-//go:generate stringer -type=AlertSide -linecomment -output stringers.go .
+//go:generate stringer -type=AlertSide,clientState -linecomment -output stringers.go .
 
 // AlertSide tells who sent the alert behind a failure. Any side but SideOK is a failure.
 // It goes beside the alert because the zero alert, close_notify, is an alert too.
@@ -66,8 +66,9 @@ type Config struct {
 	// [tlsraw.AlertDescription] is the alert sent, e.g. decrypt_error for a bad signature; any other,
 	// close_notify and user_canceled included, sends bad_certificate.
 	Verifier Verifier
-	// SendServerName is sent as SNI when non-empty so the server can pick its certificate. DNS hostname consisting
-	// of labels of letters, digits, '-' and '_'; no IP literal nor trailing dot (RFC 6066 3). Leave empty when dialing IP or as server.
+	// SendServerName is sent as SNI when non-empty so the server can pick its certificate. DNS host
+	// name only, RFC 6066 3: labels of letters, digits, '-' or '_', no IP literal nor trailing dot.
+	// Leave empty when dialing an IP or as server.
 	SendServerName string
 	// ExpectName is the DNS name or IP literal [Verifier] checks the server's leaf against. Never sent over wire. Required for clients.
 	ExpectName string
@@ -146,11 +147,6 @@ type ConnResources struct {
 	// Required [1..4] with distinct IDs and Exchanger instances, since all are keyed at once.
 	// Each share is a key generation per handshake, slow for P-256 on MCUs: offer one group when the server's is known.
 	KeyExchanges []KeyExchange
-	// HandshakeBuf is split in two halves: one reassembles handshake messages,
-	// the other keeps the peer Certificate until CertificateVerify. It is
-	// wiped after the handshake. Required [>= 1024]; each half must fit the whole
-	// Certificate message, so public server chains of 2.5-4 KB need 8192-10240.
-
 	// HandshakeBuf required [>= 1024] reassembles received messages.
 	// It keeps ClientHello until ServerHello and peer Certificate until verify.
 	// Must fit ClientHello, largest ServerHello, certificates and up to 520 bytes
@@ -330,9 +326,6 @@ func (res *ConnResources) zeroize() {
 	}
 	res.suite, res.kex = 0, 0
 }
-
-// certBuf is the half of HandshakeBuf that keeps the peer's Certificate until CertificateVerify.
-func (res *ConnResources) certBuf() []byte { return res.HandshakeBuf[len(res.HandshakeBuf)/2:] }
 
 // recordKeys is the record protection of both directions. The AEADs belong to the negotiated Suite.
 type recordKeys struct {

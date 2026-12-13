@@ -531,18 +531,93 @@ func (e *Encoder) Finished(ks *KeySchedule, secret []byte) []byte {
 
 // SignatureAlgorithms writes a signature_algorithms extension, RFC 8446 4.2.3, offering schemes.
 func (e *Encoder) SignatureAlgorithms(schemes []uint16) {
-	if len(schemes) == 0 {
-		e.Fail(lneto.ErrInvalidLengthField) // supported_signature_algorithms<2..2^16-2>.
+	e.uint16ListExtension(ExtSignatureAlgorithms, schemes)
+}
+
+// StartExtension writes an extension header whose length EndExtension sets.
+func (e *Encoder) StartExtension(typ ExtensionType) (start int) {
+	start = e.Len()
+	e.Uint16(uint16(typ))
+	e.Open(2)
+	return start
+}
+
+// EndExtension sets the length of the extension started at start.
+func (e *Encoder) EndExtension(start int) { e.Close(start+4, 2) } // Past extension_type and length.
+
+// SupportedVersions writes a supported_versions extension, RFC 8446 4.2.1, for TLS 1.3 only:
+// a client's one-entry list, or the version a server selected.
+func (e *Encoder) SupportedVersions(sentByServer bool) {
+	ext := e.StartExtension(ExtSupportedVersions)
+	if !sentByServer {
+		e.Uint8(2)
+	}
+	e.Uint16(VersionTLS13)
+	e.EndExtension(ext)
+}
+
+// SupportedGroups writes a supported_groups extension, RFC 8446 4.2.7, offering groups.
+func (e *Encoder) SupportedGroups(groups []uint16) { e.uint16ListExtension(ExtSupportedGroups, groups) }
+
+// ServerName writes a client's server_name extension, RFC 6066 3, naming one host_name.
+// A server acknowledges it with an empty extension: StartExtension then EndExtension.
+func (e *Encoder) ServerName(host string) {
+	if len(host) == 0 || len(host) > 0xffff-3 {
+		e.Fail(lneto.ErrInvalidLengthField) // HostName<1..2^16-1> in a ServerNameList<1..2^16-1>.
 		return
 	}
-	e.Uint16(uint16(ExtSignatureAlgorithms))
-	ext := e.Open(2)
+	ext := e.StartExtension(ExtServerName)
 	list := e.Open(2)
-	for _, s := range schemes {
-		e.Uint16(s)
-	}
+	e.Uint8(0) // host_name.
+	name := e.Open(2)
+	copy(e.Reserve(len(host)), host) // Reserve is nil once failed. Copying a string allocates no []byte.
+	e.Close(name, 2)
 	e.Close(list, 2)
-	e.Close(ext, 2)
+	e.EndExtension(ext)
+}
+
+// ALPN writes an application_layer_protocol_negotiation extension, RFC 7301 3.1, naming one
+// protocol: the one a client offers, or the one a server selected.
+func (e *Encoder) ALPN(protocol string) {
+	if len(protocol) == 0 || len(protocol) > 255 {
+		e.Fail(lneto.ErrInvalidLengthField) // ProtocolName<1..2^8-1>.
+		return
+	}
+	ext := e.StartExtension(ExtALPN)
+	list := e.Open(2)
+	name := e.Open(1)
+	copy(e.Reserve(len(protocol)), protocol)
+	e.Close(name, 1)
+	e.Close(list, 2)
+	e.EndExtension(ext)
+}
+
+// KeyShareEntry writes a KeyShareEntry, RFC 8446 4.2.8, and returns its shareLen bytes of
+// key_exchange for an Exchanger to fill, or nil if it failed. A client writes one per group
+// in a list it opens in a key_share extension; a server's one entry is the whole extension_data.
+func (e *Encoder) KeyShareEntry(group uint16, shareLen int) (share []byte) {
+	if shareLen <= 0 || shareLen > 0xffff {
+		e.Fail(lneto.ErrInvalidLengthField) // key_exchange<1..2^16-1>.
+		return nil
+	}
+	e.Uint16(group)
+	e.Uint16(uint16(shareLen))
+	return e.Reserve(shareLen)
+}
+
+// uint16ListExtension writes an extension holding a non-empty vector of 16-bit values.
+func (e *Encoder) uint16ListExtension(typ ExtensionType, list []uint16) {
+	if len(list) == 0 {
+		e.Fail(lneto.ErrInvalidLengthField)
+		return
+	}
+	ext := e.StartExtension(typ)
+	vec := e.Open(2)
+	for _, v := range list {
+		e.Uint16(v)
+	}
+	e.Close(vec, 2)
+	e.EndExtension(ext)
 }
 
 // SealRecord protects with hc the content written since StartRecord returned start.
