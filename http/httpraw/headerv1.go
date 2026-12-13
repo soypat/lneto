@@ -12,6 +12,7 @@ const (
 	strHTTP11           = strHTTP1 + "1"
 	strCRLF             = "\r\n"
 	headerCookie        = "Cookie"
+	headerHost          = "Host"
 	headerConnection    = "Connection"
 	headerContentLength = "Content-Length"
 	strClose            = "close"
@@ -34,7 +35,13 @@ const (
 	flagReaderEOF
 	// set if [Header.SetStatus] or [Header.SetStatusInt] has been called.
 	FlagStatusSet
+	flagHostSet
+	// set by [HeaderV1.ConfigParseReadOnly].
+	flagParseReadOnly
 )
+
+// persistentFlags hold configuration and outlive Reset.
+const persistentFlags = flagNoBufferGrow | flagParseReadOnly
 
 // HasAny returns true if any of the argument flags are set.
 func (f Flags) HasAny(checkThese Flags) bool {
@@ -73,6 +80,16 @@ func (h *HeaderV1) Flags() Flags { return h.hbuf.kv.flags }
 // enableBufferGrowth enables growing both the header buffer and the header key/value pair slice.
 func (h *HeaderV1) ConfigBufferGrowth(enableBufferGrowth bool) {
 	h.hbuf.kv.EnableBufferGrowth(enableBufferGrowth)
+}
+
+// ConfigParseReadOnly stops parsing from writing to the buffer. Setting outlives [HeaderV1.Reset].
+// Where the RFC has a recipient replace bytes with SP, read-only parsing fails instead, i.e: response obs-fold, RFC 9112 5.2.
+func (h *HeaderV1) ConfigParseReadOnly(readOnly bool) {
+	if readOnly {
+		h.hbuf.kv.flags |= flagParseReadOnly
+	} else {
+		h.hbuf.kv.flags &^= flagParseReadOnly
+	}
 }
 
 // ParseBytes copies the bytes into buffer and parses the HTTP header. It fails if HTTP header data is incomplete.
@@ -123,7 +140,7 @@ func (h *HeaderV1) TryParse(asResponse bool) (needMoreData bool, err error) {
 			return err == ErrNeedMoreData, err
 		}
 	}
-	err = h.parseNextHeaders(flags)
+	err = h.parseNextHeaders(asResponse)
 	return err == ErrNeedMoreData, err
 }
 
@@ -189,11 +206,6 @@ func (h *HeaderV1) BufferCapacity() int {
 	return cap(h.hbuf.kv.BufferRaw())
 }
 
-// ForEach iterates over header key-value field tuples.
-func (h *HeaderV1) ForEach(cb func(key, value []byte) bool) {
-	h.hbuf.kv.ForEach(cb)
-}
-
 // Reset discards all parsed data and sets the buffer data to buf. This method
 // can be used to avoid copying and growing buffers. Call [HeaderV1.Parse] after setting buffer
 // data with Reset to parse data in-place.
@@ -203,7 +215,6 @@ func (h *HeaderV1) ForEach(cb func(key, value []byte) bool) {
 //	h.Reset(httpHeader, 16); h.Parse() // Parse bytes in place with no copying.
 //	h.Reset(nil) // Reuse buffer previously set in a call to Reset.
 func (h *HeaderV1) Reset(buf []byte, numHeaderCapacity int) {
-	const persistentFlags = flagNoBufferGrow
 	debuglog("http:reset:hbuf")
 	h.hbuf.reset(buf, numHeaderCapacity)
 	if h.Flags().HasAny(flagNoBufferGrow) && h.BufferCapacity() < MinimumHeaderV1BufferLength {
@@ -227,6 +238,16 @@ func (h *HeaderV1) Body() ([]byte, error) {
 		return h.BufferRaw()[h.hbuf.off:], nil
 	}
 	return nil, errUnparsed
+}
+
+// ForEach iterates over header key-value field tuples.
+func (h *HeaderV1) ForEach(cb func(key, value []byte) bool) {
+	h.hbuf.kv.ForEach(cb)
+}
+
+// Add adds a new key-value pair to the HTTP header. Calling Add mangles the buffer.
+func (h *HeaderV1) Add(key, value string) {
+	h.hbuf.kv.appendPair(key, value)
 }
 
 // SetBytes is equivalent to [HeaderV1.Set] but with a []byte value. Does not keep reference to value slice.
@@ -264,15 +285,6 @@ func (h *HeaderV1) GetFold(key string) []byte {
 	return h.hbuf.kv.GetFold(key)
 }
 
-// NormalizeKeys normalizes all header keys. i.e: CONTENT-type -> Content-Type
-func (h *HeaderV1) NormalizeKeys() {
-	for i, kv := range h.hbuf.kv.kvs {
-		if kv.isValidHeader() {
-			NormalizeHeaderKey(h.hbuf.kv.AtKey(i))
-		}
-	}
-}
-
 // ContentLength returns the body length declared by the Content-Length field.
 // If the field is not present then the returned bool is false. Will return error for invalid or non-integer value.
 func (h *HeaderV1) ContentLength() (_ int64, present bool, _ error) {
@@ -289,9 +301,13 @@ func (h *HeaderV1) ContentLength() (_ int64, present bool, _ error) {
 	return int64(n), true, nil
 }
 
-// Add adds a new key-value pair to the HTTP header. Calling Add mangles the buffer.
-func (h *HeaderV1) Add(key, value string) {
-	h.hbuf.kv.appendPair(key, value)
+// NormalizeKeys normalizes all header keys. i.e: CONTENT-type -> Content-Type
+func (h *HeaderV1) NormalizeKeys() {
+	for i, kv := range h.hbuf.kv.kvs {
+		if kv.isValidHeader() {
+			NormalizeHeaderKey(h.hbuf.kv.AtKey(i))
+		}
+	}
 }
 
 // Method returns HTTP request method.

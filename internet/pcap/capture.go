@@ -789,6 +789,7 @@ func (pc *PacketBreakdown) CaptureHTTP(dst []Frame, pkt []byte, bitOffset int) (
 	const asResponse = true
 	const asRequest = false
 	pc.hdr.ConfigBufferGrowth(false)
+	pc.hdr.ConfigParseReadOnly(true) // httpData is the caller's packet.
 	pc.hdr.Reset(httpData, maxCapturedHeaderFields)
 	err := pc.hdr.Parse(asResponse)
 	if err != nil {
