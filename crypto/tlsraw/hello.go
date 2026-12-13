@@ -2,8 +2,10 @@ package tlsraw
 
 import (
 	"encoding/binary"
+	"io"
 
 	"github.com/soypat/lneto"
+	"github.com/soypat/lneto/crypto/internal/lcrypto"
 	"github.com/soypat/lneto/crypto/internal/wire"
 )
 
@@ -164,6 +166,87 @@ func NextKeyShare(body []byte, sentByServer bool) (group NamedGroup, key []byte,
 		return 0, nil, 0, lneto.ErrInvalidLengthField
 	}
 	return group, body[4 : 4+n], 4 + n, nil
+}
+
+// NextCertificateEntry returns the cert_data and extensions of the CertificateEntry at the start of
+// list, the certificate_list of a Certificate message, and its length n, RFC 8446 4.4.2.
+// exts is the extension list without its length prefix.
+func NextCertificateEntry(list []byte) (cert, exts []byte, n int, err error) {
+	if len(list) < 3 {
+		return nil, nil, 0, lneto.ErrTruncatedFrame
+	}
+	certLen := int(list[0])<<16 | int(list[1])<<8 | int(list[2])
+	if certLen == 0 {
+		return nil, nil, 0, lneto.ErrInvalidLengthField // cert_data<1..2^24-1>.
+	} else if certLen > len(list)-3-2 {
+		return nil, nil, 0, lneto.ErrTruncatedFrame // cert_data and the extensions length.
+	}
+	n = 3 + certLen
+	extLen := int(binary.BigEndian.Uint16(list[n:]))
+	if extLen > len(list)-n-2 {
+		return nil, nil, 0, lneto.ErrTruncatedFrame
+	}
+	return list[3:n], list[n+2 : n+2+extLen], n + 2 + extLen, nil
+}
+
+// DecodeCertificate splits a Certificate message body, RFC 8446 4.4.2, into its
+// certificate_request_context and the certificate_list walked by [NextCertificateEntry].
+func DecodeCertificate(body []byte) (reqCtx, list []byte, err error) {
+	if len(body) < 1 || len(body) < 1+int(body[0])+3 {
+		return nil, nil, lneto.ErrTruncatedFrame // Context and the certificate_list length.
+	}
+	ctxEnd := 1 + int(body[0])
+	n := int(body[ctxEnd])<<16 | int(body[ctxEnd+1])<<8 | int(body[ctxEnd+2])
+	if rest := len(body) - ctxEnd - 3; n > rest {
+		return nil, nil, lneto.ErrTruncatedFrame
+	} else if n < rest {
+		return nil, nil, lneto.ErrInvalidLengthField
+	}
+	return body[1:ctxEnd], body[ctxEnd+3:], nil
+}
+
+// DecodeCertificateVerify splits a CertificateVerify message body, RFC 8446 4.4.3, into its scheme and signature.
+func DecodeCertificateVerify(body []byte) (scheme uint16, sig []byte, err error) {
+	if len(body) < 4 {
+		return 0, nil, lneto.ErrTruncatedFrame
+	}
+	if n := int(binary.BigEndian.Uint16(body[2:])); n > len(body)-4 {
+		return 0, nil, lneto.ErrTruncatedFrame
+	} else if n < len(body)-4 {
+		return 0, nil, lneto.ErrInvalidLengthField
+	}
+	return binary.BigEndian.Uint16(body), body[4:], nil
+}
+
+const (
+	cvContextServer = "TLS 1.3, server CertificateVerify"
+	cvContextClient = "TLS 1.3, client CertificateVerify"
+	// SizeCVContentPrefix is the length of the CertificateVerify signed content before the transcript hash, RFC 8446 4.4.3.
+	SizeCVContentPrefix = 64 + len(cvContextServer) + 1
+)
+
+func _() {
+	// SizeCVContentPrefix fits both contexts only if they are the same length.
+	var x [1]struct{}
+	_ = x[len(cvContextServer)-len(cvContextClient)]
+}
+
+// CertificateVerifyContent writes to dst the content a CertificateVerify signs, RFC 8446 4.4.3:
+// 64 spaces, the context of the signer's role, a zero byte and transcriptHash. It panics if dst
+// cannot fit SizeCVContentPrefix+len(transcriptHash).
+func CertificateVerifyContent(dst []byte, sentByServer bool, transcriptHash []byte) []byte {
+	context := cvContextClient
+	if sentByServer {
+		context = cvContextServer
+	}
+	content := dst[:SizeCVContentPrefix+len(transcriptHash)]
+	for i := range 64 {
+		content[i] = 0x20
+	}
+	copy(content[64:], context)
+	content[SizeCVContentPrefix-1] = 0
+	copy(content[SizeCVContentPrefix:], transcriptHash)
+	return content
 }
 
 type ExtensionFrame struct {
@@ -378,6 +461,89 @@ func (e *Encoder) StartRecord(ct ContentType) (start int) {
 }
 
 func (e *Encoder) EndRecord(start int) { e.Close(start+SizeHeaderRecord, 2) }
+
+// Certificate writes a Certificate message, RFC 8446 4.4.2, holding chain's certificates
+// written in place without extensions, and returns it for the transcript. A nil chain
+// writes an empty certificate_list. Errors of chain fail the encoder.
+func (e *Encoder) Certificate(reqCtx []byte, chain lcrypto.CertChain) []byte {
+	msg := e.StartMessage(HandshakeTypeCertificate)
+	if len(reqCtx) > 255 {
+		e.Fail(lneto.ErrInvalidLengthField)
+		return nil
+	}
+	e.Uint8(uint8(len(reqCtx)))
+	e.Bytes(reqCtx)
+	list := e.Open(3)
+	if chain != nil {
+		for i := range chain.NumCerts() {
+			data := e.Open(3)
+			n, err := chain.Cert(e.Rest(), i)
+			if err == io.ErrShortBuffer {
+				err = lneto.ErrShortBuffer // Same error as any write that does not fit.
+			} else if err == nil && n == 0 {
+				err = lneto.ErrInvalidLengthField // cert_data<1..2^24-1>.
+			}
+			if err != nil {
+				e.Fail(err)
+				return nil
+			}
+			e.Advance(n)
+			e.Close(data, 3)
+			e.Uint16(0) // No extensions.
+		}
+	}
+	e.Close(list, 3)
+	return e.EndMessage(msg)
+}
+
+// CertificateVerify writes a CertificateVerify message, RFC 8446 4.4.3, holding signer's
+// signature of content under scheme written in place, and returns it for the transcript.
+// Errors of signer fail the encoder.
+func (e *Encoder) CertificateVerify(scheme uint16, signer lcrypto.Credential, content []byte) []byte {
+	msg := e.StartMessage(HandshakeTypeCertificateVerify)
+	e.Uint16(scheme)
+	sig := e.Open(2)
+	if e.IsFailed() {
+		return nil // Signing is costly: skip it when the message cannot be written anyway.
+	}
+	n, err := signer.Sign(e.Rest(), content, scheme)
+	if err == io.ErrShortBuffer {
+		err = lneto.ErrShortBuffer // Same error as any write that does not fit.
+	}
+	if err != nil {
+		e.Fail(err)
+		return nil
+	}
+	e.Advance(n)
+	e.Close(sig, 2)
+	return e.EndMessage(msg)
+}
+
+// Finished writes a Finished message, RFC 8446 4.4.4, with the verify_data of ks's
+// transcript keyed by secret, and returns it for the transcript. len(secret)==[KeySchedule.Size].
+func (e *Encoder) Finished(ks *KeySchedule, secret []byte) []byte {
+	msg := e.StartMessage(HandshakeTypeFinished)
+	if verify := e.Reserve(ks.Size()); verify != nil {
+		ks.Finished(verify, secret)
+	}
+	return e.EndMessage(msg)
+}
+
+// SignatureAlgorithms writes a signature_algorithms extension, RFC 8446 4.2.3, offering schemes.
+func (e *Encoder) SignatureAlgorithms(schemes []uint16) {
+	if len(schemes) == 0 {
+		e.Fail(lneto.ErrInvalidLengthField) // supported_signature_algorithms<2..2^16-2>.
+		return
+	}
+	e.Uint16(uint16(ExtSignatureAlgorithms))
+	ext := e.Open(2)
+	list := e.Open(2)
+	for _, s := range schemes {
+		e.Uint16(s)
+	}
+	e.Close(list, 2)
+	e.Close(ext, 2)
+}
 
 // SealRecord protects with hc the content written since StartRecord returned start.
 func (e *Encoder) SealRecord(hc *HalfConn, start int, ct ContentType) {

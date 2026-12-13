@@ -11,6 +11,9 @@ import (
 	"github.com/soypat/lneto"
 )
 
+// TODO(soypat): Should we add a paranoid/constanttime flag to encoder and decoder so that
+// their methods work in constant-time? Ask a security expert. Who would consume constant time: tlsauto/tlsraw?
+
 type encoder = Encoder
 type decoder = Decoder
 

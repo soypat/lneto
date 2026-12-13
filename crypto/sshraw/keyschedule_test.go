@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/soypat/lneto"
+	"github.com/soypat/lneto/crypto/internal/lcrypto"
 	"github.com/soypat/lneto/crypto/internal/rfc8448"
 )
 
@@ -167,25 +168,29 @@ func checkSameSeal(t *testing.T, got, want *HalfConn) {
 func TestSetSecretExchanger(t *testing.T) {
 	for _, hashed := range []bool{false, true} {
 		t.Run(fmt.Sprintf("hashed=%v", hashed), func(t *testing.T) {
-			var exC, exS x25519Exchanger
+			exC, exS := newX25519Exchanger(nil), newX25519Exchanger(nil)
 			var qc, qs [32]byte
-			if _, err := exC.ClientGenerateRekey(qc[:], rand.Reader); err != nil {
+			if _, err := exC.ClientGenerateRekey(qc[:], bytes.NewReader(rfc8448.ClientPriv)); err != nil {
 				t.Fatal(err)
 			}
-			priv := exC.priv // Kept to compute the shared secret by hand.
 			var server, client, manual KeySchedule
 			for _, ks := range []*KeySchedule{&server, &client, &manual} {
 				if err := ks.Configure(sha256.New()); err != nil {
 					t.Fatal(err)
 				}
 			}
-			n, err := server.SetServerSecret(&exS, qs[:], qc[:], hashed, rand.Reader)
+			n, err := server.SetServerSecret(exS, qs[:], qc[:], hashed, rand.Reader)
 			if err != nil || n != len(qs) {
 				t.Fatalf("SetServerSecret n=%d err=%v", n, err)
-			} else if err = client.SetClientSecret(&exC, qs[:], hashed); err != nil {
+			} else if err = client.SetClientSecret(exC, qs[:], hashed); err != nil {
 				t.Fatal(err)
 			} else if exS.zeroized != 1 || exC.zeroized != 1 {
 				t.Fatalf("Zeroize calls server=%d client=%d, want 1", exS.zeroized, exC.zeroized)
+			}
+			// Shared secret by hand from the client's private key.
+			priv, err := ecdh.X25519().NewPrivateKey(rfc8448.ClientPriv)
+			if err != nil {
+				t.Fatal(err)
 			}
 			peer, err := ecdh.X25519().NewPublicKey(qs[:])
 			if err != nil {
@@ -219,21 +224,21 @@ func TestSetSecretExchanger(t *testing.T) {
 func TestSetSecretExchangerZeroize(t *testing.T) {
 	errFake := errors.New("fake exchanger failure")
 	var qc [32]byte
-	var exC x25519Exchanger
+	exC := newX25519Exchanger(nil)
 	if _, err := exC.ClientGenerateRekey(qc[:], rand.Reader); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
 		name    string
-		ex      x25519Exchanger
+		ex      *x25519Exchanger
 		dstQS   int
 		server  bool
 		wantErr error
 	}{
-		{"server error", x25519Exchanger{err: errFake}, 32, true, errFake},
-		{"server short share", x25519Exchanger{}, 8, true, lneto.ErrShortBuffer},
-		{"client error", x25519Exchanger{priv: exC.priv, err: errFake}, 0, false, errFake},
-		{"client unkeyed", x25519Exchanger{}, 0, false, lneto.ErrBadState},
+		{"server error", newX25519Exchanger(errFake), 32, true, errFake},
+		{"server short share", newX25519Exchanger(nil), 8, true, lneto.ErrShortBuffer},
+		{"client error", &x25519Exchanger{Exchanger: exC.Exchanger, err: errFake}, 0, false, errFake},
+		{"client unkeyed", newX25519Exchanger(nil), 0, false, lneto.ErrBadState},
 	} {
 		var ks KeySchedule
 		if err := ks.Configure(sha256.New()); err != nil {
@@ -242,12 +247,12 @@ func TestSetSecretExchangerZeroize(t *testing.T) {
 		var err error
 		if tc.server {
 			var n int
-			n, err = ks.SetServerSecret(&tc.ex, make([]byte, tc.dstQS), qc[:], false, rand.Reader)
+			n, err = ks.SetServerSecret(tc.ex, make([]byte, tc.dstQS), qc[:], false, rand.Reader)
 			if n != 0 {
 				t.Errorf("%s: n=%d on error, want 0", tc.name, n)
 			}
 		} else {
-			err = ks.SetClientSecret(&tc.ex, qc[:], false)
+			err = ks.SetClientSecret(tc.ex, qc[:], false)
 		}
 		if !errors.Is(err, tc.wantErr) {
 			t.Errorf("%s: err=%v, want %v", tc.name, err, tc.wantErr)
@@ -257,61 +262,39 @@ func TestSetSecretExchangerZeroize(t *testing.T) {
 	}
 }
 
-// x25519Exchanger is an Exchanger over crypto/ecdh X25519 that counts Zeroize calls.
+// x25519Exchanger wraps rfc8448's x25519 Exchanger to fail with err and count Zeroize calls.
 type x25519Exchanger struct {
-	priv     *ecdh.PrivateKey
-	err      error // Returned by every method when set.
+	lcrypto.Exchanger
+	err      error // Returned by every method but Zeroize when set.
 	zeroized int
+}
+
+func newX25519Exchanger(err error) *x25519Exchanger {
+	return &x25519Exchanger{Exchanger: rfc8448.NewX25519(), err: err}
 }
 
 func (x *x25519Exchanger) ClientGenerateRekey(dst []byte, rand io.Reader) (int, error) {
 	if x.err != nil {
 		return 0, x.err
 	}
-	priv, err := ecdh.X25519().GenerateKey(rand)
-	if err != nil {
-		return 0, err
-	}
-	pub := priv.PublicKey().Bytes()
-	if len(dst) < len(pub) {
-		return 0, lneto.ErrShortBuffer
-	}
-	x.priv = priv
-	return copy(dst, pub), nil
+	return x.Exchanger.ClientGenerateRekey(dst, rand)
 }
 
 func (x *x25519Exchanger) ServerSharedRekey(dstShare, dstShared, clientShare []byte, rand io.Reader) (int, int, error) {
-	n, err := x.ClientGenerateRekey(dstShare, rand)
-	if err != nil {
-		return 0, 0, err
+	if x.err != nil {
+		return 0, 0, x.err
 	}
-	nShared, err := x.ClientShared(dstShared, clientShare)
-	if err != nil {
-		return 0, 0, err
-	}
-	return n, nShared, nil
+	return x.Exchanger.ServerSharedRekey(dstShare, dstShared, clientShare, rand)
 }
 
 func (x *x25519Exchanger) ClientShared(dst, serverShare []byte) (int, error) {
 	if x.err != nil {
 		return 0, x.err
-	} else if x.priv == nil {
-		return 0, lneto.ErrBadState
 	}
-	pub, err := ecdh.X25519().NewPublicKey(serverShare)
-	if err != nil {
-		return 0, err
-	}
-	shared, err := x.priv.ECDH(pub)
-	if err != nil {
-		return 0, err
-	} else if len(dst) < len(shared) {
-		return 0, lneto.ErrShortBuffer
-	}
-	return copy(dst, shared), nil
+	return x.Exchanger.ClientShared(dst, serverShare)
 }
 
-func (x *x25519Exchanger) Zeroize() { x.priv = nil; x.zeroized++ }
+func (x *x25519Exchanger) Zeroize() { x.Exchanger.Zeroize(); x.zeroized++ }
 
 // TestHashECDH checks HashECDH hashes the fields in RFC 5656 4 order followed by K,
 // against a digest computed independently of HashString.
