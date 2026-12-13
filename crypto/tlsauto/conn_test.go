@@ -41,6 +41,8 @@ type testTransport struct {
 	initial uint32
 	// recycleOnView recycles tr once BufferedData handed out a non-empty view.
 	recycleOnView bool
+	// onInput runs once WaitInput took input, before it checks it: another reader getting in first.
+	onInput func()
 }
 
 var (
@@ -131,6 +133,11 @@ func (tr *testTransport) WaitInput(n int) error {
 		if k > 0 {
 			tr.ring.Write(tr.tmp[:k])
 		}
+		tr.mu.Unlock()
+		if k > 0 && tr.onInput != nil {
+			tr.onInput()
+		}
+		tr.mu.Lock()
 		buffered = tr.ring.Buffered()
 		tr.mu.Unlock()
 		if err != nil && buffered < n {
@@ -809,6 +816,108 @@ func TestConnStalledHandshake(t *testing.T) {
 			src.feed <- []byte{byte(tlsraw.ContentTypeHandshake), 3, 3, 0, 1} // A header ends the wait.
 			if err := <-handshook; err != test.wantHandshake {
 				t.Fatalf("stalled Handshake: want %v, got %v", test.wantHandshake, err)
+			}
+		})
+	}
+}
+
+// waitingConn is a net.Conn whose Read signals waiting before blocking on a silent peer.
+type waitingConn struct {
+	net.Conn
+	waiting chan struct{} // Capacity 1: signals the first Read on.
+}
+
+func (c waitingConn) Read(b []byte) (int, error) {
+	select {
+	case c.waiting <- struct{}{}:
+	default:
+	}
+	return c.Conn.Read(b)
+}
+
+// TestConnResetStalledHandshake resets Conn under a Handshake stalled on a silent server with no
+// deadline set, then opens it over another transport: neither Handshake waits on the silent server.
+func TestConnResetStalledHandshake(t *testing.T) {
+	var c Conn
+	var hc HandlerClient
+	cfg := testConfig(nil)
+	if err := hc.Configure(&cfg, testResources()); err != nil {
+		t.Fatal(err)
+	} else if err = c.Configure(&hc, make([]byte, hc.MinSendBuffer()), nil); err != nil {
+		t.Fatal(err)
+	}
+	client, server := net.Pipe()
+	defer server.Close()
+	defer client.Close()
+	src := waitingConn{Conn: client, waiting: make(chan struct{}, 1)}
+	if err := c.Open(newTestTransport(hc.MinRecvBuffer(), 0, src, io.Discard)); err != nil {
+		t.Fatal(err)
+	}
+	stalled := make(chan error, 1)
+	go func() { stalled <- c.Handshake() }()
+	<-src.waiting
+	c.Reset()
+	if err := c.Open(newTestTransport(hc.MinRecvBuffer(), 0, new(testStream), io.Discard)); err != nil {
+		t.Fatal(err)
+	}
+	reopened := make(chan error, 1)
+	go func() { reopened <- c.Handshake() }()
+	timeout := time.After(2 * time.Second)
+	for _, hs := range []struct {
+		name string
+		got  chan error
+		want error
+	}{
+		{name: "reopened", got: reopened, want: os.ErrDeadlineExceeded}, // testStream holds nothing.
+		{name: "stalled", got: stalled, want: lneto.ErrBadState},
+	} {
+		select {
+		case err := <-hs.got:
+			if err != hs.want {
+				t.Fatalf("%s Handshake: want %v, got %v", hs.name, hs.want, err)
+			}
+		case <-timeout:
+			t.Fatalf("%s Handshake waits on the silent server", hs.name)
+		}
+	}
+}
+
+// TestConnViewMidHandshake has BufferedData called as another goroutine would each time input
+// arrives while Handshake waits on it: it handles none of the handshake's records, whose loss
+// would leave Handshake waiting on bytes the server never sends.
+func TestConnViewMidHandshake(t *testing.T) {
+	scfg := testServerConfig(newTestCred(t, 's'))
+	for _, chunk := range []int{0, 1, 100} {
+		t.Run(fmt.Sprintf("chunk=%d", chunk), func(t *testing.T) {
+			var c Conn
+			var hc HandlerClient
+			cfg := testConfig(nil)
+			if err := hc.Configure(&cfg, testResources()); err != nil {
+				t.Fatal(err)
+			} else if err = c.Configure(&hc, make([]byte, hc.MinSendBuffer()), nil); err != nil {
+				t.Fatal(err)
+			}
+			var in testStream
+			var out bytes.Buffer
+			tr := newTestTransport(hc.MinRecvBuffer(), 0, &in, &out)
+			tr.chunk = chunk
+			if err := c.Open(tr); err != nil {
+				t.Fatal(err)
+			}
+			server, err := connServer(&scfg, out.Bytes(), &in)
+			if err != nil {
+				t.Fatal(err)
+			}
+			out.Reset()
+			tr.onInput = func() {
+				if data, data1, err := c.BufferedData(); len(data) != 0 || data1 != nil || err != nil {
+					t.Errorf("BufferedData mid handshake: %d, %d bytes, %v", len(data), len(data1), err)
+				}
+			}
+			if err = c.Handshake(); err != nil {
+				t.Fatalf("Handshake: %v", err)
+			} else if err = server.read(out.Bytes()); err != nil {
+				t.Fatalf("server read flight: %v", err)
 			}
 		})
 	}

@@ -60,7 +60,7 @@ type Conn struct {
 	mu  sync.Mutex // Guards h, rec and app. Never held while blocked on tr.
 	wmu sync.Mutex // Serializes writers so records reach transport in sealed order. Taken before mu.
 	// hmu serializes handshake drivers: held while waiting on the peer, which wmu is not, so Close
-	// and Reset never wait on the peer. Taken before wmu.
+	// and Reset never wait on the peer. Taken before wmu; BufferedData only tries it, holding mu.
 	hmu sync.Mutex
 	h   Handler
 	// Transport set by Open and cleared by Reset only, holding both locks.
@@ -80,13 +80,18 @@ type Conn struct {
 
 // Reset wipes state of Conn and Handler and zeroes used [Transport] buffers.
 // Reset MUST be called before reusing Transport and Conn. A Transport reset under Conn is not written to: its memory may be another connection's.
-// Reset waits on a Write blocked in the Transport: a past write deadline unblocks it.
+// Reset waits on a Write blocked in the Transport: a past write deadline unblocks it. Calls waiting
+// on the peer end: Reset sets a past read deadline on the Transport.
 func (c *Conn) Reset() {
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.releaseRecord(c._tr)
+	if c.isStale(c._tr) == nil {
+		// Handshake may be holding hmu and waiting on peer, so ensure transport terminates.
+		c._tr.SetReadDeadline(time.Unix(1, 0))
+	}
 	if c.h != nil {
 		c.h.Reset()
 	}
@@ -247,7 +252,7 @@ func (c *Conn) Read(p []byte) (n int, err error) {
 }
 
 // BufferedData returns the unread plaintext of the record received, handling buffered records
-// without blocking when there is none. Implements [lneto.ReaderBuffered].
+// without blocking when there is none. Implements [lneto.ReaderBuffered]. None while Handshake runs.
 // A Transport reset under the view changes it: act on it once ReadDiscard returns nil.
 func (c *Conn) BufferedData() (data0, data1 []byte, err error) {
 	c.mu.Lock()
@@ -255,6 +260,12 @@ func (c *Conn) BufferedData() (data0, data1 []byte, err error) {
 	tr := c._tr
 	if tr == nil {
 		return nil, nil, lneto.ErrBadState
+	} else if !c.h.HandshakeDone() {
+		// A record handled here would leave a running Handshake waiting on it. Holding mu, none starts until return.
+		if !c.hmu.TryLock() {
+			return nil, nil, c.isStale(tr)
+		}
+		c.hmu.Unlock()
 	}
 	if err = c.fill(tr, false); err == nil {
 		err = c.isStale(tr)
