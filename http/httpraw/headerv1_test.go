@@ -38,6 +38,7 @@ func TestHeaderV1ReadParse_table(t *testing.T) {
 		checkCloseConn int
 		checkKeys      [][2]string
 		checkTarget    string
+		checkProto     string
 	}{
 		// Leading empty lines.
 		{name: "1 leading empty line", header: "\r\n" + req + "\r\n"},
@@ -74,6 +75,8 @@ func TestHeaderV1ReadParse_table(t *testing.T) {
 		{name: "bad req version 1.10", header: "GET / HTTP/1.10\r\n\r\n", wantParseErr: lneto.ErrUnsupported},
 		{name: "bad resp version 2.0", header: "HTTP/2.0 200 OK\r\n\r\n", asResponse: true, wantParseErr: lneto.ErrUnsupported},
 		{name: "bad resp version 1.10", header: "HTTP/1.10 200 OK\r\n\r\n", asResponse: true, wantParseErr: lneto.ErrUnsupported},
+		{name: "req proto", header: "GET / HTTP/1.0\r\n\r\n", checkProto: "HTTP/1.0"},
+		{name: "resp proto", header: "HTTP/1.0 200 OK\r\n\r\n", asResponse: true, checkProto: "HTTP/1.0"},
 		// Request-target is origin, absolute, authority (CONNECT) or asterisk form, RFC 9112 3.2.
 		{name: "target origin", header: "GET /a?b=1 HTTP/1.1\r\n\r\n", checkTarget: "/a?b=1"},
 		{name: "target asterisk", header: "OPTIONS * HTTP/1.1\r\n\r\n", checkTarget: "*"},
@@ -112,6 +115,9 @@ func TestHeaderV1ReadParse_table(t *testing.T) {
 		}
 		if want := tests[test].checkTarget; want != "" && b2s(header.RequestTarget()) != want {
 			t.Errorf("want target %q, got %q", want, header.RequestTarget())
+		}
+		if want := tests[test].checkProto; want != "" && b2s(header.Protocol()) != want {
+			t.Errorf("want proto %q, got %q", want, header.Protocol())
 		}
 	}
 	for i, test := range tests {

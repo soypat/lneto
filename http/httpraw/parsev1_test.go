@@ -408,6 +408,12 @@ func TestHeader_ResponseRoundTrip(t *testing.T) {
 	if string(text) != "Not Found" {
 		t.Errorf("re-parsed text = %q; want Not Found", text)
 	}
+	buf2, err := hdr2.AppendResponse(nil)
+	if err != nil {
+		t.Fatalf("append re-parsed response: %v", err)
+	} else if string(buf2) != string(buf) {
+		t.Errorf("re-appended response = %q; want %q", buf2, buf)
+	}
 }
 
 func TestHeader_RequestRoundTrip(t *testing.T) {

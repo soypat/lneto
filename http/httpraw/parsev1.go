@@ -176,7 +176,7 @@ func (h *HeaderV1) parseFirstLine(asResponse bool) (err error) {
 	}
 	flags := h.Flags()
 	if asResponse {
-		h.statusCode, h.statusText, flags, err = h.hbuf.parseFirstLineResponse(flags)
+		h.proto, h.statusCode, h.statusText, flags, err = h.hbuf.parseFirstLineResponse(flags)
 	} else {
 		h.method, h.requestTarget, h.proto, flags, err = h.hbuf.parseFirstLineRequest(flags)
 	}
@@ -298,17 +298,17 @@ func (hb *headerv1Buf) parseFirstLineRequest(initFlags Flags) (method, uri, prot
 	return method, uri, proto, flags, nil
 }
 
-func (hb *headerv1Buf) parseFirstLineResponse(initFlags Flags) (statusCode, statusText view, flags Flags, err error) {
+func (hb *headerv1Buf) parseFirstLineResponse(initFlags Flags) (proto, statusCode, statusText view, flags Flags, err error) {
 	debuglog("http:resp:scan")
 	hb.off = 0 // Parsing first line resets offset.
 	hb.skipLeadingCRLF()
 	flags = initFlags
 	if bytes.IndexByte(hb.offBuf(), '\n') < 0 {
-		return statusCode, statusText, flags, ErrNeedMoreData // Incomplete line.
+		return proto, statusCode, statusText, flags, ErrNeedMoreData // Incomplete line.
 	}
 	b := hb.scanLine()
 	if len(b) < 5 {
-		return statusCode, statusText, flags, ErrNeedMoreData
+		return proto, statusCode, statusText, flags, ErrNeedMoreData
 	}
 
 	// HTAB allowed in reason-phrase, so reuse ctl excluding \t
@@ -319,7 +319,7 @@ func (hb *headerv1Buf) parseFirstLineResponse(initFlags Flags) (statusCode, stat
 			break
 		}
 		if ctlSearch[idx] != '\t' {
-			return statusCode, statusText, flags, errInvalidResponseLine
+			return proto, statusCode, statusText, flags, errInvalidResponseLine
 		}
 		ctlSearch = ctlSearch[idx+1:]
 	}
@@ -328,12 +328,13 @@ func (hb *headerv1Buf) parseFirstLineResponse(initFlags Flags) (statusCode, stat
 	// Parse protocol (e.g. "HTTP/1.1"), then status code, then status text.
 	protoEnd := bytes.IndexByte(b, ' ')
 	if protoEnd < 0 {
-		return statusCode, statusText, flags, ErrNeedMoreData
+		return proto, statusCode, statusText, flags, ErrNeedMoreData
 	}
+	proto = hb.kv.view(b[:protoEnd]) // Set before version check so caller can name refused version.
 	if !protoIsV1(b2s(b[:protoEnd])) {
 		// Refused before the fields, as on the request side: a response naming
 		// another version is not one this type can read.
-		return statusCode, statusText, flags | flagNoHTTP11, lneto.ErrUnsupported
+		return proto, statusCode, statusText, flags | flagNoHTTP11, lneto.ErrUnsupported
 	} else if b2s(b[:protoEnd]) == strHTTP10 {
 		flags |= flagNoHTTP11 // HTTP/1.0 defaults to closing; higher minors are 1.1, RFC 9110 6.2.
 	}
@@ -345,15 +346,15 @@ func (hb *headerv1Buf) parseFirstLineResponse(initFlags Flags) (statusCode, stat
 	}
 	code := b[:codeEnd]
 	if len(code) > 3 {
-		return statusCode, statusText, flags, errLongStatusCode
+		return proto, statusCode, statusText, flags, errLongStatusCode
 	} else if len(code) < 3 {
 		// status-code is 3DIGIT, RFC 9112 4. Empty would also have TryParse reparse the first line.
-		return statusCode, statusText, flags, errBadStatusCode
+		return proto, statusCode, statusText, flags, errBadStatusCode
 	}
 	for i := range code {
 		if code[i] > '9' || code[i] < '0' {
 			debuglog("http:resp:invalid-code")
-			return statusCode, statusText, flags, errBadStatusCode
+			return proto, statusCode, statusText, flags, errBadStatusCode
 		}
 	}
 	statusCode = hb.kv.view(code)
@@ -361,7 +362,7 @@ func (hb *headerv1Buf) parseFirstLineResponse(initFlags Flags) (statusCode, stat
 		statusText = hb.kv.view(b[codeEnd+1:]) // Skip space before text.
 	}
 	debuglog("http:resp:done")
-	return statusCode, statusText, flags, nil
+	return proto, statusCode, statusText, flags, nil
 }
 
 func (hb *headerv1Buf) next(ss *scannerState) pairKV {
