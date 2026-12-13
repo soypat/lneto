@@ -120,6 +120,8 @@ jobs:
       - uses: acifani/setup-tinygo@v2
         with:
           tinygo-version: "0.42.0"
+      # setup-tinygo does not set TINYGOROOT; memci.json's linker script path needs it.
+      - run: echo "TINYGOROOT=$(tinygo env TINYGOROOT)" >> "$GITHUB_ENV"
       - uses: soypat/memci@main
         with:
           args: -kind package

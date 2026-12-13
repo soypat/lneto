@@ -12,13 +12,16 @@ on:
 permissions: read-all
 
 jobs:
+  # Runs for pushes to main too: those uploads are the base MemBrowse compares
+  # each pull request against. Only pull requests get a comment.
   comment:
-    if: github.event.workflow_run.event == 'pull_request'
     runs-on: ubuntu-latest
     permissions:
+      actions: read # Download the memci run's artifact.
       contents: read
       pull-requests: write
     steps:
-      - uses: soypat/memci/comment@main
+      - uses: soypat/memci/publish@main
         with:
           run-id: ${{ github.event.workflow_run.id }}
+          membrowse-api-key: ${{ secrets.MEMBROWSE_API_KEY }}
