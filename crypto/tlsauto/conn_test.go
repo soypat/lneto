@@ -9,12 +9,14 @@ import (
 	"os"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/soypat/lneto"
 	"github.com/soypat/lneto/crypto/tlsraw"
 	"github.com/soypat/lneto/internal"
+	"github.com/soypat/lneto/tcp"
 )
 
 var errTestWrite = errors.New("test: transport write failed")
@@ -33,17 +35,23 @@ type testTransport struct {
 	tmp    []byte
 	closed bool
 	closeW func() error // Close calls it when set, i.e. TCPConn.CloseWrite.
-	reset  bool         // Recycled: reads fail like a stale tcp.ConnHandle.
+	// gen moves on when tr's connection is reset, i.e. tcp.Conn's handle: transports over one
+	// reused connection share it. tr is reset, failing like a stale tcp.ConnHandle, once it left initial.
+	gen     *atomic.Uint32
+	initial uint32
 	// recycleOnView recycles tr once BufferedData handed out a non-empty view.
 	recycleOnView bool
 }
 
-var _ Transport = (*testTransport)(nil) // compile-time check of interface implementation.
+var (
+	_ Transport = (*testTransport)(nil) // compile-time check of interface implementation.
+	_ Transport = tcp.ConnHandle{}      // Conn runs over tcp.
+)
 
 // newTestTransport returns a transport of size bytes whose first byte received lands skewEnd
 // bytes before the ring's end, at its start when 0.
 func newTestTransport(size, skewEnd int, src io.Reader, w io.Writer) *testTransport {
-	tr := &testTransport{ring: internal.Ring{Buf: make([]byte, size)}, src: src, w: w, tmp: make([]byte, size)}
+	tr := &testTransport{ring: internal.Ring{Buf: make([]byte, size)}, src: src, w: w, tmp: make([]byte, size), gen: new(atomic.Uint32)}
 	if skewEnd > 0 {
 		tr.ring.Write(make([]byte, size-skewEnd))
 		tr.ring.ReadDiscard(size - skewEnd)
@@ -53,22 +61,28 @@ func newTestTransport(size, skewEnd int, src io.Reader, w io.Writer) *testTransp
 
 // recycle resets tr's connection and has another reuse its buffer, under any view Conn holds. Called holding mu.
 func (tr *testTransport) recycle() {
-	tr.reset = true
+	tr.gen.Add(1)
 	for i := range tr.ring.Buf {
 		tr.ring.Buf[i] = foreign
 	}
 }
 
-func (tr *testTransport) IsValid() bool {
-	tr.mu.Lock()
-	defer tr.mu.Unlock()
-	return !tr.reset
+// isReset reports whether tr's connection was reset since tr was made.
+func (tr *testTransport) isReset() bool { return tr.gen.Load() != tr.initial }
+
+func (tr *testTransport) Generation() (initial uint32, current *atomic.Uint32) {
+	return tr.initial, tr.gen
 }
+
+// untrackedTransport hides its connection's generation: its reuse cannot be detected.
+type untrackedTransport struct{ *testTransport }
+
+func (untrackedTransport) Generation() (uint32, *atomic.Uint32) { return 0, nil }
 
 func (tr *testTransport) BufferedData() (data0, data1 []byte, err error) {
 	tr.mu.Lock()
 	defer tr.mu.Unlock()
-	if tr.reset {
+	if tr.isReset() {
 		return nil, nil, net.ErrClosed
 	}
 	data0, data1, err = tr.ring.BufferedData() // io.EOF when empty: Conn must not take it for the stream's end.
@@ -81,7 +95,7 @@ func (tr *testTransport) BufferedData() (data0, data1 []byte, err error) {
 func (tr *testTransport) ReadDiscard(n int) (int, error) {
 	tr.mu.Lock()
 	defer tr.mu.Unlock()
-	if tr.reset {
+	if tr.isReset() {
 		return 0, net.ErrClosed
 	}
 	return tr.ring.ReadDiscard(n)
@@ -90,7 +104,7 @@ func (tr *testTransport) ReadDiscard(n int) (int, error) {
 func (tr *testTransport) LinearizeInput() bool {
 	tr.mu.Lock()
 	defer tr.mu.Unlock()
-	return !tr.reset && tr.ring.LinearizeInput()
+	return !tr.isReset() && tr.ring.LinearizeInput()
 }
 
 func (tr *testTransport) SizeInput() int { return tr.ring.Size() }
@@ -101,7 +115,7 @@ func (tr *testTransport) WaitInput(n int) error {
 	}
 	for {
 		tr.mu.Lock()
-		buffered, free, reset := tr.ring.Buffered(), tr.ring.Free(), tr.reset
+		buffered, free, reset := tr.ring.Buffered(), tr.ring.Free(), tr.isReset()
 		tr.mu.Unlock()
 		if reset {
 			return net.ErrClosed
@@ -126,14 +140,18 @@ func (tr *testTransport) WaitInput(n int) error {
 }
 
 func (tr *testTransport) Write(b []byte) (int, error) {
-	if tr.closed {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	if tr.closed || tr.isReset() {
 		return 0, net.ErrClosed
 	}
 	return tr.w.Write(b)
 }
 
 func (tr *testTransport) Close() error {
-	if tr.closed {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	if tr.closed || tr.isReset() {
 		return net.ErrClosed
 	}
 	tr.closed = true
@@ -308,6 +326,8 @@ const (
 	cConfigureBare         // Configure with an unconfigured Handler.
 	cOpen                  // Open over a fresh transport.
 	cOpenSmall             // Open over a transport a byte short of MinRecvBuffer.
+	cOpenRecycled          // Open over a transport reset before.
+	cOpenUntracked         // Open over a transport without a generation.
 	cServer                // The server answers the ClientHello; Handshake.
 	cServerBad             // The server sends a record of unknown content type; Handshake.
 	cServerClose           // The server sends close_notify; Read.
@@ -320,7 +340,7 @@ const (
 
 func (op connOp) String() string {
 	return [...]string{cConfigure: "Configure", cConfigureShort: "ConfigureShort", cConfigureBare: "ConfigureBare",
-		cOpen: "Open", cOpenSmall: "OpenSmall", cServer: "server", cServerBad: "server bad record",
+		cOpen: "Open", cOpenSmall: "OpenSmall", cOpenRecycled: "OpenRecycled", cOpenUntracked: "OpenUntracked", cServer: "server", cServerBad: "server bad record",
 		cServerClose: "server close_notify", cHandshake: "Handshake", cRead: "Read", cWrite: "Write",
 		cClose: "Close", cReset: "Reset"}[op]
 }
@@ -346,6 +366,10 @@ func TestConnLifecycle(t *testing.T) {
 		{name: "configure", steps: []connStep{
 			{cConfigureShort, short}, {cConfigureBare, lneto.ErrInvalidConfig}, {cOpen, bad}, {cConfigure, nil},
 			{cConfigure, nil}, {cOpenSmall, short}, {cOpen, nil}, {cOpen, bad}, {cConfigure, bad},
+		}},
+		{name: "untrusted transport", steps: []connStep{
+			{cConfigure, nil}, {cOpenUntracked, lneto.ErrInvalidConfig}, {cOpenRecycled, net.ErrClosed},
+			{cRead, bad}, {cOpen, nil}, {cServer, nil},
 		}},
 		{name: "client closes first", steps: []connStep{
 			{cConfigure, nil}, {cOpen, nil}, {cServer, nil}, {cWrite, nil}, {cRead, deadline}, {cHandshake, nil},
@@ -386,13 +410,21 @@ func TestConnLifecycle(t *testing.T) {
 					err = c.Configure(&hc, sbuf[:len(sbuf)-1], nil)
 				case cConfigureBare:
 					err = c.Configure(new(HandlerClient), sbuf, nil)
-				case cOpen, cOpenSmall:
+				case cOpen, cOpenSmall, cOpenRecycled, cOpenUntracked:
 					size := hc.MinRecvBuffer()
 					if step.op == cOpenSmall {
 						size--
 					}
 					in, out = new(testStream), new(bytes.Buffer)
-					err = c.Open(newTestTransport(size, 0, in, out))
+					tr := newTestTransport(size, 0, in, out)
+					var opened Transport = tr
+					switch step.op {
+					case cOpenRecycled:
+						tr.recycle()
+					case cOpenUntracked:
+						opened = untrackedTransport{tr}
+					}
+					err = c.Open(opened)
 				case cServer:
 					if server, err = connServer(&scfg, out.Bytes(), in); err == nil {
 						out.Reset()
@@ -561,6 +593,7 @@ func TestConnTransport(t *testing.T) {
 		tRecycle                  // Transport reset, its buffer reused by another connection.
 		tRecycleOnView            // Recycle once the transport hands out its next view.
 		tReset                    // Conn.Reset.
+		tClose                    // Conn.Close.
 	)
 	type step struct {
 		op      int
@@ -585,6 +618,8 @@ func TestConnTransport(t *testing.T) {
 		{name: "recycled before view", steps: []step{{tPong, nil}, {tRest, nil}, {tWait4, nil}, {tView, nil}, {tRecycle, nil}, {tView, closed}}},
 		{name: "recycled under Recv", steps: []step{{tPong, nil}, {tRest, nil}, {tRecycleOnView, nil}, {tRead, closed}}},
 		{name: "recycled before Reset", steps: []step{{tPong, nil}, {tRest, nil}, {tRead1, nil}, {tRecycle, nil}, {tReset, nil}}},
+		{name: "recycled before Write", steps: []step{{tRecycle, nil}, {tWrite, closed}, {tWrite, closed}}},
+		{name: "recycled before Close", steps: []step{{tRecycle, nil}, {tClose, closed}}},
 	}
 	scfg := testServerConfig(newTestCred(t, 's'))
 	for _, test := range tests {
@@ -638,18 +673,94 @@ func TestConnTransport(t *testing.T) {
 					p.tr.mu.Lock()
 					p.tr.recycle()
 					p.tr.mu.Unlock()
+					p.out.Reset() // What reaches out from here on goes to the connection that reused the transport.
 				case tRecycleOnView:
 					p.tr.recycleOnView = true
 				case tReset:
 					p.c.Reset()
+				case tClose:
+					err = p.c.Close()
 				}
 				if err != step.wantErr {
 					t.Fatalf("step %d op %d: want error %v, got %v", i, step.op, step.wantErr, err)
 				} else if bytes.IndexByte(buf, foreign) >= 0 {
 					t.Fatalf("step %d op %d: read bytes of the connection that reused the transport", i, step.op)
-				} else if p.tr.reset && bytes.Count(p.tr.ring.Buf, []byte{foreign}) != len(p.tr.ring.Buf) {
+				} else if p.tr.isReset() && bytes.Count(p.tr.ring.Buf, []byte{foreign}) != len(p.tr.ring.Buf) {
 					t.Fatalf("step %d op %d: wrote to the buffer of the connection that reused the transport", i, step.op)
+				} else if p.tr.isReset() && (p.out.Len() > 0 || p.tr.closed) {
+					t.Fatalf("step %d op %d: wrote to or closed the connection that reused the transport", i, step.op)
 				}
+			}
+		})
+	}
+}
+
+// blockingStream is a stream whose Read blocks until fed, signalling waiting on each call.
+type blockingStream struct {
+	waiting chan struct{}
+	feed    chan []byte
+}
+
+func (s *blockingStream) Read(b []byte) (int, error) {
+	s.waiting <- struct{}{}
+	return copy(b, <-s.feed), nil
+}
+
+// TestConnResetUnderRead resets Conn, then maybe opens it again, while a Read waits on the first
+// transport: the stale Read fails without feeding that transport's records to a new session.
+func TestConnResetUnderRead(t *testing.T) {
+	tests := []struct {
+		name string
+		// reopen returns the transport Conn opens after Reset, nil for none. tr1 is the one Read waits on.
+		reopen func(tr1 *testTransport, out *bytes.Buffer) *testTransport
+	}{
+		{name: "reset only"},
+		{name: "reopen over another transport", reopen: func(tr1 *testTransport, out *bytes.Buffer) *testTransport {
+			return newTestTransport(tr1.ring.Size(), 0, new(testStream), out)
+		}},
+		{name: "reopen over the reused connection", reopen: func(tr1 *testTransport, out *bytes.Buffer) *testTransport {
+			tr2 := newTestTransport(tr1.ring.Size(), 0, new(testStream), out)
+			tr2.gen, tr2.initial = tr1.gen, tr1.gen.Add(1) // Another handle on tr1's connection, reset for reuse.
+			return tr2
+		}},
+	}
+	scfg := testServerConfig(newTestCred(t, 's'))
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			p, err := newConnPeer(&scfg, 0, 0, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			p.send(tlsraw.ContentTypeApplicationData, []byte("pong"))
+			sealed := p.in.buf
+			p.in.buf = nil
+			src := &blockingStream{waiting: make(chan struct{}), feed: make(chan []byte)}
+			p.tr.src = src
+			done := make(chan error, 1)
+			go func() {
+				_, err := p.c.Read(make([]byte, 64))
+				done <- err
+			}()
+			<-src.waiting // Read blocks in the first transport's WaitInput.
+			p.c.Reset()
+			var out2 bytes.Buffer
+			if test.reopen != nil {
+				if err = p.c.Open(test.reopen(p.tr, &out2)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			hello := slices.Clone(out2.Bytes())
+			src.feed <- sealed
+			if err = <-done; err != lneto.ErrBadState {
+				t.Fatalf("stale Read: want %v, got %v", lneto.ErrBadState, err)
+			} else if _, side, err := p.c.ErrReason(); side != SideOK || err != nil {
+				t.Fatalf("stale Read failed the new session: %v %v", side, err)
+			} else if test.reopen == nil {
+				return
+			} else if err = p.c.Handshake(); err != os.ErrDeadlineExceeded {
+				t.Fatalf("new session Handshake: want it waiting on its transport, got %v", err)
+			} else if !bytes.Equal(out2.Bytes(), hello) {
+				t.Fatal("stale Read wrote to the new session's transport")
 			}
 		})
 	}
