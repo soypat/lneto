@@ -12,6 +12,7 @@
         "membrowse": true,
         "ld": "$TINYGOROOT/targets/rp2040.ld",
         "defsym": ["__flash_size=2048K", "__num_stacks=2"],
+        "omit_regions": ["BOOT2_TEXT"],
         "toolchain_command": "tinygo version"
     }
 ]
