@@ -105,7 +105,7 @@ var katFrame = []byte("123456789")
 // The other tests only feed CRC32's output back into CRC32Search, so a wrong
 // polynomial or table would go unnoticed.
 func TestCRC32KnownAnswer(t *testing.T) {
-	const want = 0xCBF43926
+	const want uint32 = 0xCBF43926
 	if got := CRC32(katFrame); got != want {
 		t.Fatalf("CRC32=%#08x, want %#08x", got, want)
 	}
