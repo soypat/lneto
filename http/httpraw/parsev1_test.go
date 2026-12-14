@@ -692,8 +692,10 @@ func TestHeaderV1ParseErrors(t *testing.T) {
 	}{
 		{raw: "HTTP/1.1 200 OK\x00\r\n", asResponse: true, wantErr: errInvalidResponseLine},
 		{raw: "GET / HTTP/1.1\x00\r\n", asResponse: false, wantErr: errInvalidRequestLine},
-		{raw: "HTTP\r\n", asResponse: true, wantErr: ErrNeedMoreData},
-		{raw: "GET\r\n", asResponse: false, wantErr: ErrNeedMoreData},
+		// A complete first line is never ErrNeedMoreData: more bytes cannot fix it.
+		{raw: "HTTP\r\n", asResponse: true, wantErr: errInvalidResponseLine},
+		{raw: "GET\r\n", asResponse: false, wantErr: errInvalidRequestLine},
+		{raw: "HTTP/1.1\r\n", asResponse: true, wantErr: errInvalidResponseLine},
 		{raw: "\x00aasdadsbc\r\n", asResponse: true, wantErr: errInvalidResponseLine},
 		{raw: "HTTP/1.1 200 OK\x00\r\n", asResponse: true, wantErr: errInvalidResponseLine},
 		{raw: "HTTP/1.1 200 OK\t\r\n\r\n", asResponse: true, wantErr: nil},
