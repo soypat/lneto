@@ -58,12 +58,12 @@ func (f Flags) HasAny(checkThese Flags) bool {
 //
 // HeaderV1 can only process up to [MaxKVBufferLen] bytes, not including HTTP body.
 type HeaderV1 struct {
-	hbuf headerv1Buf
+	hbuf  headerv1Buf
+	proto view
 
 	// Request fields.
 	method        view
 	requestTarget view
-	proto         view
 
 	// Response fields.
 	statusCode view
@@ -356,12 +356,12 @@ func (h *HeaderV1) RequestQuery() []byte {
 	return after
 }
 
-// Protocol returns the request header's HTTP protocol. Usually "HTTP/1.1".
+// Protocol returns the HTTP protocol of the request or status line. Usually "HTTP/1.1".
 func (h *HeaderV1) Protocol() []byte {
 	return h.getNonEmptyValue(h.proto)
 }
 
-// SetProtocol sets the request header's protocol. Usually "HTTP/1.1".
+// SetProtocol sets the HTTP protocol of the request or status line. Usually "HTTP/1.1".
 func (h *HeaderV1) SetProtocol(protocol string) {
 	h.proto = h.hbuf.kv.reuseOrAppend(h.proto, protocol)
 }
