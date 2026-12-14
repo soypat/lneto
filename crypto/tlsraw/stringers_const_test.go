@@ -54,7 +54,7 @@ func TestStringConst(t *testing.T) {
 					t.Fatalf("%s(%d)=%q want %q", tc.name, i, cst, want)
 				}
 			}
-			allocs := testing.AllocsPerRun(1, func() {
+			allocs := testing.AllocsPerRun(10, func() {
 				for i := range tc.n {
 					_ = tc.cst(i)
 				}
