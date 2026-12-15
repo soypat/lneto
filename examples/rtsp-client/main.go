@@ -22,7 +22,6 @@ import (
 	"os"
 	"os/signal"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/soypat/lneto/internal"
@@ -334,7 +333,7 @@ func loop(iface ltesto.Interface, stack *xnet.StackAsync) {
 		}
 		if canPoll {
 			ready, err := poller.Poll(pollTime)
-			if err != nil && !errors.Is(err, syscall.EINTR) {
+			if err != nil {
 				log.Fatal("polling interface:", err)
 			} else if !ready {
 				continue
