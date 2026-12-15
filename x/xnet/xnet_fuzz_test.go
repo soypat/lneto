@@ -389,7 +389,7 @@ func testStackSeeded(t *testing.T, seed1, seed2 int64) {
 			}
 		case actionUDP:
 			// Ensure connections open.
-			if !udp1.IsOpen() {
+			if udp1.IsRxClosed() || udp1.IsTxClosed() {
 				if verbose {
 					fmt.Fprintln(fzoutput, "UDP dial 1")
 				}
@@ -398,7 +398,7 @@ func testStackSeeded(t *testing.T, seed1, seed2 int64) {
 					t.Fatal(i, err)
 				}
 			}
-			if !udp2.IsOpen() {
+			if udp2.IsRxClosed() || udp2.IsTxClosed() {
 				if verbose {
 					fmt.Fprintln(fzoutput, "UDP dial 2")
 				}

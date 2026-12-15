@@ -8,6 +8,7 @@ import (
 
 	"github.com/soypat/lneto"
 	"github.com/soypat/lneto/tcp"
+	"github.com/soypat/lneto/udp"
 	"github.com/soypat/lneto/x/netdev"
 )
 
@@ -28,8 +29,10 @@ type NetstackConfig struct {
 	BackoffStack lneto.BackoffStrategy
 	// TCPPoolConfig configures the [TCPPool] of plain TCP listeners and dials.
 	// Zero PoolSize makes TCP sockets unsupported.
-	TCPPoolConfig  TCPPoolConfig
-	UDPConfig      UDPConfig
+	TCPPoolConfig TCPPoolConfig
+	// UDPPoolConfig configures the [UDPPool] of UDP listeners and dials.
+	// Zero PoolSize makes UDP sockets unsupported.
+	UDPPoolConfig  UDPPoolConfig
 	TCPDialTimeout time.Duration
 	TCPDialRetries int
 	// TLSDialer secures [Netstack.DialTLS] conns, drawn from their own pool configured by TLSPoolConfig
@@ -56,9 +59,13 @@ func (netstack *Netstack) Reset(cfg NetstackConfig) error {
 	if err != nil {
 		return err
 	}
+	upool, err := netstack.newUDPPool(cfg.UDPPoolConfig)
+	if err != nil {
+		return err
+	}
 	gocfg := StackGoConfig{
 		TCPPool:        pool,
-		UDPConfig:      cfg.UDPConfig,
+		UDPPool:        upool,
 		TCPDialTimeout: cfg.TCPDialTimeout,
 		TCPDialRetries: cfg.TCPDialRetries,
 	}
@@ -76,6 +83,18 @@ func (netstack *Netstack) newPool(cfg TCPPoolConfig) (tcp.Pool, error) {
 	pool, err := netstack.stack.NewTCPPool(cfg)
 	if err != nil {
 		return nil, err // Untyped nil: a nil *TCPPool is a non-nil tcp.Pool.
+	}
+	return pool, nil
+}
+
+// newUDPPool returns a [UDPPool] timed by the reset stack, nil for zero PoolSize.
+func (netstack *Netstack) newUDPPool(cfg UDPPoolConfig) (udp.Pool, error) {
+	if cfg.PoolSize == 0 {
+		return nil, nil
+	}
+	pool, err := netstack.stack.NewUDPPool(cfg)
+	if err != nil {
+		return nil, err // Untyped nil: a nil *UDPPool is a non-nil udp.Pool.
 	}
 	return pool, nil
 }

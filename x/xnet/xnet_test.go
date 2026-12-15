@@ -267,8 +267,17 @@ func newTestStackGo(s *StackAsync, poolSize uint16, timeouts time.Duration, dial
 	if err != nil {
 		panic(err)
 	}
+	upool, err := s.NewUDPPool(UDPPoolConfig{
+		PoolSize:       poolSize,
+		ClosingTimeout: timeouts,
+		NewBackoff:     newBackoffYield,
+	})
+	if err != nil {
+		panic(err)
+	}
 	return s.StackBlocking(backoffYield).StackGo(StackGoConfig{
 		TCPPool:        pool,
+		UDPPool:        upool,
 		TCPDialTimeout: timeouts,
 		TCPDialRetries: dialRetries,
 	})

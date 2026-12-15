@@ -661,10 +661,10 @@ func (s *StackAsync) RegisterUDP4(node lneto.StackNode, remoteAddr [4]byte, remo
 	return s.udps.RegisterMACFiltered(&s.userUDPs[idx], nil)
 }
 
-func (s *StackAsync) RegisterListenerUDP(pktconn *udp.PacketConn) (err error) {
+func (s *StackAsync) RegisterListenerUDP(conn *udp.Conn) (err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.udps.RegisterMACFiltered(pktconn, nil)
+	return s.udps.RegisterMACFiltered(conn, nil)
 }
 
 func (s *StackAsync) RegisterListenerTCP6(listener *tcp.Listener) (err error) {
@@ -676,13 +676,13 @@ func (s *StackAsync) RegisterListenerTCP6(listener *tcp.Listener) (err error) {
 	return s.stack6.RegisterListenerTCP6(listener)
 }
 
-func (s *StackAsync) RegisterListenerUDP6(pktconn *udp.PacketConn) (err error) {
+func (s *StackAsync) RegisterListenerUDP6(conn *udp.Conn) (err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.ipv6enabled {
 		return lneto.ErrUnsupported
 	}
-	return s.stack6.RegisterListenerUDP6(pktconn)
+	return s.stack6.RegisterListenerUDP6(conn)
 }
 
 var (
