@@ -512,6 +512,9 @@ func (conn *Conn) Demux(buf []byte, off int) (err error) {
 		if err == net.ErrClosed && prevState == StateSynSent {
 			conn.abortErr = lneto.ErrConnRefused
 		}
+		if prevState == StateSynRcvd && conn.h.AwaitingSynAck() {
+			conn.remoteAddr = conn.remoteAddr[:0] // Back to LISTEN, accept any peer.
+		}
 		return err
 	}
 	if !conn.isRaddrSet() && conn.h.RemotePort() != 0 {

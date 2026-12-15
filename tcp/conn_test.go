@@ -13,6 +13,7 @@ import (
 
 	"github.com/soypat/lneto"
 	"github.com/soypat/lneto/ethernet"
+	"github.com/soypat/lneto/ipv4"
 )
 
 func newConfiguredConn(t *testing.T) *Conn {
@@ -382,4 +383,51 @@ func TestConn_WaitInput(t *testing.T) {
 
 func backoffYield(consecutiveBackoffs uint) time.Duration {
 	return lneto.BackoffFlagGosched
+}
+
+// TestConn_ListenAfterRSTInSynReceived verifies that a listener returned to LISTEN
+// by a RST forgets the address of that peer and accepts a SYN from another host.
+func TestConn_ListenAfterRSTInSynReceived(t *testing.T) {
+	const port = 80
+	const ipLen = 20
+	server := newConfiguredConn(t)
+	if err := server.OpenListen(port, 100); err != nil {
+		t.Fatal(err)
+	}
+	// recv delivers a lone TCP header from host 10.0.0.<host>.
+	recv := func(host byte, srcPort uint16, seg Segment) error {
+		var buf [ipLen + sizeHeaderTCP]byte
+		ifrm, err := ipv4.NewFrame(buf[:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		ifrm.SetVersionAndIHL(4, ipLen/4)
+		ifrm.SetTotalLength(uint16(len(buf)))
+		ifrm.SetProtocol(lneto.IPProtoTCP)
+		*ifrm.SourceAddr() = [4]byte{10, 0, 0, host}
+		*ifrm.DestinationAddr() = [4]byte{10, 0, 0, 1}
+		tfrm, err := NewFrame(buf[ipLen:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		tfrm.SetSourcePort(srcPort)
+		tfrm.SetDestinationPort(port)
+		tfrm.SetSegment(seg, sizeHeaderTCP/4)
+		return server.Demux(buf[:], ipLen)
+	}
+	if err := recv(2, 1000, Segment{SEQ: 500, WND: 512, Flags: FlagSYN}); err != nil {
+		t.Fatal("first SYN:", err)
+	}
+	if err := recv(2, 1000, Segment{SEQ: 501, Flags: FlagRST}); !IsDroppedErr(err) {
+		t.Fatal("want dropped segment on RST, got:", err)
+	}
+	if server.State() != StateListen {
+		t.Fatal("want LISTEN after RST, got:", server.State())
+	}
+	if err := recv(3, 1001, Segment{SEQ: 900, WND: 512, Flags: FlagSYN}); err != nil {
+		t.Fatal("SYN of another host:", err)
+	}
+	if server.State() != StateSynRcvd || server.RemotePort() != 1001 {
+		t.Fatalf("want SYN-RECEIVED with remote port 1001, got %s with %d", server.State(), server.RemotePort())
+	}
 }
