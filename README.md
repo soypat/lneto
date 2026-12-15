@@ -58,6 +58,9 @@ lneto is currently being used primarily by embedded developers and those who nee
 - [`lneto/dhcpv4`](./dhcpv4): DHCP version 4 protocol implementation and low level logic.
 - [`lneto/dns`](./dns): DNS protocol implementation and low level logic.
 - [`lneto/ntp`](./ntp): NTP implementation and low level logic. Includes NTP time primitives manipulation and conversion to Go native types.
+- [`lneto/media`](./media): RTSP,RTP clients to control media servers such as cameras. Ships no authentication scheme. Includes SDP parsing package, the format in which media is described.
+- [`lneto/rtp`](./rtp): RTP media receiver with RTCP reports, over UDP or RTSP. Ships no payload format.
+- [`lneto/sdp`](./sdp): SDP parsing, the format in which media is described.
 - [`lneto/internal`](./internal): Lightweight and flexible ring buffer implementation and debugging primitives.
 - [`lneto/x`](./x): Experimental packages.
     - [`lneto/x/xnet`](./x/xnet/): `net` package like abstractions of stack implementations for ease of reuse. Still in testing phase and likely subject to breaking API change.

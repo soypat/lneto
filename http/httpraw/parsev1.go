@@ -177,6 +177,8 @@ func (h *HeaderV1) parse(asResponse bool) (err error) {
 func (h *HeaderV1) parseFirstLine(asResponse bool) (err error) {
 	if len(h.hbuf.kv.buf) > MaxKVBufferLen {
 		return errBufferTooLarge // Offsets would overflow uint16 tokint.
+	} else if h.Flags().HasAny(flagNoFirstLine) {
+		return nil
 	}
 	h.hbuf.off = 0 // Parsing first line resets offset.
 	h.hbuf.skipLeadingCRLF()

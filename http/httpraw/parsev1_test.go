@@ -726,6 +726,65 @@ func TestHeaderV1AcceptsV1Versions(t *testing.T) {
 	}
 }
 
+// Without a first line the first field sits at offset 0 and must parse, be found and marshalled as any other.
+func TestHeaderV1NoFirstLine(t *testing.T) {
+	var h HeaderV1 // Reused across rows: the setting must outlive Reset.
+	h.Reset(make([]byte, 0, 128), 4)
+	h.ConfigBufferGrowth(false)
+	h.ConfigNoFirstLine(true)
+	for _, test := range []struct {
+		raw        string
+		wantFields string // As marshalled.
+		wantBody   string
+		wantErr    error
+	}{
+		{raw: "CSeq: 2\r\n\r\n", wantFields: "CSeq: 2\r\n"},
+		{raw: "cseq:2\r\nSession: 12;timeout=60\r\n\r\nv=0", wantFields: "cseq: 2\r\nSession: 12;timeout=60\r\n", wantBody: "v=0"},
+		{raw: "Public:\r\nCSeq: 1\r\n\r\n", wantFields: "Public: \r\nCSeq: 1\r\n"},
+		{raw: "\r\n"}, // First line followed by no fields.
+		{raw: "\r\nv=0", wantBody: "v=0"},
+		{raw: "CSeq: 2\r\n", wantFields: "", wantErr: ErrNeedMoreData},
+		{raw: "HTTP/1.1 200 OK\r\nCSeq: 2\r\n\r\n", wantErr: errInvalidName}, // Not skipped: a first line is no field.
+		{raw: "A: 1\r\nB: 2\r\nC: 3\r\nD: 4\r\nE: 5\r\n\r\n", wantFields: "A: 1\r\nB: 2\r\nC: 3\r\nD: 4\r\n", wantErr: ErrHeaderTooMany},
+	} {
+		check := func(how string, err error) {
+			body, _ := h.Body()
+			if err != test.wantErr {
+				t.Errorf("%s %q: want error %v, got %v", how, test.raw, test.wantErr, err)
+			} else if got := h.AppendHeaders(nil); string(got) != test.wantFields {
+				t.Errorf("%s %q: want fields %q, got %q", how, test.raw, test.wantFields, got)
+			} else if string(body) != test.wantBody {
+				t.Errorf("%s %q: want body %q, got %q", how, test.raw, test.wantBody, body)
+			} else if err == nil && h.BufferParsed() != len(test.raw)-len(test.wantBody) {
+				t.Errorf("%s %q: parsed %d bytes", how, test.raw, h.BufferParsed())
+			}
+		}
+		check("whole", h.ParseBytes(true, []byte(test.raw)))
+
+		// A byte at a time.
+		h.Reset(nil, 0)
+		needMore, err := true, error(nil)
+		for i := 0; i < len(test.raw); i++ {
+			h.ReadFromBytes([]byte{test.raw[i]})
+			if needMore {
+				needMore, err = h.TryParse(true)
+			}
+		}
+		check("split", err)
+	}
+	// In place over a buffer as short as the shortest header: a lone CRLF.
+	rest := []byte("\r\n")
+	h.Reset(rest, 0)
+	if _, err := h.TryParse(true); err != nil {
+		t.Error("lone CRLF in place:", err)
+	}
+	h.ConfigNoFirstLine(false)
+	h.Reset(make([]byte, 0, 128), 0)
+	if err := h.ParseBytes(true, []byte("HTTP/1.1 200 OK\r\nCSeq: 2\r\n\r\n")); err != nil {
+		t.Error("want first line parsed again once disabled:", err)
+	}
+}
+
 func TestHeaderV1ParseErrors(t *testing.T) {
 	var h HeaderV1
 	var buf [64]byte
