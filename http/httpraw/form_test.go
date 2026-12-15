@@ -38,6 +38,9 @@ func TestFormParse(t *testing.T) {
 		{body: "a=b=c", want: "a=b=c"},             // Only the first '=' splits.
 	} {
 		var f Form
+		// An empty value must be present in a buffer the body fills too.
+		// It was reported absent there, "ok=" parsing as "ok".
+		f.Reset(make([]byte, 0, len(test.body)), defaultKVCap)
 		if err := f.ParseBytes([]byte(test.body)); err != nil {
 			t.Fatalf("%q: %s", test.body, err)
 		}

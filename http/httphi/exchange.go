@@ -512,7 +512,8 @@ func (exch *Exchange) RequestContentLength() (_ int64, present bool, _ error) {
 // A request with no Content-Length has no body, RFC 9112 6.3, and one with no
 // Content-Type declares no encoding to parse, RFC 9110 8.3. Neither is an error,
 // a bodiless POST being legal, and the query is still parsed when asked for. A
-// Content-Type that is present and not form encoded is [errNotFormEncoded].
+// Content-Type that is present and not form encoded is [errNotFormEncoded]. A
+// body ending short of its Content-Length is [io.ErrUnexpectedEOF].
 func (exch *Exchange) RequestParseForm(dst *httpraw.Form, parseURL, prioritizeURL bool) error {
 	dst.Reset(nil, 0) // Reuse whatever buffer dst holds, discarding old pairs.
 	if parseURL && prioritizeURL {
@@ -564,6 +565,8 @@ func (exch *Exchange) readBodyForm(dst *httpraw.Form) error {
 		return err
 	} else if !present || length == 0 {
 		return nil // No length is no body, RFC 9112 6.3.
+	} else if length > httpraw.MaxKVBufferLen {
+		return httpraw.ErrBufferExhausted // Checked here since int may be 32 bits.
 	}
 	if err = separateForm(dst); err != nil {
 		return err
@@ -580,7 +583,7 @@ func (exch *Exchange) readBodyForm(dst *httpraw.Form) error {
 			if err == nil {
 				err = io.ErrNoProgress
 			} else if err == io.EOF {
-				break // Peer sent less than it declared.
+				err = io.ErrUnexpectedEOF // Peer sent less than it declared.
 			}
 			return err
 		} else if err != nil && err != io.EOF {
@@ -616,7 +619,7 @@ func (exch *Exchange) RequestMultipart() (mp httpraw.Multipart, err error) {
 }
 
 // MultipartSink is a part of a multipart body together with the writer its
-// content was streamed to, as appended by [Exchange.ReadMultiparts].
+// content was streamed to, as stored by [Exchange.ReadMultiparts].
 type MultipartSink struct {
 	// Header identifies the part. Name and Filename are copies, so they
 	// outlive the read buffer; PartView does not, see [httpraw.MultipartHeader].
@@ -627,85 +630,98 @@ type MultipartSink struct {
 }
 
 // ReadMultiparts streams the request's "multipart/form-data" body, writing each
-// part to a sink newSink returns for it and appending the pair to dst. buf is the
-// only storage used and content is never held whole, so a part of any length
-// streams through a buffer the caller sized. dst is appended to and returned, so
-// a handler may hand back the slice of a previous request to reuse its parts.
+// part to a sink newSink returns for it and storing the pair in dst. It returns
+// the number of parts stored, dst[:n]. buf is the only storage used and content is
+// never held whole, so a part of any length streams through a buffer the caller
+// sized. Reuse dst between requests to reuse the memory of its names.
+//
+// len(dst) is the most parts accepted, so the caller and not the peer decides the
+// memory a body takes. A body with more parts is refused with [lneto.ErrExhausted]
+// once dst is full, before newSink sees the part that does not fit.
 //
 // newSink is called once per part, before any of its content is read, and picks
 // what to do with it from hdr.Name and hdr.Filename: return a writer to keep the
 // part, or nil to discard its content and keep only the header. Each sink is
 // closed as soon as its part ends, so Close reports the part arrived whole; on
-// error the sink of the part being read is left open for the caller to deal with.
+// error the sink of the part being read, dst[n-1], may be left open for the caller
+// to deal with.
 //
 // A part header that does not fit buf is refused with [lneto.ErrShortBuffer],
 // since reading more can never complete it, leaving the caller free to answer
 // 413. The body is consumed, so call this before [Exchange.ReadBody].
-func (exch *Exchange) ReadMultiparts(dst []MultipartSink, buf []byte, newSink func(hdr *httpraw.MultipartHeader) io.WriteCloser) (_ []MultipartSink, _ error) {
+func (exch *Exchange) ReadMultiparts(dst []MultipartSink, buf []byte, newSink func(hdr *httpraw.MultipartHeader) io.WriteCloser) (n int, err error) {
 	mp, err := exch.RequestMultipart()
 	if err != nil {
-		return dst, err
-	} else if newSink == nil || len(buf) <= len("\r\n--")+len(mp.Boundary) {
+		return 0, err
+	} else if newSink == nil || len(dst) == 0 || len(buf) <= len("\r\n--")+len(mp.Boundary) {
 		// A buffer that cannot outgrow a delimiter never makes progress.
-		return dst, lneto.ErrInvalidConfig
+		return 0, lneto.ErrInvalidConfig
 	}
 	buflen := 0
-	for {
-		// Slot for the next part, given back when the body turns out to be
-		// over, so its Name and Filename buffers stay available for reuse.
-		part := internal.SliceReclaim(&dst)
+	for n < len(dst) {
+		part := &dst[n]
 		var parsed int
 		for {
 			parsed, err = mp.NextHeader(&part.Header, buf[:buflen])
 			if err == nil {
 				break // Delimiter and header block complete.
+			} else if err == io.EOF {
+				return n, nil // Closing delimiter, body done.
 			} else if err != httpraw.ErrNeedMoreData {
-				dst = dst[:len(dst)-1]
-				if err == io.EOF {
-					err = nil // Closing delimiter, body done.
-				}
-				return dst, err
+				return n, err
 			} else if buflen == len(buf) {
-				dst = dst[:len(dst)-1]
-				return dst, lneto.ErrShortBuffer // Header longer than buf.
+				return n, lneto.ErrShortBuffer // Header longer than buf.
 			}
 			// A read that both delivers and fails, as the last of the body
 			// followed by a hangup does, may still hold what the parser is
 			// waiting for: take the data and let the error surface on the
 			// next read.
-			n, readErr := exch.ReadBody(buf[buflen:])
-			buflen += n
-			if n == 0 && readErr != nil {
-				dst = dst[:len(dst)-1]
-				return dst, readErr
+			nr, readErr := exch.ReadBody(buf[buflen:])
+			buflen += nr
+			if nr == 0 && readErr != nil {
+				return n, readErr
 			}
 		}
 		part.Sink = newSink(&part.Header)
+		n++
 		buflen = copy(buf, buf[parsed:buflen])
 		for {
 			bodyLen, restOff, done := mp.NextBody(buf[:buflen])
 			if bodyLen > 0 && part.Sink != nil {
 				_, err = part.Sink.Write(buf[:bodyLen])
 				if err != nil {
-					return dst, err
+					return n, err
 				}
 			}
 			buflen = copy(buf, buf[restOff:buflen])
 			if done {
 				break // Buffer now starts at the next part's delimiter.
 			}
-			n, readErr := exch.ReadBody(buf[buflen:])
-			buflen += n
-			if n == 0 && readErr != nil {
-				return dst, readErr // Body ended mid part.
+			nr, readErr := exch.ReadBody(buf[buflen:])
+			buflen += nr
+			if nr == 0 && readErr != nil {
+				return n, readErr // Body ended mid part.
 			}
 		}
 		if part.Sink != nil {
 			if err = part.Sink.Close(); err != nil {
-				return dst, err
+				return n, err
 			}
 		}
 	}
+	// No room for another part: the delimiter buf starts at must be the closing one.
+	closing := len("--") + len(mp.Boundary) + len("--")
+	for buflen < closing {
+		nr, readErr := exch.ReadBody(buf[buflen:])
+		buflen += nr
+		if nr == 0 && readErr != nil {
+			return n, readErr
+		}
+	}
+	if b2s(buf[closing-len("--"):closing]) != "--" {
+		return n, lneto.ErrExhausted
+	}
+	return n, nil
 }
 
 // RequestHeader returns the value of the first request header field matching

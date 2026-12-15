@@ -56,6 +56,11 @@ func TestHeaderV1ReadParse_table(t *testing.T) {
 		{name: "value obs-text", header: req + "X: a\x80b\r\n\r\n", checkKeys: [][2]string{{"X", "a\x80b"}}},
 		{name: "value ctl", header: req + "X: a\x10b\r\n\r\n", wantParseErr: errInvalidValue},
 		{name: "value del", header: req + "X: a\x7fb\r\n\r\n", wantParseErr: errInvalidValue},
+		// OWS before and after a field value is not part of it, RFC 9112 5.
+		// Got "\tv \t" and "h ": only leading SP was trimmed.
+		{name: "value ows", header: req + "X: \tv \t\r\n\r\n", checkKeys: [][2]string{{"X", "v"}}},
+		{name: "value ows host", header: req + "Host: h \r\n\r\n", checkKeys: [][2]string{{"Host", "h"}}},
+		{name: "value ows only", header: req + "X: \t \r\n\r\n", checkKeys: [][2]string{{"X", ""}}},
 		// obs-fold: server rejects, user agent replaces with SP, RFC 9112 5.2.
 		{name: "obs-fold req sp", header: req + "X: a\r\n b\r\n\r\n", wantParseErr: errObsFold},
 		{name: "obs-fold req htab", header: req + "X: a\r\n\tb\r\n\r\n", wantParseErr: errObsFold},

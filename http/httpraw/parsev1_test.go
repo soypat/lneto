@@ -179,6 +179,19 @@ func TestReadFromBytes_Empty(t *testing.T) {
 	}
 }
 
+// Bytes buffered count against MaxKVBufferLen, not the buffer's capacity.
+// A buffer of that capacity or more refused every ReadFromBytes while empty.
+func TestReadFromBytesLimit(t *testing.T) {
+	var f Form
+	f.Reset(make([]byte, 0, MaxKVBufferLen+1), defaultKVCap)
+	if err := f.ReadFromBytes([]byte("a=1")); err != nil {
+		t.Fatalf("want 3 bytes to fit an empty buffer, got %v", err)
+	}
+	if err := f.ReadFromBytes(make([]byte, MaxKVBufferLen-2)); err != ErrBufferExhausted {
+		t.Errorf("want %v past MaxKVBufferLen, got %v", ErrBufferExhausted, err)
+	}
+}
+
 func TestBufferFreeAndCapacity(t *testing.T) {
 	var hdr HeaderV1
 	hdr.Reset(make([]byte, 0, 100), defaultKVCap)
@@ -288,6 +301,25 @@ func TestConnectionClose(t *testing.T) {
 		hdr.ParseBytes(false, []byte(full))
 		if hdr.ConnectionClose() {
 			t.Error("HTTP/1.0 with keep-alive should not close")
+		}
+	})
+
+	t.Run("HTTP11_SplitAcrossReads", func(t *testing.T) {
+		// A field block split across reads is still HTTP/1.1 keep-alive.
+		// Got close: TryParse's ErrNeedMoreData mid-field marked the connection to close.
+		full := "GET / HTTP/1.1\r\nHost: test\r\n\r\n"
+		var hdr HeaderV1
+		hdr.Reset(make([]byte, 0, 64), 4)
+		hdr.ReadFromBytes([]byte(full[:20]))
+		if needMore, err := hdr.TryParse(false); !needMore {
+			t.Fatalf("want ErrNeedMoreData, got %v", err)
+		}
+		hdr.ReadFromBytes([]byte(full[20:]))
+		if _, err := hdr.TryParse(false); err != nil {
+			t.Fatal(err)
+		}
+		if hdr.ConnectionClose() {
+			t.Error("HTTP/1.1 split across reads should not close")
 		}
 	})
 }
@@ -464,6 +496,14 @@ func TestParseResponse_StatusCodeOnly(t *testing.T) {
 		t.Errorf("code = %q; want 204", code)
 	}
 	_ = text // Text may be empty, that's OK.
+	// reason-phrase is optional, RFC 9112 4, so a parsed response appends back.
+	// Got errBadStatusCodeTxt: AppendResponse refused the empty reason-phrase.
+	buf, err := hdr.AppendResponse(nil)
+	if err != nil {
+		t.Fatal(err)
+	} else if string(buf) != "HTTP/1.1 204 \r\n\r\n" {
+		t.Errorf("appended %q; want %q", buf, "HTTP/1.1 204 \r\n\r\n")
+	}
 }
 
 func TestParseResponse_HTTP10(t *testing.T) {
@@ -594,6 +634,10 @@ func TestConnectionCloseFolded(t *testing.T) {
 		{proto: "HTTP/1.0", field: "Connection: Keep-Alive", wantClose: false},
 		{proto: "HTTP/1.0", field: "Connection: TE, keep-alive", wantClose: false},
 		{proto: "HTTP/1.0", field: "Accept: */*", wantClose: true},
+		// Field lines of one name are one comma list, RFC 9110 5.3.
+		// Got only the first Connection line read for close and keep-alive.
+		{proto: "HTTP/1.1", field: "Connection: keep-alive\r\nConnection: close", wantClose: true},
+		{proto: "HTTP/1.0", field: "Connection: TE\r\nConnection: keep-alive", wantClose: false},
 	} {
 		t.Run(test.proto+" "+test.field, func(t *testing.T) {
 			var hdr HeaderV1
@@ -699,6 +743,11 @@ func TestHeaderV1ParseErrors(t *testing.T) {
 		{raw: "\x00aasdadsbc\r\n", asResponse: true, wantErr: errInvalidResponseLine},
 		{raw: "HTTP/1.1 200 OK\x00\r\n", asResponse: true, wantErr: errInvalidResponseLine},
 		{raw: "HTTP/1.1 200 OK\t\r\n\r\n", asResponse: true, wantErr: nil},
+		// Only CRLF or LF is an empty line before the first line, RFC 9112 2.2; bare CR is invalid.
+		// Got method "0" from "\r0": every leading CR was skipped as an empty line.
+		{raw: "\r0 * HTTP/1.0\r\n\r\n", asResponse: false, wantErr: errInvalidRequestLine},
+		{raw: "\rHTTP/1.1 200 OK\r\n\r\n", asResponse: true, wantErr: errInvalidResponseLine},
+		{raw: "\r\n\nGET / HTTP/1.1\r\n\r\n", asResponse: false, wantErr: nil},
 	} {
 		h.Reset(buf[:], 4)
 		err := h.ParseBytes(test.asResponse, []byte(test.raw))

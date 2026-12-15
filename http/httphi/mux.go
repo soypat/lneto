@@ -48,6 +48,11 @@ func Handle(exch *Exchange, mux Mux, backoff lneto.BackoffStrategy) error {
 		}
 		break // Done!
 	}
+	flags := reqhdr.Flags()
+	if !flags.HasAny(httpraw.FlagHostParsed | httpraw.FlagNoHTTP11) {
+		exch.WriteHeader(StatusBadRequest) // HTTP/1.1 requires Host, RFC 9112 3.2.
+		return errMissingHost
+	}
 	// Setup Exchange fields necessary for correct functioning.
 	parsed := reqhdr.BufferParsed()
 	exch.respRemains = reqhdr.BufferReceived() - parsed
