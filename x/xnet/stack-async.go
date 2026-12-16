@@ -33,7 +33,6 @@ const (
 type StackAsync struct {
 	mu       sync.Mutex
 	hostname string
-	clientID string
 	link     internet.StackEthernet
 	ip4      internet.StackIPv4
 
@@ -324,9 +323,6 @@ func (s *StackAsync) Reset(cfg StackConfig) (err error) {
 	}
 	var timebuf [4]int64
 	s.sysprec = ntp.CalculateSystemPrecision(nil, timebuf[:])
-	if s.clientID == "" {
-		s.clientID = "lneto-" + s.hostname
-	}
 	s.stats = Statistics{}
 	if cfg.DNSServer.IsValid() {
 		s.dnssv = cfg.DNSServer
@@ -816,27 +812,33 @@ func (s *StackAsync) LookupIPResult(txid uint16, dst []netip.Addr) (n int, state
 	return n, state, err
 }
 
+// StartDHCPv4Request starts a request for a new lease, replacing any ongoing request or lease.
+// request is the address suggested to the server, zero for none. See [StackAsync.ResultDHCP].
 func (s *StackAsync) StartDHCPv4Request(request [4]byte) error {
+	_, err := s.startDHCPv4(request)
+	return err
+}
+
+// startDHCPv4 returns the xid which identifies the exchange started, see [dhcpv4.Client.Peek].
+func (s *StackAsync) startDHCPv4(request [4]byte) (xid uint32, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.dhcp.Reset()
-	xid := s.prand32()
-	err := s.dhcp.BeginRequest(xid, dhcpv4.RequestConfig{
+	xid = s.prand32()
+	err = s.dhcp.BeginRequest(xid, dhcpv4.RequestConfig{
 		RequestedAddr:      request,
 		ClientHardwareAddr: s.link.HardwareAddr6(),
 		Hostname:           s.hostname,
-		ClientID:           s.clientID,
 	})
 	if err != nil {
-		return err
+		return 0, err
 	}
 
 	s.dhcpUDP.SetStackNode(&s.dhcp, nil, dhcpv4.DefaultServerPort)
 	err = s.udps.RegisterMACFiltered(&s.dhcpUDP, nil)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	return err
+	return xid, nil
 }
 
 func (s *StackAsync) StartNTP(addr netip.Addr) error {

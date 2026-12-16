@@ -1,0 +1,551 @@
+package dhcpv4
+
+import (
+	"bytes"
+	"errors"
+	"net/netip"
+	"slices"
+	"testing"
+
+	"github.com/soypat/lneto"
+	"github.com/soypat/lneto/ipv4"
+)
+
+const (
+	testDHCPOff = 28 // IPv4+UDP headers precede DHCP in test carriers.
+	testXID     = 0x1000
+)
+
+var (
+	testServer1   = [4]byte{192, 0, 2, 1}
+	testServer2   = [4]byte{192, 0, 2, 2}
+	testLeaseAddr = [4]byte{192, 0, 2, 50}
+	testStackAddr = [4]byte{10, 0, 0, 9} // Set as IP source by the stack before calling Client.
+	testMAC       = [6]byte{0xde, 0xad, 0xbe, 0xef, 0xca, 0xfe}
+	testBroadcast = [4]byte{255, 255, 255, 255}
+)
+
+// clientTester drives a [Client] against fabricated server replies.
+type clientTester struct {
+	t   testing.TB
+	cl  Client
+	xid uint32
+	buf [1024]byte
+}
+
+// clientMsg is a message sent by the client.
+type clientMsg struct {
+	msgType                        MessageType
+	flags                          Flags
+	ciaddr, ipSrc, ipDst           [4]byte
+	reqAddr, serverID              []byte
+	clientID, hostname, paramsList []byte
+}
+
+// serverMsg is a message to fabricate. Zero xid and chaddr are set to match the client.
+type serverMsg struct {
+	msgType  MessageType
+	op       Op // Zero is OpReply.
+	xid      uint32
+	chaddr   [6]byte
+	yiaddr   [4]byte
+	serverID []byte
+	options  []byte // Appended raw.
+}
+
+func (ct *clientTester) begin(cfg RequestConfig) {
+	ct.t.Helper()
+	ct.xid = testXID
+	cfg.ClientHardwareAddr = testMAC
+	if err := ct.cl.BeginRequest(ct.xid, cfg); err != nil {
+		ct.t.Fatal("begin request:", err)
+	}
+}
+
+func (ct *clientTester) renew() {
+	ct.t.Helper()
+	ct.xid++
+	if err := ct.cl.BeginRenew(ct.xid); err != nil {
+		ct.t.Fatal("begin renew:", err)
+	}
+}
+
+func (ct *clientTester) rebind() {
+	ct.t.Helper()
+	ct.xid++
+	if err := ct.cl.BeginRebind(ct.xid); err != nil {
+		ct.t.Fatal("begin rebind:", err)
+	}
+}
+
+// send returns the next message of the client, which must be followed by silence.
+func (ct *clientTester) send() (msg clientMsg) {
+	ct.t.Helper()
+	clear(ct.buf[:])
+	ct.buf[0] = 0x45
+	ifrm, _ := ipv4.NewFrame(ct.buf[:])
+	*ifrm.SourceAddr() = testStackAddr
+	n, err := ct.cl.Encapsulate(ct.buf[:], 0, testDHCPOff)
+	if err != nil || n == 0 {
+		ct.t.Fatalf("no message from client in state %s: n=%d err=%v", ct.cl.State(), n, err)
+	}
+	var silent [1024]byte
+	if n, err := ct.cl.Encapsulate(silent[:], 0, testDHCPOff); n != 0 || err != nil {
+		ct.t.Fatalf("client sent message twice in state %s: n=%d err=%v", ct.cl.State(), n, err)
+	}
+	frm, err := NewFrame(ct.buf[testDHCPOff : testDHCPOff+n])
+	if err != nil {
+		ct.t.Fatal(err)
+	}
+	if frm.XID() != ct.xid || frm.Op() != OpRequest || *frm.CHAddrAs6() != testMAC {
+		ct.t.Errorf("bad header: xid=%#x op=%s chaddr=%x", frm.XID(), frm.Op(), *frm.CHAddrAs6())
+	}
+	msg.flags, msg.ciaddr = frm.Flags(), *frm.CIAddr()
+	msg.ipSrc, msg.ipDst = *ifrm.SourceAddr(), *ifrm.DestinationAddr()
+	err = frm.ForEachOption(func(_ int, opt OptNum, data []byte) error {
+		switch opt {
+		case OptMessageType:
+			msg.msgType = MessageType(data[0])
+		case OptRequestedIPaddress:
+			msg.reqAddr = data
+		case OptServerIdentification:
+			msg.serverID = data
+		case 61: // Client identifier as per RFC 2132.
+			msg.clientID = data
+		case OptHostName:
+			msg.hostname = data
+		case OptParameterRequestList:
+			msg.paramsList = data
+		}
+		return nil
+	})
+	if err != nil {
+		ct.t.Fatal("client options:", err)
+	}
+	return msg
+}
+
+// receive has the client receive a fabricated server message.
+func (ct *clientTester) receive(msg serverMsg) error {
+	clear(ct.buf[:])
+	ct.buf[0] = 0x45
+	frm, _ := NewFrame(ct.buf[testDHCPOff:])
+	frm.SetOp(OpReply)
+	if msg.op != 0 {
+		frm.SetOp(msg.op)
+	}
+	frm.SetHardware(1, 6, 0)
+	frm.SetXID(ct.xid)
+	if msg.xid != 0 {
+		frm.SetXID(msg.xid)
+	}
+	*frm.CHAddrAs6() = testMAC
+	if msg.chaddr != ([6]byte{}) {
+		*frm.CHAddrAs6() = msg.chaddr
+	}
+	*frm.YIAddr() = msg.yiaddr
+	frm.SetMagicCookie(MagicCookie)
+	opts := frm.OptionsPayload()
+	n := writeOption(opts, OptMessageType, byte(msg.msgType))
+	if msg.serverID != nil {
+		n += writeOption(opts[n:], OptServerIdentification, msg.serverID...)
+	}
+	n += copy(opts[n:], msg.options)
+	opts[n] = byte(OptEnd)
+	return ct.cl.Demux(ct.buf[:testDHCPOff+OptionsOffset+n+1], testDHCPOff)
+}
+
+func (ct *clientTester) mustReceive(msg serverMsg) {
+	ct.t.Helper()
+	if err := ct.receive(msg); err != nil {
+		ct.t.Fatalf("receive %s in state %s: %v", msg.msgType, ct.cl.State(), err)
+	}
+}
+
+func offerFrom(server [4]byte, options ...byte) serverMsg {
+	return serverMsg{msgType: MsgOffer, yiaddr: testLeaseAddr, serverID: server[:], options: options}
+}
+
+func ackFrom(server [4]byte, options ...byte) serverMsg {
+	return serverMsg{msgType: MsgAck, yiaddr: testLeaseAddr, serverID: server[:], options: options}
+}
+
+func nakFrom(server [4]byte) serverMsg {
+	return serverMsg{msgType: MsgNack, serverID: server[:]}
+}
+
+// The following bring a zeroed client to the named point of an exchange.
+
+func toSelecting(ct *clientTester) { ct.t.Helper(); ct.begin(RequestConfig{}); ct.send() }
+func toOffered(ct *clientTester) {
+	ct.t.Helper()
+	toSelecting(ct)
+	ct.mustReceive(offerFrom(testServer1))
+}
+func toRequesting(ct *clientTester) {
+	ct.t.Helper()
+	toOffered(ct)
+	ct.send()
+}
+func toBound(ct *clientTester) {
+	ct.t.Helper()
+	toRequesting(ct)
+	ct.mustReceive(ackFrom(testServer1))
+}
+func toRenewing(ct *clientTester)  { ct.t.Helper(); toBound(ct); ct.renew(); ct.send() }
+func toRebinding(ct *clientTester) { ct.t.Helper(); toRenewing(ct); ct.rebind(); ct.send() }
+
+func TestClient_Receive(t *testing.T) {
+	with := func(msg serverMsg, modify func(*serverMsg)) serverMsg {
+		modify(&msg)
+		return msg
+	}
+	const drop = lneto.ErrPacketDrop
+	tests := []struct {
+		name       string
+		start      func(*clientTester)
+		msg        serverMsg
+		wantErr    error
+		wantState  ClientState
+		wantServer [4]byte // Zero if client is to know of no server.
+	}{
+		{name: "selecting/offer", start: toSelecting, msg: offerFrom(testServer1), wantState: StateSelecting, wantServer: testServer1},
+		{name: "selecting/ack", start: toSelecting, msg: ackFrom(testServer1), wantErr: drop, wantState: StateSelecting},
+		{name: "selecting/nak", start: toSelecting, msg: nakFrom(testServer1), wantErr: drop, wantState: StateSelecting},
+		{name: "selecting/offer no server id", start: toSelecting, wantErr: drop, wantState: StateSelecting,
+			msg: serverMsg{msgType: MsgOffer, yiaddr: testLeaseAddr}},
+		{name: "selecting/offer no address", start: toSelecting, wantErr: drop, wantState: StateSelecting,
+			msg: serverMsg{msgType: MsgOffer, serverID: testServer1[:]}},
+		{name: "selecting/second offer", start: toOffered, msg: offerFrom(testServer2), wantErr: drop, wantState: StateSelecting, wantServer: testServer1},
+
+		{name: "requesting/ack", start: toRequesting, msg: ackFrom(testServer1), wantState: StateBound, wantServer: testServer1},
+		{name: "requesting/ack no server id", start: toRequesting, wantState: StateBound, wantServer: testServer1,
+			msg: serverMsg{msgType: MsgAck, yiaddr: testLeaseAddr}},
+		{name: "requesting/ack no address", start: toRequesting, wantErr: drop, wantState: StateRequesting, wantServer: testServer1,
+			msg: serverMsg{msgType: MsgAck, serverID: testServer1[:]}},
+		{name: "requesting/ack other server", start: toRequesting, msg: ackFrom(testServer2), wantErr: drop, wantState: StateRequesting, wantServer: testServer1},
+		{name: "requesting/nak", start: toRequesting, msg: nakFrom(testServer1), wantState: StateClosed},
+		{name: "requesting/nak other server", start: toRequesting, msg: nakFrom(testServer2), wantErr: drop, wantState: StateRequesting, wantServer: testServer1},
+		{name: "requesting/nak no server id", start: toRequesting, msg: serverMsg{msgType: MsgNack}, wantErr: drop, wantState: StateRequesting, wantServer: testServer1},
+		{name: "requesting/offer", start: toRequesting, msg: offerFrom(testServer1), wantErr: drop, wantState: StateRequesting, wantServer: testServer1},
+
+		{name: "bound/duplicate ack", start: toBound, msg: ackFrom(testServer1), wantErr: drop, wantState: StateBound, wantServer: testServer1},
+		{name: "bound/nak", start: toBound, msg: nakFrom(testServer1), wantErr: drop, wantState: StateBound, wantServer: testServer1},
+
+		{name: "renewing/ack", start: toRenewing, msg: ackFrom(testServer1), wantState: StateBound, wantServer: testServer1},
+		{name: "renewing/ack other server", start: toRenewing, msg: ackFrom(testServer2), wantErr: drop, wantState: StateRenewing, wantServer: testServer1},
+		{name: "renewing/nak", start: toRenewing, msg: nakFrom(testServer1), wantState: StateClosed},
+		{name: "renewing/stale xid", start: toRenewing, wantErr: drop, wantState: StateRenewing, wantServer: testServer1,
+			msg: with(ackFrom(testServer1), func(m *serverMsg) { m.xid = testXID })},
+
+		{name: "rebinding/ack", start: toRebinding, msg: ackFrom(testServer1), wantState: StateBound, wantServer: testServer1},
+		{name: "rebinding/ack other server", start: toRebinding, msg: ackFrom(testServer2), wantState: StateBound, wantServer: testServer2},
+		{name: "rebinding/nak other server", start: toRebinding, msg: nakFrom(testServer2), wantState: StateClosed},
+
+		{name: "other client", start: toRequesting, wantErr: drop, wantState: StateRequesting, wantServer: testServer1,
+			msg: with(ackFrom(testServer1), func(m *serverMsg) { m.chaddr = [6]byte{1, 2, 3, 4, 5, 6} })},
+		{name: "not a reply", start: toRequesting, wantErr: drop, wantState: StateRequesting, wantServer: testServer1,
+			msg: with(ackFrom(testServer1), func(m *serverMsg) { m.op = OpRequest })},
+		{name: "no message type", start: toRequesting, wantErr: drop, wantState: StateRequesting, wantServer: testServer1,
+			msg: with(ackFrom(testServer1), func(m *serverMsg) { m.msgType = 0 })},
+		{name: "truncated option", start: toRequesting, wantErr: lneto.ErrInvalidLengthField, wantState: StateRequesting, wantServer: testServer1,
+			msg: ackFrom(testServer1, byte(OptRouter), 200, 1)},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ct := clientTester{t: t}
+			tc.start(&ct)
+			prevState, prevConnID := ct.cl.State(), ct.cl.ConnectionID().Load()
+			err := ct.receive(tc.msg)
+			if !errors.Is(err, tc.wantErr) {
+				t.Errorf("got err %v, want %v", err, tc.wantErr)
+			}
+			if state, ok := ct.cl.Peek(ct.xid); !ok || state != tc.wantState {
+				t.Errorf("got state %s ok=%v, want %s", state, ok, tc.wantState)
+			}
+			if server, ok := ct.cl.ServerAddr(); server != tc.wantServer || ok != (tc.wantServer != [4]byte{}) {
+				t.Errorf("got server %v ok=%v, want %v", server, ok, tc.wantServer)
+			}
+			if addr, ok := ct.cl.AssignedAddr(); tc.wantState == StateClosed && (ok || addr != [4]byte{}) {
+				t.Errorf("address %v kept after NAK", addr)
+			} else if tc.wantState.HasIP() && (!ok || addr != testLeaseAddr) {
+				t.Errorf("got address %v ok=%v, want %v", addr, ok, testLeaseAddr)
+			}
+			// Stack registration must end along with the exchange and not before.
+			wantEnd := prevState != tc.wantState && (tc.wantState == StateBound || tc.wantState == StateClosed)
+			if ended := ct.cl.ConnectionID().Load() != prevConnID; ended != wantEnd {
+				t.Errorf("registration ended=%v, want %v", ended, wantEnd)
+			}
+		})
+	}
+}
+
+func TestClient_Send(t *testing.T) {
+	var (
+		anyAddr   [4]byte
+		defaultID = append([]byte{1}, testMAC[:]...) // Ethernet hardware type and address.
+		customID  = []byte("custom-id")
+	)
+	begin := func(cfg RequestConfig) func(*clientTester) {
+		return func(ct *clientTester) {
+			cfg.ClientID = slices.Clone(cfg.ClientID)
+			ct.begin(cfg)
+			clear(cfg.ClientID) // Client must own its identifier.
+		}
+	}
+	// extended obtains a lease with cfg before start extends it.
+	extended := func(cfg RequestConfig, extend ...func(*clientTester)) func(*clientTester) {
+		return func(ct *clientTester) {
+			begin(cfg)(ct)
+			ct.send()
+			ct.mustReceive(offerFrom(testServer1))
+			ct.send()
+			ct.mustReceive(ackFrom(testServer1))
+			for _, fn := range extend {
+				fn(ct)
+			}
+		}
+	}
+	tests := []struct {
+		name  string
+		start func(*clientTester)
+		want  clientMsg
+	}{
+		{
+			name: "discover", start: begin(RequestConfig{}),
+			want: clientMsg{msgType: MsgDiscover, ipSrc: anyAddr, ipDst: testBroadcast, clientID: defaultID},
+		},
+		{
+			name:  "discover all options",
+			start: begin(RequestConfig{RequestedAddr: testLeaseAddr, Hostname: "host", ClientID: customID, Broadcast: true}),
+			want: clientMsg{msgType: MsgDiscover, ipSrc: anyAddr, ipDst: testBroadcast, flags: FlagBroadcast,
+				reqAddr: testLeaseAddr[:], clientID: customID, hostname: []byte("host")},
+		},
+		{
+			name: "request", start: toOffered,
+			want: clientMsg{msgType: MsgRequest, ipSrc: anyAddr, ipDst: testBroadcast, clientID: defaultID,
+				reqAddr: testLeaseAddr[:], serverID: testServer1[:]},
+		},
+		{
+			name: "renew", start: extended(RequestConfig{}, (*clientTester).renew),
+			want: clientMsg{msgType: MsgRequest, ipSrc: testStackAddr, ipDst: testServer1, ciaddr: testLeaseAddr, clientID: defaultID},
+		},
+		{
+			name:  "renew all options", // Server replies to ciaddr: no need for broadcast.
+			start: extended(RequestConfig{RequestedAddr: testServer2, Hostname: "host", ClientID: customID, Broadcast: true}, (*clientTester).renew),
+			want: clientMsg{msgType: MsgRequest, ipSrc: testStackAddr, ipDst: testServer1, ciaddr: testLeaseAddr, clientID: customID,
+				hostname: []byte("host")},
+		},
+		{
+			name: "renew retry", start: extended(RequestConfig{}, (*clientTester).renew, func(ct *clientTester) { ct.send() }, (*clientTester).renew),
+			want: clientMsg{msgType: MsgRequest, ipSrc: testStackAddr, ipDst: testServer1, ciaddr: testLeaseAddr, clientID: defaultID},
+		},
+		{
+			name: "rebind", start: extended(RequestConfig{}, (*clientTester).rebind),
+			want: clientMsg{msgType: MsgRequest, ipSrc: testStackAddr, ipDst: testBroadcast, ciaddr: testLeaseAddr, clientID: defaultID},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ct := clientTester{t: t}
+			tc.start(&ct)
+			got := ct.send()
+			if got.msgType != tc.want.msgType || got.flags != tc.want.flags || got.ciaddr != tc.want.ciaddr ||
+				got.ipSrc != tc.want.ipSrc || got.ipDst != tc.want.ipDst {
+				t.Errorf("header mismatch:\n got %+v\nwant %+v", got, tc.want)
+			}
+			if !bytes.Equal(got.reqAddr, tc.want.reqAddr) || !bytes.Equal(got.serverID, tc.want.serverID) ||
+				!bytes.Equal(got.clientID, tc.want.clientID) || !bytes.Equal(got.hostname, tc.want.hostname) {
+				t.Errorf("option mismatch:\n got %+v\nwant %+v", got, tc.want)
+			}
+			for _, opt := range []OptNum{OptSubnetMask, OptRouter, OptDNSServers} {
+				if !bytes.Contains(got.paramsList, []byte{byte(opt)}) {
+					t.Errorf("%s does not request option %q", got.msgType, opt)
+				}
+			}
+		})
+	}
+}
+
+func TestClient_Lease(t *testing.T) {
+	type lease struct {
+		router             [4]byte
+		dns, ntp           []netip.Addr
+		renew, rebind, end uint32
+	}
+	option := func(opt OptNum, data ...byte) []byte {
+		return append([]byte{byte(opt), byte(len(data))}, data...)
+	}
+	seconds := func(opt OptNum, v uint32) []byte {
+		var dst [6]byte
+		EncodeOption32(dst[:], opt, v)
+		return dst[:]
+	}
+	// servers returns the n addresses base.1, base.2 ...
+	servers := func(base byte, n int) (data []byte, addrs []netip.Addr) {
+		for i := range n {
+			addr := [4]byte{base, 0, 0, byte(i + 1)}
+			data = append(data, addr[:]...)
+			addrs = append(addrs, netip.AddrFrom4(addr))
+		}
+		return data, addrs
+	}
+	dns1, dns1Addrs := servers(10, 1)
+	dns10, dns10Addrs := servers(20, 10)
+	ntp10, ntp10Addrs := servers(30, 10)
+	full := slices.Concat(option(OptRouter, testServer1[:]...), option(OptDNSServers, dns1...),
+		seconds(OptIPAddressLeaseTime, 1000), seconds(OptRenewTimeValue, 300), seconds(OptRebindingTimeValue, 600))
+	wantFull := lease{router: testServer1, dns: dns1Addrs, renew: 300, rebind: 600, end: 1000}
+	tests := []struct {
+		name              string
+		offer, ack, renew []byte // Options. Nil renew skips renewal.
+		want              lease
+	}{
+		{name: "full", offer: full, ack: full, want: wantFull},
+		{name: "ack overrides offer", offer: slices.Concat(option(OptRouter, testServer2[:]...), option(OptDNSServers, dns10...)), ack: full, want: wantFull},
+		{name: "offer only is not leased", offer: full, ack: nil},
+		{name: "default times", ack: seconds(OptIPAddressLeaseTime, 3600), want: lease{renew: 1800, rebind: 3150, end: 3600}},
+		{name: "infinite lease", ack: seconds(OptIPAddressLeaseTime, 0xffff_ffff), want: lease{renew: 0x7fff_ffff, rebind: 0xe000_0000, end: 0xffff_ffff}},
+		{name: "many servers", ack: slices.Concat(option(OptDNSServers, dns10...), option(OptNTPServersAddresses, ntp10...)),
+			want: lease{dns: dns10Addrs[:3], ntp: ntp10Addrs[:2]}},
+		{name: "many routers", ack: option(OptRouter, append(testServer1[:], testServer2[:]...)...), want: lease{router: testServer1}},
+		{name: "bad address lengths", ack: slices.Concat(option(OptRouter, 1, 2, 3), option(OptDNSServers, 1, 2, 3, 4, 5), option(OptNTPServersAddresses, 1))},
+		{name: "renewal replaces lease", ack: slices.Concat(full, option(OptNTPServersAddresses, ntp10...)),
+			renew: slices.Concat(option(OptDNSServers, dns10...), seconds(OptIPAddressLeaseTime, 800)),
+			want:  lease{dns: dns10Addrs[:3], renew: 400, rebind: 700, end: 800}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ct := clientTester{t: t}
+			toSelecting(&ct)
+			ct.mustReceive(offerFrom(testServer1, tc.offer...))
+			ct.send()
+			ct.mustReceive(ackFrom(testServer1, tc.ack...))
+			if tc.renew != nil {
+				ct.renew()
+				ct.send()
+				ct.mustReceive(ackFrom(testServer1, tc.renew...))
+			}
+			got := lease{dns: ct.cl.AppendDNSServers(nil), ntp: ct.cl.AppendNTPServers(nil),
+				renew: ct.cl.RenewalSeconds(), rebind: ct.cl.RebindingSeconds(), end: ct.cl.IPLeaseSeconds()}
+			got.router, _ = ct.cl.RouterAddr()
+			if got.router != tc.want.router || !slices.Equal(got.dns, tc.want.dns) || !slices.Equal(got.ntp, tc.want.ntp) {
+				t.Errorf("addresses:\n got %+v\nwant %+v", got, tc.want)
+			}
+			if got.renew != tc.want.renew || got.rebind != tc.want.rebind || got.end != tc.want.end {
+				t.Errorf("times:\n got %+v\nwant %+v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestClient_Begin(t *testing.T) {
+	const newXID = 0xbeef
+	request := func(cfg RequestConfig) func(*Client) error {
+		return func(cl *Client) error { return cl.BeginRequest(newXID, cfg) }
+	}
+	renew := func(cl *Client) error { return cl.BeginRenew(newXID) }
+	rebind := func(cl *Client) error { return cl.BeginRebind(newXID) }
+	tests := []struct {
+		name      string
+		start     func(*clientTester) // Nil for zero value client.
+		begin     func(*Client) error
+		wantErr   error
+		wantState ClientState // On success.
+	}{
+		{name: "request/first", begin: request(RequestConfig{}), wantState: StateInit},
+		{name: "request/over active exchange", start: toRequesting, begin: request(RequestConfig{}), wantState: StateInit},
+		{name: "request/over lease", start: toBound, begin: request(RequestConfig{}), wantState: StateInit},
+		{name: "request/zero xid", start: toBound, begin: func(cl *Client) error { return cl.BeginRequest(0, RequestConfig{}) }, wantErr: lneto.ErrInvalidConfig},
+		{name: "request/long client id", start: toBound, begin: request(RequestConfig{ClientID: make([]byte, 33)}), wantErr: lneto.ErrInvalidConfig},
+		{name: "request/long hostname", start: toBound, begin: request(RequestConfig{Hostname: string(make([]byte, 37))}), wantErr: lneto.ErrInvalidConfig},
+
+		{name: "renew/bound", start: toBound, begin: renew, wantState: StateRenewing},
+		{name: "renew/again", start: toRenewing, begin: renew, wantState: StateRenewing},
+		{name: "renew/rebinding", start: toRebinding, begin: renew, wantErr: lneto.ErrBadState},
+		{name: "renew/no lease", start: toRequesting, begin: renew, wantErr: lneto.ErrBadState},
+		{name: "renew/zero value", begin: renew, wantErr: lneto.ErrBadState},
+		{name: "renew/zero xid", start: toBound, begin: func(cl *Client) error { return cl.BeginRenew(0) }, wantErr: lneto.ErrInvalidConfig},
+
+		{name: "rebind/bound", start: toBound, begin: rebind, wantState: StateRebinding},
+		{name: "rebind/renewing", start: toRenewing, begin: rebind, wantState: StateRebinding},
+		{name: "rebind/again", start: toRebinding, begin: rebind, wantState: StateRebinding},
+		{name: "rebind/no lease", start: toOffered, begin: rebind, wantErr: lneto.ErrBadState},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ct := clientTester{t: t}
+			if tc.start != nil {
+				tc.start(&ct)
+			}
+			prevState, prevConnID := ct.cl.State(), ct.cl.ConnectionID().Load()
+			err := tc.begin(&ct.cl)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("got err %v, want %v", err, tc.wantErr)
+			}
+			newRegistration := ct.cl.ConnectionID().Load() != prevConnID
+			if tc.wantErr != nil {
+				// Failure must not disturb the ongoing exchange nor the lease.
+				if ct.cl.State() != prevState || newRegistration {
+					t.Errorf("client changed on error: state %s->%s, new registration=%v", prevState, ct.cl.State(), newRegistration)
+				}
+				return
+			}
+			if state, ok := ct.cl.Peek(newXID); !ok || state != tc.wantState {
+				t.Errorf("got state %s ok=%v, want %s", state, ok, tc.wantState)
+			}
+			if _, ok := ct.cl.Peek(ct.xid); ok {
+				t.Error("superseded exchange still active")
+			}
+			if !newRegistration {
+				t.Error("previous registration still valid")
+			}
+			if _, ok := ct.cl.AssignedAddr(); ok != tc.wantState.HasIP() {
+				t.Errorf("address assigned=%v in state %s", ok, tc.wantState)
+			}
+		})
+	}
+}
+
+func TestClient_Abort(t *testing.T) {
+	for _, start := range []func(*clientTester){toSelecting, toBound, toRenewing} {
+		ct := clientTester{t: t}
+		start(&ct)
+		prevConnID := ct.cl.ConnectionID().Load()
+		ct.cl.Abort()
+		if _, ok := ct.cl.Peek(ct.xid); ok {
+			t.Error("exchange active after abort")
+		}
+		if _, ok := ct.cl.Peek(0); ok {
+			t.Error("zero xid is never an exchange")
+		}
+		if _, ok := ct.cl.AssignedAddr(); ok || ct.cl.State() != StateClosed {
+			t.Errorf("lease kept after abort: state %s", ct.cl.State())
+		}
+		if ct.cl.ConnectionID().Load() == prevConnID {
+			t.Error("registration valid after abort")
+		}
+	}
+}
+
+func TestClient_ZeroAlloc(t *testing.T) {
+	ct := clientTester{t: t}
+	options := append([]byte{byte(OptDNSServers), 40}, make([]byte, 40)...)
+	allocs := testing.AllocsPerRun(10, func() {
+		ct.cl = Client{}
+		cfg := RequestConfig{ClientHardwareAddr: testMAC, Hostname: "host"}
+		ct.xid = testXID
+		n1, _ := 0, ct.cl.BeginRequest(ct.xid, cfg)
+		for _, reply := range []serverMsg{offerFrom(testServer1, options...), ackFrom(testServer1, options...)} {
+			n, _ := ct.cl.Encapsulate(ct.buf[:], -1, 0)
+			n1 += n
+			ct.receive(reply)
+		}
+		if n1 == 0 || ct.cl.State() != StateBound {
+			t.Fatal("no lease obtained")
+		}
+	})
+	if allocs != 0 {
+		t.Errorf("got %v allocations over a full exchange, want 0", allocs)
+	}
+}
