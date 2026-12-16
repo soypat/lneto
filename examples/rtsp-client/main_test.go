@@ -71,7 +71,7 @@ func TestH264(t *testing.T) {
 func TestPasswordDigest(t *testing.T) {
 	const challenge = `Digest realm="testrealm@host.com", qop="auth,auth-int", nonce="dcd98b7102dd2f0e8b11d0f600bfb0c093", opaque="5ccc069c403ebaf9f0171e9517f40e41"`
 	pw := password{user: "Mufasa", pass: "Circle Of Life", cnonce: "0a4f113b"}
-	if !pw.Accepts([]byte(challenge)) {
+	if pw.Rank([]byte(challenge)) <= 0 {
 		t.Fatal("challenge not accepted")
 	}
 	const uri = "/dir/index.html"
@@ -88,8 +88,12 @@ func TestPasswordDigest(t *testing.T) {
 		}
 	}
 	for _, refused := range []string{"", "Basic realm=\"x\"", `Digest realm="x", nonce="y", algorithm=SHA-256`} {
-		if pw.Accepts([]byte(refused)) {
+		if pw.Rank([]byte(refused)) != 0 {
 			t.Errorf("want %q not accepted", refused)
 		}
+	}
+	pw.allowBasic = true
+	if basic, digest := pw.Rank([]byte(`Basic realm="x"`)), pw.Rank([]byte(challenge)); basic <= 0 || basic >= digest {
+		t.Errorf("want Basic allowed but below Digest, got ranks %d and %d", basic, digest)
 	}
 }

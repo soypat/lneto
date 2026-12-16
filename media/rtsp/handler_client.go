@@ -320,13 +320,14 @@ func (h *HandlerClient) recvResponse(msg message) error {
 	return nil
 }
 
-// storeChallenge keeps the first challenge the Credential accepts. stored is false if there is none.
+// storeChallenge keeps the challenge the Credential ranks highest. stored is false if it can answer none.
 func (h *HandlerClient) storeChallenge(fields []byte) (stored bool, err error) {
 	if h.cfg.Credential == nil {
 		return false, nil
 	}
 	var challenge []byte
-	for challenge == nil { // HeaderV1 only gets the first of fields repeated, ForEach allocates on TinyGo.
+	best := 0
+	for { // HeaderV1 only gets the first of fields repeated, ForEach allocates on TinyGo.
 		line, n, err := nextLine(fields)
 		if n == 0 {
 			break
@@ -337,8 +338,11 @@ func (h *HandlerClient) storeChallenge(fields []byte) (stored bool, err error) {
 		}
 		key, value, _ := bytes.Cut(line, []byte{':'})
 		value = trimSpace(value)
-		if internal.EqualFoldASCII(b2s(key), "WWW-Authenticate") && len(value) > 0 && h.cfg.Credential.Accepts(value) {
-			challenge = value
+		if !internal.EqualFoldASCII(b2s(key), "WWW-Authenticate") || len(value) == 0 {
+			continue
+		}
+		if rank := h.cfg.Credential.Rank(value); rank > best {
+			best, challenge = rank, value
 		}
 	}
 	if challenge == nil {

@@ -25,8 +25,9 @@ type Track interface {
 
 // Credential proves the client to a server which challenges it, i.e. with the Digest scheme. lneto ships none.
 type Credential interface {
-	// Accepts returns true if Authorize can answer the challenge, a WWW-Authenticate value: remote and unvalidated.
-	Accepts(challenge []byte) bool
+	// Rank returns how strong the challenge is, a WWW-Authenticate value: remote and unvalidated. 0 if Authorize cannot answer it.
+	// Of the challenges of a response the highest ranked is answered, the first one if equal.
+	Rank(challenge []byte) int
 	// Authorize writes the Authorization value of a request to dst and returns its length.
 	// Returns [lneto.ErrShortBuffer] if it does not fit. Do not retain arguments.
 	Authorize(dst, challenge []byte, method string, uri []byte) (n int, err error)

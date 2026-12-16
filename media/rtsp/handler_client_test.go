@@ -72,11 +72,17 @@ func udpTrack(media string, port uint16) *fakeTrack {
 	return tr
 }
 
-// toyCredential answers "Toy" challenges with everything it was given.
+// toyCredential answers "Toy" challenges with everything it was given, preferably strong ones.
 type toyCredential struct{}
 
-func (toyCredential) Accepts(challenge []byte) bool {
-	return bytes.HasPrefix(challenge, []byte("Toy "))
+func (toyCredential) Rank(challenge []byte) int {
+	switch {
+	case bytes.HasPrefix(challenge, []byte("Toy strong")):
+		return 2
+	case bytes.HasPrefix(challenge, []byte("Toy ")):
+		return 1
+	}
+	return 0
 }
 func (toyCredential) Overhead() int { return len("Toy ") + 20 + 2 }
 func (toyCredential) Authorize(dst, challenge []byte, method string, uri []byte) (int, error) {
@@ -264,6 +270,18 @@ func replace(method, old, new string) func(method, response string) string {
 	}
 }
 
+// challengeAlso returns a tamper function that adds challenges to a refusal, around the camera's own.
+func challengeAlso(before, after string) func(method, response string) string {
+	return func(_, response string) string {
+		status, rest, refused := strings.Cut(response, "401 Unauthorized\r\n")
+		if !refused {
+			return response
+		}
+		const name = "WWW-Authenticate: "
+		return status + "401 Unauthorized\r\n" + name + before + "\r\n" + strings.TrimSuffix(rest, "\r\n") + name + after + "\r\n\r\n"
+	}
+}
+
 func TestHandlerClientSetup(t *testing.T) {
 	const describe = "DESCRIBE " + testURL
 	long := strings.Repeat("x", 250)
@@ -349,6 +367,21 @@ func TestHandlerClientSetup(t *testing.T) {
 			cam: camera{sdp: testSession + testVideo, challenges: []string{"Toy nonce1"}, tamper: func(_, response string) string {
 				return strings.Replace(response, "CSeq: ", "Server:\tx\r\nCSeq: ", 1)
 			}},
+			want: []string{describe, describe, "SETUP " + testURL + "/track1", "PLAY " + testURL},
+		},
+		{
+			name: "challenged weaker first",
+			cam:  camera{sdp: testSession + testVideo, challenges: []string{"Toy strong"}, tamper: challengeAlso("Toy weak", "")},
+			want: []string{describe, describe, "SETUP " + testURL + "/track1", "PLAY " + testURL},
+		},
+		{
+			name: "challenged weaker last",
+			cam:  camera{sdp: testSession + testVideo, challenges: []string{"Toy strong"}, tamper: challengeAlso("", "Toy weak")},
+			want: []string{describe, describe, "SETUP " + testURL + "/track1", "PLAY " + testURL},
+		},
+		{
+			name: "challenged equally",
+			cam:  camera{sdp: testSession + testVideo, challenges: []string{"Toy nonce1"}, tamper: challengeAlso("", "Toy nonce2")},
 			want: []string{describe, describe, "SETUP " + testURL + "/track1", "PLAY " + testURL},
 		},
 		{

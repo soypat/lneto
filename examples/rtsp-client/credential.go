@@ -24,14 +24,17 @@ type password struct {
 	nonce      string
 }
 
-// Accepts implements [rtsp.Credential].
-func (pw *password) Accepts(challenge []byte) bool {
+// Rank implements [rtsp.Credential]. Digest is preferred, as it keeps the password secret.
+func (pw *password) Rank(challenge []byte) int {
 	scheme, params, _ := bytes.Cut(challenge, []byte(" "))
 	if pw.allowBasic && bytes.EqualFold(scheme, []byte("Basic")) {
-		return true
+		return 1
 	}
 	algorithm := authParam(params, "algorithm")
-	return bytes.EqualFold(scheme, []byte("Digest")) && (algorithm == "" || bytes.EqualFold([]byte(algorithm), []byte("MD5")))
+	if bytes.EqualFold(scheme, []byte("Digest")) && (algorithm == "" || bytes.EqualFold([]byte(algorithm), []byte("MD5"))) {
+		return 2
+	}
+	return 0
 }
 
 // Overhead implements [rtsp.Credential].
