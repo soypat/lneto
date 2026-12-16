@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -73,8 +75,12 @@ func TestCarriers(t *testing.T) {
 		{name: "interleaved", connect: connectInterleaved},
 		{name: "interleaved over tcp", connect: connectStacks},
 		{name: "udp", port: 5000, connect: connectStacks},
+		{name: "interleaved over net", connect: connectGo},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			if runtime.Compiler == "tinygo" && test.name == "interleaved over net" {
+				t.Skip("tinygo's net has no connections of the host's")
+			}
 			var video rtp.Conn
 			var way *route
 			waits := 0
@@ -218,6 +224,100 @@ func connectInterleaved(video *rtp.Conn, packets []mediaPacket) (*route, error) 
 	return way, err
 }
 
+// recvStream has the camera handle the messages and packets b starts with and returns what is left of it.
+func (cam *camera) recvStream(b []byte) []byte {
+	for len(b) > 0 {
+		n := bytes.Index(b, []byte("\r\n\r\n")) + 4
+		if b[0] == '$' {
+			_, _, n, _ = NextInterleaved(b)
+		}
+		if n < 4 || n > len(b) {
+			break
+		}
+		cam.recv(b[:n])
+		b = b[n:]
+	}
+	return b
+}
+
+// connectGo has the camera at the other end of a TCP connection of the operating system's.
+func connectGo(video *rtp.Conn, packets []mediaPacket) (*route, error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return nil, err
+	}
+	defer ln.Close()
+	reports := make(chan []byte, len(packets))
+	go func() {
+		server, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer server.Close()
+		cam := camera{sdp: testSession + textMedia}
+		var buf [1024]byte
+		var received []byte
+		for {
+			n, err := server.Read(buf[:])
+			if err != nil {
+				return // The client gave up or is done.
+			}
+			received = cam.recvStream(append(received, buf[:n]...))
+			if cam.err != nil {
+				fmt.Println(cam.err)
+				return
+			}
+			if len(cam.requests) > 0 && strings.HasPrefix(cam.requests[len(cam.requests)-1], "PLAY") {
+				cam.out = interleave(cam.out, packets)
+				cam.requests = nil
+			}
+			server.Write(cam.out)
+			cam.out = nil
+			way := new(route)
+			way.takeReports(&cam)
+			for _, report := range way.reports {
+				reports <- report
+			}
+		}
+	}()
+	client, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		return nil, err
+	}
+	var h HandlerClient
+	var conn Conn
+	var tr xnet.TransportGo
+	err = errors.Join(
+		client.SetDeadline(time.Now().Add(10*time.Second)),
+		tr.Reset(client, make([]byte, testConfig().MaxMessage)),
+		h.Configure(testConfig(), ClientResources{Tracks: []Track{video}, StateBuf: make([]byte, 256), NumHeaderFields: 16}),
+		conn.Configure(&h, make([]byte, h.MinSendBuffer())),
+		conn.Open(&tr),
+		conn.Wait(),
+		conn.Request(MethodPlay),
+		conn.Wait(),
+	)
+	if err != nil {
+		return nil, err
+	}
+	way := new(route)
+	toCome := len(packets)
+	way.advance = func() error {
+		if toCome > 0 {
+			toCome--
+			return conn.Recv()
+		}
+		select {
+		case report := <-reports:
+			way.reports = append(way.reports, report)
+			return conn.Close()
+		case <-time.After(10 * time.Second):
+			return errors.New("no report")
+		}
+	}
+	return way, nil
+}
+
 // network is a client's stack and that of a camera, joined.
 type network struct {
 	client, server xnet.StackAsync
@@ -247,17 +347,7 @@ func (nw *network) exchange() {
 		nw.fail(err)
 		nw.received = append(nw.received, nw.buf[:n]...)
 	}
-	for len(nw.received) > 0 {
-		n := bytes.Index(nw.received, []byte("\r\n\r\n")) + 4
-		if nw.received[0] == '$' {
-			_, _, n, _ = NextInterleaved(nw.received)
-		}
-		if n < 4 || n > len(nw.received) {
-			break
-		}
-		nw.cam.recv(nw.received[:n])
-		nw.received = nw.received[n:]
-	}
+	nw.received = nw.cam.recvStream(nw.received)
 	if n := min(nw.signal.FreeOutput(), len(nw.cam.out)); n > 0 {
 		_, err := nw.signal.Write(nw.cam.out[:n])
 		nw.fail(err)

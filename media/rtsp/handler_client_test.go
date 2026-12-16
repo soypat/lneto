@@ -108,6 +108,7 @@ type camera struct {
 
 	out      []byte   // What the client is to receive.
 	requests []string // Method and URI of those received.
+	ranges   []string // Range of each of requests, "" if absent.
 	packets  []string // Interleaved packets received.
 	replies  []string // Responses received, less line ends.
 	refused  int
@@ -151,6 +152,7 @@ func (cam *camera) recv(b []byte) {
 		return
 	}
 	cam.requests = append(cam.requests, fmt.Sprintf("%s %s", method, uri))
+	cam.ranges = append(cam.ranges, field(msg, "Range"))
 	cseq, err := strconv.Atoi(field(msg, "CSeq"))
 	if err != nil || cseq <= cam.cseq {
 		cam.fail("CSeq %d after %d: %v", cseq, cam.cseq, err)
@@ -710,6 +712,54 @@ func TestHandlerClientRequest(t *testing.T) {
 				t.Errorf("next request: %v", err)
 			}
 		})
+	}
+}
+
+// TestHandlerClientRange checks that media is started from its beginning, once: a range would rewind it when resumed.
+func TestHandlerClientRange(t *testing.T) {
+	const start = "npt=0.000-"
+	var h HandlerClient
+	for connection := range 2 {
+		var cam camera
+		if _, _, err := openTestClient(&h, &cam); err != nil {
+			t.Fatal(err)
+		}
+		for _, r := range cam.ranges {
+			if r != "" {
+				t.Errorf("want no range while setting up, got %q", cam.ranges)
+			}
+		}
+		for i, test := range []struct {
+			method  Method
+			tamper  func(method, response string) string
+			expire  string // New challenge the camera demands.
+			want    []string
+			wantErr error
+		}{
+			{method: MethodOptions, want: []string{""}},
+			{method: MethodPlay, tamper: replace("PLAY", "200 OK", "503 Service Unavailable"), want: []string{start}, wantErr: StatusServiceUnavailable},
+			{method: MethodPlay, expire: "Toy nonce", want: []string{start, start}},
+			{method: MethodPause, want: []string{""}},
+			{method: MethodPlay, want: []string{""}},
+			{method: MethodGetParameter, want: []string{""}},
+		} {
+			cam.ranges = nil
+			cam.tamper = test.tamper
+			if test.expire != "" {
+				cam.challenges = append(cam.challenges, test.expire)
+			}
+			err := h.Request(test.method)
+			if err == nil {
+				err = cam.converse(&h, 1<<16)
+			}
+			if !isError(err, test.wantErr) {
+				t.Errorf("connection %d, request %d: want error %v, got %v", connection, i, test.wantErr, err)
+			}
+			if !slices.Equal(cam.ranges, test.want) {
+				t.Errorf("connection %d, request %d, %s: want ranges %q, got %q", connection, i, test.method, test.want, cam.ranges)
+			}
+		}
+		h.Reset()
 	}
 }
 

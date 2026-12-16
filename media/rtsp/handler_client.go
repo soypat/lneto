@@ -97,6 +97,7 @@ type HandlerClient struct {
 	owed      Method // Request to send.
 	inflight  Method // Request to be answered. One of both at most.
 	retried   bool   // Request already answered a challenge.
+	played    bool   // Server accepted a PLAY.
 }
 
 // clientTrack is a [Track] and the media section it accepted.
@@ -145,7 +146,7 @@ func (h *HandlerClient) Reset() {
 	h.hdr.Reset(h.buf[:0], 0)
 	h.stored, h.base, h.control, h.session, h.challenge, h.timeout = 0, view{}, view{}, view{}, view{}, 0
 	h.err, h.skip, h.cseq, h.reply = nil, 0, 0, 0
-	h.owed, h.inflight, h.retried = 0, 0, false
+	h.owed, h.inflight, h.retried, h.played = 0, 0, false, false
 	h.state = stateReady
 }
 
@@ -313,6 +314,8 @@ func (h *HandlerClient) recvResponse(msg message) error {
 		err = h.recvDescription(msg.body)
 	case MethodSetup:
 		err = h.recvSetup()
+	case MethodPlay:
+		h.played = true
 	}
 	if err != nil {
 		return h.fail(err)
@@ -579,6 +582,10 @@ func (h *HandlerClient) putRequest(dst []byte, m Method) (n int, err error) {
 			w.str("\r\nBlocksize: ")
 			w.uint(uint32(h.cfg.MaxMessage - SizeInterleaved - sizeHeaderRTP))
 		}
+	case MethodPlay:
+		if !h.played { // Optional, but some servers refuse to start without. Later it would rewind media that was paused.
+			w.str("\r\nRange: npt=0.000-")
+		}
 	}
 	if h.challenge != (view{}) {
 		w.str("\r\nAuthorization: ")
@@ -625,7 +632,7 @@ func (h *HandlerClient) putURI(w *writer, m Method) {
 
 // Request has Send write a request for m: PLAY, PAUSE, or OPTIONS and GET_PARAMETER which keep the session alive.
 // The answer is received with [HandlerClient.Recv]. [lneto.ErrExhausted] if one is pending already, [lneto.ErrBadState] if
-// Tracks are not set up.
+// Tracks are not set up. The first PLAY starts media from its beginning, later ones resume it.
 func (h *HandlerClient) Request(m Method) error {
 	switch m {
 	case MethodPlay, MethodPause, MethodOptions, MethodGetParameter:
