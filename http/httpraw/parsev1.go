@@ -53,11 +53,6 @@ var (
 	errBadParam         = errors.New("httpraw: invalid header field parameter")
 )
 
-func newByteset(searchSet string) (bs internal.ByteSet) {
-	bs.Add(searchSet)
-	return bs
-}
-
 var (
 	// valueCtl matches the control bytes a field value may not hold, all but HTAB, RFC 9110 5.5.
 	valueCtl = func() (bs internal.ByteSet) {
@@ -79,6 +74,15 @@ var (
 	ctl = func() (bs internal.ByteSet) {
 		bs.AddRange(0, 0x1f)
 		bs.Add("\x7f")
+		return bs
+	}()
+	// notBchar matches every byte that is not an RFC 2046 5.1.1 multipart boundary bchar.
+	notBchar = func() (bs internal.ByteSet) {
+		bs.AddRange('0', '9')
+		bs.AddRange('A', 'Z')
+		bs.AddRange('a', 'z')
+		bs.Add("'()+_,-./:=? ")
+		bs.Invert()
 		return bs
 	}()
 	// notScheme matches every byte that is not an RFC 3986 3.1 scheme char.
@@ -200,7 +204,9 @@ func (h *HeaderV1) parseNextHeaders(asResponse bool) error {
 	ss := scannerState{asResponse: asResponse}
 	h.hbuf.parseNextHeaders(&ss)
 	if ss.err != nil {
-		h.hbuf.kv.flags |= flagConnClose
+		if ss.err != ErrNeedMoreData {
+			h.hbuf.kv.flags |= flagConnClose // Incomplete is not invalid: more data may complete it.
+		}
 		return ss.err
 	}
 	h.hbuf.kv.flags |= flagDoneParsingHeader
@@ -216,12 +222,12 @@ func (hb *headerv1Buf) parseNextHeaders(ss *scannerState) {
 			ss.err = ErrHeaderTooMany
 			return
 		} else if internal.EqualFoldASCII(b2s(hb.kv.musttoken(kv.key)), headerHost) {
-			if hb.kv.flags&flagHostSet != 0 {
+			if hb.kv.flags&FlagHostParsed != 0 {
 				// At most one Host field line, RFC 9112 3.2; responses held to it too, Host means nothing there.
 				ss.err = errDuplicateHost
 				return
 			}
-			hb.kv.flags |= flagHostSet
+			hb.kv.flags |= FlagHostParsed
 		}
 		hb.kv.kvs = append(hb.kv.kvs, kv)
 	}
@@ -233,8 +239,15 @@ func (hb *headerv1Buf) offBuf() []byte {
 }
 
 func (hb *headerv1Buf) skipLeadingCRLF() {
-	for hb.off < len(hb.kv.buf) && (hb.kv.buf[hb.off] == '\n' || hb.kv.buf[hb.off] == '\r') {
-		hb.off++
+	buf := hb.kv.buf
+	for hb.off < len(buf) {
+		if buf[hb.off] == '\n' {
+			hb.off++
+		} else if buf[hb.off] == '\r' && hb.off+1 < len(buf) && buf[hb.off+1] == '\n' {
+			hb.off += 2
+		} else {
+			return // Empty line is CRLF or LF, RFC 9112 2.2; bare CR is not.
+		}
 	}
 }
 
@@ -282,9 +295,9 @@ func (hb *headerv1Buf) parseFirstLineRequest(b []byte, initFlags Flags) (method,
 			// all of the parse cost and none of it serves a version this type
 			// does not speak. proto is set so the caller can name it, i.e: 505.
 			method = hb.kv.view(b[:methodEnd])
-			return method, uri, proto, flags | flagNoHTTP11, lneto.ErrUnsupported
+			return method, uri, proto, flags | FlagNoHTTP11, lneto.ErrUnsupported
 		} else if protoText == strHTTP10 {
-			flags |= flagNoHTTP11 // HTTP/1.0 defaults to closing; higher minors are 1.1, RFC 9110 6.2.
+			flags |= FlagNoHTTP11 // HTTP/1.0 defaults to closing; higher minors are 1.1, RFC 9110 6.2.
 		}
 	} else if reqURIEnd == 0 {
 		return method, uri, proto, flags, errEmptyURI
@@ -293,7 +306,7 @@ func (hb *headerv1Buf) parseFirstLineRequest(b []byte, initFlags Flags) (method,
 		// RFC 9112 3. proto stays empty, telling it apart from a named version.
 		uri = hb.kv.view(b[methodEnd+1:])
 		method = hb.kv.view(b[:methodEnd])
-		return method, uri, proto, flags | flagNoHTTP11, lneto.ErrUnsupported
+		return method, uri, proto, flags | FlagNoHTTP11, lneto.ErrUnsupported
 	}
 	if !isRequestTarget(b2s(b[:methodEnd]), b2s(b[methodEnd+1:reqURIEnd])) {
 		return method, uri, proto, flags, errInvalidRequestLine
@@ -328,9 +341,9 @@ func (hb *headerv1Buf) parseFirstLineResponse(b []byte, initFlags Flags) (proto,
 	if !protoIsV1(b2s(b[:protoEnd])) {
 		// Refused before the fields, as on the request side: a response naming
 		// another version is not one this type can read.
-		return proto, statusCode, statusText, flags | flagNoHTTP11, lneto.ErrUnsupported
+		return proto, statusCode, statusText, flags | FlagNoHTTP11, lneto.ErrUnsupported
 	} else if b2s(b[:protoEnd]) == strHTTP10 {
-		flags |= flagNoHTTP11 // HTTP/1.0 defaults to closing; higher minors are 1.1, RFC 9110 6.2.
+		flags |= FlagNoHTTP11 // HTTP/1.0 defaults to closing; higher minors are 1.1, RFC 9110 6.2.
 	}
 	b = b[protoEnd+1:] // Advance past protocol and space.
 
@@ -442,9 +455,12 @@ func (hb *headerv1Buf) next(ss *scannerState) pairKV {
 	if valueEnd > valueStart && buf[valueEnd-1] == '\r' {
 		valueEnd-- // Trim \r character if present before value.
 	}
-	for valueStart < valueEnd && buf[valueStart] == ' ' {
-		// Trim leading spaces after unfolding: a resumed parse sees an unfolded obs-fold as SP.
+	// OWS around the value is not part of it, RFC 9112 5; a resumed parse sees an unfolded obs-fold as SP.
+	for valueStart < valueEnd && (buf[valueStart] == ' ' || buf[valueStart] == '\t') {
 		valueStart++
+	}
+	for valueEnd > valueStart && (buf[valueEnd-1] == ' ' || buf[valueEnd-1] == '\t') {
+		valueEnd--
 	}
 	resultKV.value = hb.kv.view(buf[valueStart:valueEnd])
 	hb.off += n
@@ -456,7 +472,7 @@ func (h *HeaderV1) ConnectionClose() bool {
 	flags := h.Flags()
 	closed := flags.HasAny(flagConnClose) ||
 		h.hasConnectionToken(strClose) ||
-		(flags.HasAny(flagNoHTTP11) && !h.hasConnectionToken(strKeepAlive))
+		(flags.HasAny(FlagNoHTTP11) && !h.hasConnectionToken(strKeepAlive))
 	if closed {
 		h.hbuf.kv.flags |= flagConnClose
 	}
@@ -467,16 +483,20 @@ func (h *HeaderV1) ConnectionClose() bool {
 // must be lowercase. The field name, its comma list and each token all compare
 // case insensitively, RFC 9110 5.1 and 7.6.1.
 func (h *HeaderV1) hasConnectionToken(token string) bool {
-	value := h.GetFold(headerConnection)
-	for len(value) > 0 {
-		item := value
-		if comma := bytes.IndexByte(value, ','); comma >= 0 {
-			item, value = value[:comma], value[comma+1:]
-		} else {
-			value = nil
-		}
-		if equalFold(trimOWS(item), token) {
-			return true
+	kv := &h.hbuf.kv
+	// Every Connection line, as field lines of one name form one list, RFC 9110 5.3.
+	for i := kv.GetFoldIdxFrom(headerConnection, 0); i >= 0; i = kv.GetFoldIdxFrom(headerConnection, i+1) {
+		value := kv.AtValue(i)
+		for len(value) > 0 {
+			item := value
+			if comma := bytes.IndexByte(value, ','); comma >= 0 {
+				item, value = value[:comma], value[comma+1:]
+			} else {
+				value = nil
+			}
+			if equalFold(trimOWS(item), token) {
+				return true
+			}
 		}
 	}
 	return false

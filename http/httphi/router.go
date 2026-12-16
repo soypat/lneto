@@ -26,6 +26,7 @@ var (
 	errNotFormEncoded            = errors.New("httphi: request body is not application/x-www-form-urlencoded")
 	errNotMultipart              = errors.New("httphi: request body is not multipart/form-data")
 	errUnsupportedTransferCoding = errors.New("httphi: transfer coding not decoded, read the body directly")
+	errMissingHost               = errors.New("httphi: HTTP/1.1 request without Host field")
 )
 
 type conn = io.ReadWriteCloser

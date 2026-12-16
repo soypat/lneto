@@ -29,13 +29,15 @@ const (
 	flagDoneParsingHeader
 	flagOOMReached
 	flagConnClose
-	flagNoHTTP11
 	flagMangledBuffer // set when header fields appended to buffer via Add,Set calls
 	flagKVAppended    // set after KV appended to buffer outside Read methods.
 	flagReaderEOF
 	// set if [Header.SetStatus] or [Header.SetStatusInt] has been called.
 	FlagStatusSet
-	flagHostSet
+	// FlagHostParsed set when a Host field was parsed, empty value included. Not set by [HeaderV1.Set].
+	FlagHostParsed
+	// FlagNoHTTP11 set on HTTP/1.0 or unsupported HTTP. HTTP/1.2+ is considered HTTP/1.1.
+	FlagNoHTTP11
 	// set by [HeaderV1.ConfigParseReadOnly].
 	flagParseReadOnly
 )
@@ -44,9 +46,10 @@ const (
 const persistentFlags = flagNoBufferGrow | flagParseReadOnly
 
 // HasAny returns true if any of the argument flags are set.
-func (f Flags) HasAny(checkThese Flags) bool {
-	return f&checkThese != 0
-}
+func (f Flags) HasAny(checkThese Flags) bool { return f&checkThese != 0 }
+
+// HasAll returns true if all of the argument flags are set.
+func (f Flags) HasAll(checkThese Flags) bool { return f&checkThese == checkThese }
 
 // HeaderV1 implements "raw" HTTP header key-value parsing, validation and marshalling.
 //
@@ -440,8 +443,8 @@ func (h *HeaderV1) AppendResponseNoHeaders(dst []byte) ([]byte, error) {
 	proto := h.Protocol()
 	if h.hbuf.kv.flags.HasAny(flagOOMReached) {
 		return dst, ErrBufferExhausted
-	} else if h.statusCode.len == 0 || h.statusText.len == 0 {
-		return dst, errBadStatusCodeTxt
+	} else if h.statusCode.len == 0 {
+		return dst, errBadStatusCodeTxt // reason-phrase may be empty, RFC 9112 4.
 	} else if len(proto) == 0 {
 		return dst, errNoProto
 	}

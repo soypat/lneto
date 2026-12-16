@@ -52,7 +52,7 @@ func (kvb *kvBuffer) ReadFromBytes(buf []byte) error {
 		return io.ErrNoProgress // Nothing handed over, not a buffer problem.
 	} else if kvb.flags.HasAny(flagMangledBuffer) {
 		return errMangledBuffer
-	} else if len(buf)+cap(kvb.buf) > MaxKVBufferLen {
+	} else if len(buf) > MaxKVBufferLen-len(kvb.buf) {
 		return ErrBufferExhausted
 	}
 	free := kvb.BufferFree()
@@ -436,7 +436,11 @@ func (kvb *kvBuffer) view(value []byte) view {
 	if value == nil {
 		return view{}
 	}
-	return bytes2tok(kvb.buf, value)
+	v := bytes2tok(kvb.buf, value)
+	if v.start == 0 && v.len == 0 {
+		v.start = 1 // Empty, not absent: slicing at the buffer's capacity yields its base pointer.
+	}
+	return v
 }
 
 func (kvb kvBuffer) musttoken(slice view) []byte {

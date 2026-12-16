@@ -199,7 +199,7 @@ func TestHandleRequestFields(t *testing.T) {
 		},
 		{
 			name:       "no fields",
-			request:    "GET /x HTTP/1.1\r\n\r\n",
+			request:    "GET /x HTTP/1.0\r\n\r\n", // HTTP/1.1 requires Host, RFC 9112 3.2.
 			wantMethod: "GET", wantURI: "/x", wantHost: "",
 		},
 		{
@@ -301,6 +301,35 @@ func TestHandleUnsupportedProtocol(t *testing.T) {
 			const want = "HTTP/1.1 505 HTTP Version Not Supported\r\n\r\n"
 			if got := conn.ViewWritten(); got != want {
 				t.Errorf("want %q, got %q", want, got)
+			}
+		})
+	}
+}
+
+// A HTTP/1.1 request lacking Host is answered 400 without reaching a handler, RFC 9112 3.2.
+// Got 200: the handler served it. HTTP/1.0 predates Host and is still served.
+func TestHandleMissingHost(t *testing.T) {
+	for _, test := range []struct {
+		request string
+		want    string
+	}{
+		{request: "GET / HTTP/1.1\r\n\r\n", want: "HTTP/1.1 400 Bad Request\r\n\r\n"},
+		{request: "GET / HTTP/1.2\r\nX: h\r\n\r\n", want: "HTTP/1.1 400 Bad Request\r\n\r\n"},
+		{request: "GET / HTTP/1.1\r\nhost: h\r\n\r\n", want: "HTTP/1.1 200 OK\r\n\r\n"},
+		{request: "GET / HTTP/1.0\r\n\r\n", want: "HTTP/1.1 200 OK\r\n\r\n"},
+	} {
+		t.Run(test.request, func(t *testing.T) {
+			var sm MuxSlice
+			sm.Handle("/", func(ex *Exchange) { ex.WriteHeader(200) })
+			conn := newConn(test.request)
+			conn.Hangup()
+			exch := newExchange(t, conn, ExchangeConfig{RawBuf: make([]byte, 2*1024), RequestBufferLim: 1024})
+			err := Handle(exch, &sm, nopBackoff)
+			if wantErr := strings.Contains(test.want, "400"); (err != nil) != wantErr {
+				t.Errorf("want error=%v, got %v", wantErr, err)
+			}
+			if got := conn.ViewWritten(); got != test.want {
+				t.Errorf("want %q, got %q", test.want, got)
 			}
 		})
 	}
@@ -838,6 +867,14 @@ func TestExchangeRequestParseForm(t *testing.T) {
 			formVals: []formPair{{key: "a", value: "1"}, {key: "b", value: "2"}, {key: "c", value: "3"}},
 			bufsize:  4,
 			wantErr:  httpraw.ErrBufferExhausted,
+		}, {
+			// A body cut short of its Content-Length is incomplete, RFC 9112 6.3.
+			// It was parsed as whole, so a cut "n=100" read as "n=10".
+			name:            "body cut short",
+			formVals:        []formPair{{key: "n", value: "10"}},
+			noContentLength: true,
+			extraHeaders:    "Content-Length: 5\r\n",
+			wantErr:         io.ErrUnexpectedEOF,
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -1006,7 +1043,7 @@ func appendMultipart(dst []byte, boundary string, parts []multipartPart) []byte 
 // each offset in segmentAt are delivered on later reads, so the parser must
 // compact and read more to see them. discard names the parts whose sink is
 // refused.
-func serveMultipart(t *testing.T, request string, bufSize int, discard []string, segmentAt []int) ([]MultipartSink, error) {
+func serveMultipart(t *testing.T, request string, bufSize, maxParts int, discard []string, segmentAt []int) ([]MultipartSink, error) {
 	t.Helper()
 	prev := 0
 	for _, off := range segmentAt {
@@ -1024,7 +1061,8 @@ func serveMultipart(t *testing.T, request string, bufSize int, discard []string,
 		conn.AddSegment(request[off:end])
 	}
 	conn.Hangup()
-	var parts []MultipartSink
+	parts := make([]MultipartSink, maxParts)
+	var n int
 	var gotErr error
 	var sm MuxSlice
 	sm.Reset(1)
@@ -1035,13 +1073,13 @@ func serveMultipart(t *testing.T, request string, bufSize int, discard []string,
 			}
 			return new(partBuffer)
 		}
-		parts, gotErr = exch.ReadMultiparts(parts, make([]byte, bufSize), newSink)
+		n, gotErr = exch.ReadMultiparts(parts, make([]byte, bufSize), newSink)
 	})
 	exch := newExchange(t, conn, ExchangeConfig{RawBuf: make([]byte, 2*1024), RequestBufferLim: 1024})
 	if err := Handle(exch, &sm, nopBackoff); err != nil {
 		t.Fatal(err)
 	}
-	return parts, gotErr
+	return parts[:n], gotErr
 }
 
 func firstOr(s []int, or int) int {
@@ -1127,13 +1165,14 @@ func TestExchangeReadMultiparts(t *testing.T) {
 		name     string
 		boundary string          // Defaults to "xyz".
 		parts    []multipartPart // The body sent.
-		// wantParts defaults to parts: set it only where what comes back out
-		// differs from what went in. A wantErr case reports no parts at all.
+		// wantParts defaults to parts, or to none with wantErr: set it only
+		// where what comes back out differs from that.
 		wantParts []multipartPart
 		// segmentAt are offsets into the body where a later read begins. The
 		// request header always arrives in the first read.
 		segmentAt []int
 		bufsize   int // Defaults to 128.
+		maxParts  int // Length of dst, defaults to len(parts).
 		wantErr   error
 	}{
 		{
@@ -1147,7 +1186,7 @@ func TestExchangeReadMultiparts(t *testing.T) {
 				{name: "caption", content: "hi there"},
 				{name: "photo", filename: "beach.png", content: "\x89PNG\r\n\x00"},
 			},
-			segmentAt: []int{89}, // Inside the second part's header.
+			segmentAt: []int{89, 165}, // Inside the second part's header and the closing "--".
 		}, {
 			// A part longer than the buffer must come out whole: every
 			// compaction has to keep the tail NextBody held back, or content
@@ -1181,6 +1220,14 @@ func TestExchangeReadMultiparts(t *testing.T) {
 			parts:   []multipartPart{{name: "a", content: "v"}},
 			bufsize: len("\r\n--xyz"),
 			wantErr: lneto.ErrInvalidConfig,
+		}, {
+			// The part that does not fit dst must be refused, keeping those before it.
+			// All parts were accepted, dst growing as long as the peer kept sending.
+			name:      "too many parts",
+			parts:     []multipartPart{{name: "a", content: "1"}, {name: "b", content: "2"}, {name: "c", content: "3"}},
+			maxParts:  2,
+			wantParts: []multipartPart{{name: "a", content: "1"}, {name: "b", content: "2"}},
+			wantErr:   lneto.ErrExhausted,
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -1192,8 +1239,12 @@ func TestExchangeReadMultiparts(t *testing.T) {
 			if bufSize == 0 {
 				bufSize = 128
 			}
+			maxParts := test.maxParts
+			if maxParts == 0 {
+				maxParts = len(test.parts)
+			}
 			wantParts := test.wantParts
-			if wantParts == nil {
+			if wantParts == nil && test.wantErr == nil {
 				wantParts = test.parts
 			}
 			var discard []string
@@ -1212,21 +1263,46 @@ func TestExchangeReadMultiparts(t *testing.T) {
 				segmentAt[i] = len(head) + off
 			}
 
-			parts, err := serveMultipart(t, head+string(body), bufSize, discard, segmentAt)
+			parts, err := serveMultipart(t, head+string(body), bufSize, maxParts, discard, segmentAt)
 			if err != test.wantErr {
 				t.Fatalf("want error %v, got %v", test.wantErr, err)
 			}
-			if test.wantErr != nil {
-				// Nothing parsed is promised on failure, and a part reported
-				// for a header that never parsed is a part the caller cannot
-				// act on.
-				if len(parts) != 0 {
-					t.Errorf("want no parts reported, got %d: %q", len(parts), partsString(t, parts))
-				}
-				return
-			}
+			// On failure too: a part reported for a header that never parsed is
+			// a part the caller cannot act on.
 			checkParts(t, parts, wantParts)
 		})
+	}
+}
+
+// Reading into a reused dst must not allocate, a body with too many parts included.
+func TestExchangeReadMultipartsNoAlloc(t *testing.T) {
+	body := appendMultipart(nil, "xyz", []multipartPart{{name: "a", filename: "f", content: "1"}, {name: "b", content: "2"}})
+	for maxParts, wantErr := range map[int]error{1: lneto.ErrExhausted, 2: nil} {
+		conn := newConn("POST /f HTTP/1.1\r\nHost: h\r\nContent-Type: multipart/form-data; boundary=xyz\r\n\r\n")
+		var sm MuxSlice
+		sm.Reset(1)
+		sm.Handle("/f", func(exch *Exchange) {
+			dst := make([]MultipartSink, maxParts)
+			buf := make([]byte, 128)
+			discard := func(hdr *httpraw.MultipartHeader) io.WriteCloser { return nil }
+			var n int
+			var err error
+			allocs := testing.AllocsPerRun(100, func() {
+				conn.readable.Reset()
+				conn.readable.Write(body)
+				n, err = exch.ReadMultiparts(dst, buf, discard)
+			})
+			if n != maxParts || err != wantErr {
+				t.Errorf("want %d parts and error %v, got %d and %v", maxParts, wantErr, n, err)
+			}
+			if allocs != 0 {
+				t.Errorf("%d parts: ReadMultiparts allocated %v times, want 0", maxParts, allocs)
+			}
+		})
+		exch := newExchange(t, conn, ExchangeConfig{RawBuf: make([]byte, 2*1024), RequestBufferLim: 1024})
+		if err := Handle(exch, &sm, nopBackoff); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
