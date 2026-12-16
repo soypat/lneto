@@ -207,7 +207,7 @@ func (h *HeaderV1) parseNextHeaders(asResponse bool) error {
 	h.hbuf.parseNextHeaders(&ss)
 	if ss.err != nil {
 		if ss.err != ErrNeedMoreData {
-			h.hbuf.kv.flags |= flagConnClose // Incomplete is not invalid: more data may complete it. branch in membrowse implementation()
+			h.hbuf.kv.flags |= flagConnClose // Incomplete is not invalid: more data may complete it.
 		}
 		return ss.err
 	}
