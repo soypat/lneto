@@ -26,6 +26,8 @@ type node struct {
 	// currConnID stores the stack node *connID value on registration.
 	// Placed after the uint16 fields so the three pack into a single 8 byte word.
 	currConnID uint32
+	// broadcast permits node to receive packets sent to 255.255.255.255.
+	broadcast bool
 }
 
 type handlers struct {

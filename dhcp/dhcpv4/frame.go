@@ -7,7 +7,6 @@ import (
 )
 
 const (
-	maxHostSize  = 16  // max size for hostname.
 	sizeSName    = 64  // Server name, part of BOOTP too.
 	sizeBootFile = 128 // Boot file name, Legacy.
 	sizeHeader   = 44

@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 
 	"github.com/soypat/lneto"
+	"github.com/soypat/lneto/ethernet"
 	"github.com/soypat/lneto/internal"
 	"github.com/soypat/lneto/ipv4"
 )
@@ -19,6 +20,9 @@ var (
 	errUnhandledMsg    = errors.New("dhcpv4 server: unhandled message type")
 )
 
+// Server leases the IPv4 addresses of a subnet to DHCPv4 clients. Call [Server.Configure] before use.
+// Server keeps no time: addresses are only freed when clients release them.
+// Server is not safe for concurrent use.
 type Server struct {
 	connID       atomic.Uint32
 	nextAddr     [4]byte
@@ -49,6 +53,7 @@ type ServerConfig struct {
 	Port uint16
 }
 
+// serverEntry is the lease of a client and the state of its ongoing exchange.
 type serverEntry struct {
 	hostname    string
 	xid         uint32
@@ -63,7 +68,10 @@ type serverEntry struct {
 	//  - Selecting: Server sent out offer, request not received.
 	//  - Requesting: Request received, pending Ack sent out.
 	//  - Bound: Ack sent out, no more pending data to be sent.
+	// A request to extend the lease takes Bound back to Requesting.
 	state ClientState
+	// Client asked for broadcast replies and has no address yet.
+	broadcast bool
 }
 
 // Configure resets and configures the server with the given configuration.
@@ -110,6 +118,7 @@ func (sv *Server) ConnectionID() *atomic.Uint32 { return &sv.connID }
 func (sv *Server) Protocol() uint64             { return uint64(lneto.IPProtoUDP) }
 func (sv *Server) LocalPort() uint16            { return sv.port }
 
+// Demux receives a client message. The reply to it, if any, is left pending for [Server.Encapsulate].
 func (sv *Server) Demux(carrierData []byte, frameOffset int) error {
 	isIPLayer := frameOffset >= 28
 	dhcpData := carrierData[frameOffset:]
@@ -156,6 +165,7 @@ func (sv *Server) Demux(carrierData []byte, frameOffset int) error {
 	if err != nil {
 		return err
 	}
+	ciaddr := *dfrm.CIAddr()
 	var clientIDRaw [36]byte
 	var client serverEntry
 	var clientExists bool
@@ -169,7 +179,6 @@ func (sv *Server) Demux(carrierData []byte, frameOffset int) error {
 		client, clientExists = sv.getClient(clientIDRaw)
 		if !clientExists {
 			// Fallback: look up by ciaddr for clients that did send ciaddr.
-			ciaddr := *dfrm.CIAddr()
 			if ciaddr != ([4]byte{}) {
 				client, clientIDRaw, clientExists = sv.getClientByIP(ciaddr)
 			}
@@ -179,6 +188,7 @@ func (sv *Server) Demux(carrierData []byte, frameOffset int) error {
 		client, clientExists = sv.getClient(clientIDRaw)
 	}
 
+	client.broadcast = dfrm.Flags()&FlagBroadcast != 0 && ciaddr == [4]byte{}
 	switch msgType {
 	case MsgDiscover:
 		if clientExists && (client.state == StateInit || client.state == StateRequesting) {
@@ -205,12 +215,16 @@ func (sv *Server) Demux(carrierData []byte, frameOffset int) error {
 	case MsgRequest:
 		if !clientExists {
 			return errUnknownClient
+		}
+		extendsLease := ciaddr == client.addr && (client.state == StateBound || client.state == StateRequesting)
+		if extendsLease {
+			client.xid = dfrm.XID() // Renewals and rebinds are exchanges of their own.
 		} else if dfrm.XID() != client.xid {
 			return errUnexpectedXID
 		} else if client.state != StateSelecting && client.state != StateRequesting {
 			return errUnexpectedState
 		}
-		if client.state == StateSelecting {
+		if client.state != StateRequesting {
 			client.state = StateRequesting
 			sv.pending++
 		}
@@ -231,6 +245,8 @@ func (sv *Server) Demux(carrierData []byte, frameOffset int) error {
 	return nil
 }
 
+// Encapsulate writes the reply pending for one client, zero length if there are none.
+// Sets IP and Ethernet destination if carrierData contains those layers.
 func (sv *Server) Encapsulate(carrierData []byte, offsetToIP, offsetToFrame int) (int, error) {
 	carrierIsIP := offsetToIP >= 0
 	dfrm, err := NewFrame(carrierData[offsetToFrame:])
@@ -267,7 +283,6 @@ func (sv *Server) Encapsulate(carrierData []byte, offsetToIP, offsetToFrame int)
 	case StateRequesting:
 		futureState = StateBound
 		nopt, err = EncodeOption(optBuf[nopt:], OptMessageType, byte(MsgAck))
-		*dfrm.CIAddr() = client.addr
 	}
 	if err != nil {
 		return 0, err
@@ -306,14 +321,18 @@ func (sv *Server) Encapsulate(carrierData []byte, offsetToIP, offsetToFrame int)
 	dfrm.SetHardware(1, 6, 0)
 	dfrm.SetXID(client.xid)
 	dfrm.SetSecs(0)
-	dfrm.SetFlags(0)
+	ipDst, hwDst := client.addr, client.hwaddr
+	if client.broadcast {
+		dfrm.SetFlags(FlagBroadcast)
+		ipDst, hwDst = ipv4.BroadcastAddr(), ethernet.BroadcastAddr()
+	}
 	*dfrm.YIAddr() = client.addr // Offer here.
 	*dfrm.SIAddr() = sv.siaddr
 	*dfrm.GIAddr() = sv.gwaddr
 	copy(dfrm.CHAddrAs6()[:], client.hwaddr[:])
 	dfrm.SetMagicCookie(MagicCookie)
 	if carrierIsIP {
-		err = internal.SetIPAddrs(carrierData[offsetToIP:], 0, sv.siaddr[:], client.addr[:])
+		err = internal.SetIPAddrs(carrierData[offsetToIP:], 0, sv.siaddr[:], ipDst[:])
 		if err != nil {
 			return 0, err
 		}
@@ -322,8 +341,9 @@ func (sv *Server) Encapsulate(carrierData []byte, offsetToIP, offsetToFrame int)
 		// The Ethernet layer sets dst=gwmac before calling us; overwrite it
 		// here so the frame reaches the client via its hardware address.
 		// offsetToIP==14 means the Ethernet header is at carrierData[0:14].
+		// Clients which asked for broadcast replies are sent to the broadcast address instead.
 		if offsetToIP >= 14 {
-			copy(carrierData[offsetToIP-14:offsetToIP-8], client.hwaddr[:])
+			copy(carrierData[offsetToIP-14:offsetToIP-8], hwDst[:])
 		}
 	}
 

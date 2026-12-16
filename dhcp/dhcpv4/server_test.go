@@ -13,6 +13,189 @@ func testServerConfig(svAddr [4]byte) ServerConfig {
 	}
 }
 
+// serverTester connects a [Client] to a [Server] over Ethernet+IPv4+UDP carriers.
+type serverTester struct {
+	t   testing.TB
+	sv  Server
+	cl  Client
+	buf [1024]byte
+}
+
+// serverReply is the addressing of a reply sent by the server.
+type serverReply struct {
+	msgType MessageType
+	xid     uint32
+	flags   Flags
+	yiaddr  [4]byte
+	ipDst   [4]byte
+	ethDst  [6]byte
+}
+
+// request has the server receive the pending message of the client after modify, which can be nil.
+func (st *serverTester) request(modify func(Frame)) error {
+	st.t.Helper()
+	clear(st.buf[:])
+	st.buf[14] = 0x45
+	n, err := st.cl.Encapsulate(st.buf[:], 14, 14+testDHCPOff)
+	if err != nil || n == 0 {
+		st.t.Fatalf("no message from client in state %s: n=%d err=%v", st.cl.State(), n, err)
+	}
+	msg := st.buf[14 : 14+testDHCPOff+n]
+	if modify != nil {
+		frm, _ := NewFrame(msg[testDHCPOff:])
+		modify(frm)
+	}
+	return st.sv.Demux(msg, testDHCPOff)
+}
+
+// reply returns the pending message of the server, ok=false if there is none. It is left in st.buf.
+func (st *serverTester) reply() (got serverReply, ok bool) {
+	st.t.Helper()
+	clear(st.buf[:])
+	st.buf[14] = 0x45
+	n, err := st.sv.Encapsulate(st.buf[:], 14, 14+testDHCPOff)
+	if err != nil {
+		st.t.Fatal("server encapsulate:", err)
+	} else if n == 0 {
+		return got, false
+	}
+	ifrm, _ := ipv4.NewFrame(st.buf[14:])
+	frm, _ := NewFrame(st.buf[14+testDHCPOff:])
+	got = serverReply{xid: frm.XID(), flags: frm.Flags(), yiaddr: *frm.YIAddr(), ipDst: *ifrm.DestinationAddr(), ethDst: [6]byte(st.buf[:6])}
+	frm.ForEachOption(func(_ int, opt OptNum, data []byte) error {
+		if opt == OptMessageType {
+			got.msgType = MessageType(data[0])
+		}
+		return nil
+	})
+	return got, true
+}
+
+// exchange has the client send its pending message and receive the reply to it, which is returned.
+func (st *serverTester) exchange(modify func(Frame)) serverReply {
+	st.t.Helper()
+	if err := st.request(modify); err != nil {
+		st.t.Fatal("server demux:", err)
+	}
+	got, ok := st.reply()
+	if !ok {
+		st.t.Fatal("no reply from server")
+	} else if err := st.cl.Demux(st.buf[14:], testDHCPOff); err != nil {
+		st.t.Fatal("client demux:", err)
+	}
+	return got
+}
+
+// bind obtains a lease.
+func (st *serverTester) bind(cfg RequestConfig) {
+	st.t.Helper()
+	if err := st.sv.Configure(testServerConfig(testServer1)); err != nil {
+		st.t.Fatal(err)
+	}
+	cfg.ClientHardwareAddr = testMAC
+	if err := st.cl.BeginRequest(testXID, cfg); err != nil {
+		st.t.Fatal(err)
+	}
+	st.exchange(nil)
+	st.exchange(nil)
+	if st.cl.State() != StateBound {
+		st.t.Fatalf("no lease: state %s", st.cl.State())
+	}
+}
+
+func TestServer_ExtendLease(t *testing.T) {
+	const newXID = testXID + 10
+	tests := []struct {
+		name    string
+		begin   func(*Client, uint32) error
+		lost    int         // Requests answered by the server before newXID which never reach the client.
+		queued  int         // Requests received by the server before newXID which are not yet answered.
+		modify  func(Frame) // Nil leaves client request as is.
+		wantErr bool
+	}{
+		{name: "renew", begin: (*Client).BeginRenew},
+		{name: "rebind", begin: (*Client).BeginRebind},
+		{name: "renew after lost replies", begin: (*Client).BeginRenew, lost: 2},
+		{name: "renew while reply pending", begin: (*Client).BeginRenew, queued: 2},
+		{name: "address of other client", begin: (*Client).BeginRenew, wantErr: true,
+			modify: func(frm Frame) { frm.CIAddr()[3]++ }},
+		{name: "no address", begin: (*Client).BeginRenew, wantErr: true,
+			modify: func(frm Frame) { *frm.CIAddr() = [4]byte{} }},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			st := serverTester{t: t}
+			st.bind(RequestConfig{})
+			addr, _ := st.cl.AssignedAddr()
+			for i := range tc.lost + tc.queued {
+				if err := tc.begin(&st.cl, testXID+1+uint32(i)); err != nil {
+					t.Fatal(err)
+				} else if err = st.request(nil); err != nil {
+					t.Fatal("server demux:", err)
+				}
+				if i < tc.lost {
+					if _, ok := st.reply(); !ok {
+						t.Fatal("no reply from server")
+					}
+				}
+			}
+			if err := tc.begin(&st.cl, newXID); err != nil {
+				t.Fatal(err)
+			}
+			err := st.request(tc.modify)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("got err %v, want error=%v", err, tc.wantErr)
+			}
+			got, ok := st.reply()
+			if tc.wantErr {
+				if ok {
+					t.Errorf("unexpected reply %+v", got)
+				}
+				return
+			}
+			want := serverReply{msgType: MsgAck, xid: newXID, yiaddr: addr, ipDst: addr, ethDst: testMAC}
+			if !ok || got != want {
+				t.Fatalf("ok=%v\n got %+v\nwant %+v", ok, got, want)
+			}
+			if err := st.cl.Demux(st.buf[14:], testDHCPOff); err != nil || st.cl.State() != StateBound {
+				t.Errorf("lease not extended: state=%s err=%v", st.cl.State(), err)
+			}
+			if got, ok := st.reply(); ok {
+				t.Errorf("more than one reply pending: %+v", got)
+			}
+		})
+	}
+}
+
+func TestServer_BroadcastReply(t *testing.T) {
+	var (
+		ethBroadcast = [6]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
+		setFlag      = func(frm Frame) { frm.SetFlags(FlagBroadcast) }
+	)
+	for _, broadcast := range []bool{false, true} {
+		st := serverTester{t: t}
+		st.sv.Configure(testServerConfig(testServer1))
+		st.cl.BeginRequest(testXID, RequestConfig{ClientHardwareAddr: testMAC, Broadcast: broadcast})
+		for _, msgType := range []MessageType{MsgOffer, MsgAck} {
+			got := st.exchange(nil)
+			want := serverReply{msgType: msgType, xid: testXID, yiaddr: got.yiaddr, ipDst: got.yiaddr, ethDst: testMAC}
+			if broadcast {
+				want.flags, want.ipDst, want.ethDst = FlagBroadcast, testBroadcast, ethBroadcast
+			}
+			if got != want {
+				t.Errorf("broadcast=%v:\n got %+v\nwant %+v", broadcast, got, want)
+			}
+		}
+		// Client with an address is always sent unicast.
+		st.cl.BeginRenew(testXID + 1)
+		got := st.exchange(setFlag)
+		want := serverReply{msgType: MsgAck, xid: testXID + 1, yiaddr: got.yiaddr, ipDst: got.yiaddr, ethDst: testMAC}
+		if got != want {
+			t.Errorf("renewal, broadcast=%v:\n got %+v\nwant %+v", broadcast, got, want)
+		}
+	}
+}
+
 // TestServerMultipleClients verifies the server can handle multiple clients
 // going through the full DORA flow independently.
 func TestServerMultipleClients(t *testing.T) {
@@ -28,7 +211,7 @@ func TestServerMultipleClients(t *testing.T) {
 		err := clients[i].BeginRequest(uint32(100+i), RequestConfig{
 			ClientHardwareAddr: [6]byte{0, 0, 0, 0, 0, byte(i + 1)},
 			Hostname:           "host",
-			ClientID:           string([]byte{byte(i + 1)}),
+			ClientID:           []byte{byte(i + 1)},
 		})
 		if err != nil {
 			t.Fatalf("client %d BeginRequest: %v", i, err)
@@ -314,7 +497,7 @@ func TestServerRediscover(t *testing.T) {
 	var cl Client
 	cl.BeginRequest(1, RequestConfig{
 		ClientHardwareAddr: [6]byte{1, 2, 3, 4, 5, 6},
-		ClientID:           "rediscover-client",
+		ClientID:           []byte("rediscover-client"),
 	})
 	var buf [1024]byte
 	n, _ := cl.Encapsulate(buf[:], -1, 0)
@@ -330,10 +513,10 @@ func TestServerRediscover(t *testing.T) {
 	}
 
 	// Client reboots and sends fresh DISCOVER.
-	cl.Reset()
+	cl.Abort()
 	cl.BeginRequest(2, RequestConfig{
 		ClientHardwareAddr: [6]byte{1, 2, 3, 4, 5, 6},
-		ClientID:           "rediscover-client",
+		ClientID:           []byte("rediscover-client"),
 	})
 	n, _ = cl.Encapsulate(buf[:], -1, 0)
 	err := sv.Demux(buf[:n], 0)
