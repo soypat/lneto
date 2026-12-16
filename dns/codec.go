@@ -419,15 +419,22 @@ func (r *Resource) Decode(b []byte, off uint16) (uint16, error) {
 	if r.header.Type == TypeCNAME {
 		// CNAME data is a name which may use message compression. Expand it now
 		// since r.data is detached from b, leaving pointers unresolvable later.
-		cname := Name{data: r.data[:0]}
-		if _, derr := cname.Decode(b, off); derr == nil {
-			r.data = cname.data
+		// The labels go straight into r.data: a local Name would escape to the
+		// heap under TinyGo, which allocated on every CNAME record.
+		r.data = r.data[:0]
+		if _, derr := visitAllLabels(b, off, r.appendLabel, allowCompression); derr == nil {
+			r.data = append(r.data, 0) // Terminator.
 			r.header.Length = uint16(len(r.data))
 			return end, nil
 		}
 	}
 	r.data = append(r.data[:0], b[off:end]...)
 	return end, nil
+}
+
+func (r *Resource) appendLabel(label []byte) {
+	r.data = append(r.data, byte(len(label)))
+	r.data = append(r.data, label...)
 }
 
 // SetA sets an A (IPv4 address) resource record, reusing internal buffers.
