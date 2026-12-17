@@ -144,8 +144,7 @@ func (s StackBlocking) DoResolveHardwareAddress6(addr netip.Addr, timeout time.D
 	if err != nil {
 		err = errDeadlineExceed // Loop only ends on the deadline; err is stale.
 	}
-	ip4 := addr.As4()
-	s.async.arp.CacheRemove(ip4[:])
+	s.async.DiscardResolveHardwareAddress6(addr)
 	return hw, err
 }
 
