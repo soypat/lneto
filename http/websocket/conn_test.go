@@ -154,18 +154,20 @@ func readAll(c *Conn, size int) (msgs []string, err error) {
 		if err != nil {
 			return msgs, err
 		}
-		msg := op.String() + ":"
+		var msg strings.Builder
+		msg.WriteString(op.String())
+		msg.WriteString(":")
 		for err == nil {
 			var n int
 			n, err = c.Read(buf)
-			msg += string(buf[:n])
+			msg.WriteString(string(buf[:n]))
 		}
 		if err != io.EOF {
 			continue // NextMessage is to tell what ended c.
 		} else if _, err = c.Read(buf); err != io.EOF {
 			return msgs, errTest("read past message")
 		}
-		msgs = append(msgs, msg)
+		msgs = append(msgs, msg.String())
 	}
 }
 
