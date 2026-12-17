@@ -1,6 +1,8 @@
 package httphi_test
 
 import (
+	csrng "crypto/rand"
+	"crypto/sha1"
 	"fmt"
 	"io"
 	"log"
@@ -9,6 +11,7 @@ import (
 
 	"github.com/soypat/lneto/http/httphi"
 	"github.com/soypat/lneto/http/httpraw"
+	"github.com/soypat/lneto/http/websocket"
 )
 
 // ExampleRouter_linux goes over how to setup a linux server using raw linux connections.
@@ -101,4 +104,82 @@ func ExampleMuxSlice_query_forms_multipart() {
 		}
 	})
 
+}
+
+// ExampleExchange_AcceptWebsocket serves websocket connections along with other HTTP requests.
+// See [ExampleRouter] for how to setup the server.
+func ExampleExchange_AcceptWebsocket() {
+	var mux httphi.MuxSlice
+	mux.Handle("GET /", func(exch *httphi.Exchange) {
+		exch.RespondString(200, "text/plain", "websocket is at /echo")
+	})
+	mux.Handle("GET /echo", func(exch *httphi.Exchange) {
+		// Take these from a pool of fixed size to bound the connections open at the same time.
+		conn := new(websocket.Conn)
+		err := conn.Configure(make([]byte, 256), make([]byte, 256), websocket.Config{})
+		if err != nil {
+			log.Fatal(err)
+		}
+		err = exch.AcceptWebsocket(conn, sha1.New(), httphi.WebsocketConfig{})
+		if err != nil {
+			log.Println("refused websocket:", err)
+			return
+		}
+		go echo(conn) // Router can go on to serve others.
+	})
+	var router httphi.Router
+	err := router.Configure(&mux, httphi.DefaultRouterConfig(2, 2048, mux.MaxPathValues()))
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer router.Shutdown()
+
+	// A connection accepted by a listener goes here instead.
+	serverSide, clientSide := net.Pipe()
+	err = router.Handle(serverSide)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	var client websocket.Conn
+	client.Configure(make([]byte, 256), make([]byte, 256), websocket.Config{Entropy: csrng.Read})
+	var hdr httpraw.HeaderV1
+	hdr.SetRequestTarget("/echo")
+	hdr.Set("Host", "localhost")
+	err = client.OpenClient(clientSide, &hdr, sha1.New())
+	if err != nil {
+		log.Fatal(err)
+	}
+	var buf [64]byte
+	for _, message := range []string{"hello", "world"} {
+		client.WriteMessage(websocket.FrameText, []byte(message))
+		n, frameType, err := client.ReadMessage(buf[:])
+		fmt.Println(frameType, string(buf[:n]), err)
+	}
+	client.CloseWrite(websocket.StatusNormalClosure, "bye")
+	_, err = client.NextMessage()
+	fmt.Println(err)
+	// Output:
+	// text hello <nil>
+	// text world <nil>
+	// EOF
+}
+
+func echo(conn *websocket.Conn) {
+	defer conn.Close()
+	var buf [64]byte
+	for {
+		n, frameType, err := conn.ReadMessage(buf[:])
+		if err == io.EOF {
+			return // Client said goodbye and was answered.
+		} else if err != nil {
+			log.Println("while reading:", err)
+			return
+		}
+		err = conn.WriteMessage(frameType, buf[:n])
+		if err != nil {
+			log.Println("while writing:", err)
+			return
+		}
+	}
 }
