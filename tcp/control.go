@@ -90,6 +90,12 @@ func (tcb *ControlBlock) State() State { return tcb._state }
 // StatePrevious returns the state before last transition.
 func (tcb *ControlBlock) StatePrevious() State { return tcb._statePrev }
 
+// RSTReturnedToListen reports whether the last state transition was a RST that returned
+// a passive open from SYN-RECEIVED to LISTEN. See RFC 9293 section 3.5.3.
+func (tcb *ControlBlock) RSTReturnedToListen() bool {
+	return tcb._state == StateListen && tcb._statePrev == StateSynRcvd
+}
+
 // RecvNext returns the next sequence number expected to be received from remote.
 // This implementation will reject segments that are not the next expected sequence.
 // RecvNext returns 0 before StateSynRcvd.
