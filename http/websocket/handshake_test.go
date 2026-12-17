@@ -94,4 +94,17 @@ func TestStageRequest(t *testing.T) {
 			t.Errorf("%d byte buffer: incomplete request without error", size)
 		}
 	}
+
+	// A field that does not fit in number is an error, even if the key is set over that of the caller.
+	// Returned nil with fields missing.
+	for fields := 1; fields <= 4; fields++ {
+		var hdr httpraw.HeaderV1
+		hdr.ConfigBufferGrowth(false)
+		hdr.Reset(make([]byte, 0, enough), fields)
+		hdr.Set("Sec-WebSocket-Key", testKey)
+		err = StageRequest(&hdr, &nonce)
+		if fits := fields == 4; (err == nil) != fits || !fits && err != httpraw.ErrBufferExhausted {
+			t.Errorf("header of %d fields: unexpected error %v", fields, err)
+		}
+	}
 }

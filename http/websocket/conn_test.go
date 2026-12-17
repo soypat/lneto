@@ -443,25 +443,29 @@ func TestConnWrite(t *testing.T) {
 // The next message was sent as the rest of it, merging both.
 func TestConnWriteNoEntropy(t *testing.T) {
 	errEntropy := errors.New("no entropy")
-	c := newTestConn(t, 256) // Fits the request.
-	tr := testTransport{in: []byte(testResponse)}
-	if err := c.OpenClient(&tr, newTestRequest(512), sha1.New()); err != nil {
-		t.Fatal(err)
-	}
-	tr.out = nil
-	c.h.entropy = func(dst []byte) (int, error) {
-		if len(tr.out) > 0 {
-			return 0, errEntropy
+	for _, pinged := range []bool{false, true} { // While writing: the ping goes between frames and is what lacks a key.
+		c := newTestConn(t, 256) // Fits the request.
+		tr := testTransport{in: []byte(testResponse)}
+		if err := c.OpenClient(&tr, newTestRequest(512), sha1.New()); err != nil {
+			t.Fatal(err)
 		}
-		return sampleEntropy(dst)
-	}
-	if err := c.WriteMessage(FrameText, make([]byte, 300)); err != errEntropy {
-		t.Fatal("want entropy error, got", err)
-	}
-	c.h.entropy = sampleEntropy
-	if err := c.WriteMessage(FrameText, []byte("next")); err != errEntropy {
-		sent, _ := describe(tr.out, RoleClient)
-		t.Errorf("want entropy error, got %v after sending %q", err, sent)
+		tr.out = nil
+		c.h.entropy = func(dst []byte) (int, error) {
+			if len(tr.out) > 0 {
+				return 0, errEntropy
+			} else if pinged {
+				c.h.PingStart()
+			}
+			return sampleEntropy(dst)
+		}
+		if err := c.WriteMessage(FrameText, make([]byte, 300)); err != errEntropy {
+			t.Fatal("want entropy error, got", err)
+		}
+		c.h.entropy = sampleEntropy
+		if err := c.WriteMessage(FrameText, []byte("next")); err != errEntropy {
+			sent, _ := describe(tr.out, RoleClient)
+			t.Errorf("pinged=%v: want entropy error, got %v after sending %q", pinged, err, sent)
+		}
 	}
 }
 
@@ -526,6 +530,16 @@ func TestConnOpenClient(t *testing.T) {
 				t.Errorf("%s: unexpected request %q: %v", test.name, tr.out, err)
 			}
 		}
+	}
+
+	// Only len(sendBuf) bytes are written to, whatever its capacity.
+	// The request was written past them before returning the error.
+	mem := make([]byte, 512)
+	var small Conn
+	small.Configure(make([]byte, MinBufferSize), mem[:MinBufferSize], Config{Entropy: sampleEntropy})
+	err := small.OpenClient(new(testTransport), newTestRequest(512), sha1.New())
+	if past := bytes.Trim(mem[MinBufferSize:], "\x00"); err != lneto.ErrShortBuffer || len(past) > 0 {
+		t.Errorf("want short buffer, got %v having written %q past it", err, past)
 	}
 
 	// Randomness is not made do without.

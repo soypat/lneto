@@ -31,12 +31,10 @@ func StageRequest(hdr *httpraw.HeaderV1, nonce *[sizeNonce]byte) error {
 	base64.StdEncoding.Encode(key[:], nonce[:])
 	hdr.SetMethod("GET")
 	hdr.SetProtocol("HTTP/1.1")
-	hdr.Set(headerUpgrade, protoWebsocket)
-	hdr.Set(headerConnection, headerUpgrade)
-	hdr.Set(headerVersion, protocolVersion)
+	fits := hdr.Set(headerUpgrade, protoWebsocket) && hdr.Set(headerConnection, headerUpgrade) && hdr.Set(headerVersion, protocolVersion)
 	hdr.SetBytes(headerKey, key[:])
-	if !internal.BytesEqual(hdr.Get(headerKey), key[:]) {
-		return httpraw.ErrBufferExhausted // Last and largest of the fields: if it fits so did the rest.
+	if !fits || !internal.BytesEqual(hdr.Get(headerKey), key[:]) {
+		return httpraw.ErrBufferExhausted
 	}
 	return nil
 }

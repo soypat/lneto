@@ -166,7 +166,7 @@ func (c *Conn) handshake(hdr *httpraw.HeaderV1, sha1 hash.Hash) error {
 	}
 	acceptKey := httpraw.AppendWebsocketAccept(c.rbuf[:0], hdr.Get(headerKey), sha1) // Kept in rbuf until there is something to receive in it.
 	offered := hdr.GetFold(headerProtocol) != nil
-	req, err := hdr.AppendRequest(c.sbuf[:0])
+	req, err := hdr.AppendRequest(c.sbuf[:0:len(c.sbuf)])
 	if err != nil {
 		return err
 	} else if len(req) > len(c.sbuf) {
@@ -358,11 +358,12 @@ func (c *Conn) WriteFragment(op FrameType, p []byte, fin bool) error {
 	c.wmu.Lock()
 	defer c.unlockWrite()
 	for sent := false; ; sent = true {
-		if err := c.flush(); err != nil {
-			return err
-		}
+		var n, np int
+		err := c.flush()
 		c.mu.Lock()
-		n, np, err := c.h.Seal(c.sbuf, p, op, fin)
+		if err == nil {
+			n, np, err = c.h.Seal(c.sbuf, p, op, fin)
+		}
 		if err != nil && sent && c.h.sendable() == nil {
 			c.werr = err // The next message would go on with this one.
 		}
