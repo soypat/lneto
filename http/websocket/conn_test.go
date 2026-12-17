@@ -160,7 +160,7 @@ func readAll(c *Conn, size int) (msgs []string, err error) {
 		for err == nil {
 			var n int
 			n, err = c.Read(buf)
-			msg.WriteString(string(buf[:n]))
+			msg.Write(buf[:n])
 		}
 		if err != io.EOF {
 			continue // NextMessage is to tell what ended c.
