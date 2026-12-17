@@ -144,11 +144,18 @@ func (s StackBlocking) DoPing(hostAddr netip.Addr, timeout time.Duration) (round
 	if err != nil {
 		return 0, err
 	}
+	// The request has to stay in the table until the reply arrives or the
+	// wait ends, so look with PingPeek and take it out once at the end.
+	defer func() {
+		s.async.mu.Lock()
+		s.async.icmp.PingPop(key)
+		s.async.mu.Unlock()
+	}()
 	start := time.Now()
 	var backoffs uint
 	for ok := true; ok; ok = time.Since(start) <= timeout {
 		s.async.mu.Lock()
-		completed, exists := s.async.icmp.PingPop(key)
+		completed, exists := s.async.icmp.PingPeek(key)
 		s.async.mu.Unlock()
 		if !exists {
 			return 0, net.ErrClosed // lneto.ErrAborted
