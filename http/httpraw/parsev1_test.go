@@ -324,6 +324,33 @@ func TestConnectionClose(t *testing.T) {
 	})
 }
 
+func TestHeaderHasToken(t *testing.T) {
+	for _, test := range []struct {
+		fields string // Of a request.
+		want   bool   // Upgrade is in the Connection list.
+	}{
+		{fields: "Connection: Upgrade\r\n", want: true},
+		{fields: "connection: upgrade\r\n", want: true},
+		{fields: "Connection: keep-alive, Upgrade\r\n", want: true},
+		{fields: "Connection: upgrade ,\tkeep-alive\r\n", want: true},
+		{fields: "Connection: ,,upgrade,\r\n", want: true},
+		{fields: "Connection: keep-alive\r\nUpgrade: websocket\r\nConnection: upgrade\r\n", want: true},
+		{fields: ""},
+		{fields: "Connection:\r\n"},
+		{fields: "Connection: keep-alive\r\n"},
+		{fields: "Connection: upgraded, not upgrade, up\r\n"},
+		{fields: "Upgrade: upgrade\r\n"},
+	} {
+		var hdr HeaderV1
+		err := hdr.ParseBytes(false, []byte("GET / HTTP/1.1\r\n"+test.fields+"\r\n"))
+		if err != nil {
+			t.Errorf("%q: %v", test.fields, err)
+		} else if got := hdr.HasToken("Connection", "Upgrade"); got != test.want {
+			t.Errorf("%q: want %v, got %v", test.fields, test.want, got)
+		}
+	}
+}
+
 func TestTryParse_AlreadyParsed(t *testing.T) {
 	full := "GET / HTTP/1.1\r\nHost: test\r\n\r\n"
 	var hdr HeaderV1

@@ -251,6 +251,11 @@ func (h *Handler) Send(dst []byte) (n int, err error) {
 	return n, err
 }
 
+// owes returns true if Send has something to write.
+func (h *Handler) owes() bool {
+	return h.owedClose != 0 || !h.closeSent && (h.owedPong || h.owedPing)
+}
+
 // PingStart has the next Send write a ping. key identifies it in [Handler.PingDone].
 // Pings not sent yet are merged: the peer answers them all at once.
 func (h *Handler) PingStart() (key uint32, err error) {

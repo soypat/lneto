@@ -62,14 +62,6 @@ type Header struct {
 	Type FrameType
 }
 
-// Defines the interpretation of the "Payload data".  If an unknown
-// opcode is received, the receiving endpoint MUST Fail the
-// WebSocket Connection.
-type FrameType uint8
-
-// IsControl returns true if the frame is valid and is a control frame (ping, pong or close).
-func (op FrameType) IsControl() bool { return op >= FrameClose && op <= FramePong }
-
 // String returns a human readable representation of the Frame header in the following format:
 //
 //	Frame:<frame type> (payload=<payload length decimal>) FIN:<true|false> <RSV if set>

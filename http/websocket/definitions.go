@@ -26,6 +26,11 @@ const (
 	RoleServer                // server
 )
 
+// Defines the interpretation of the "Payload data".  If an unknown
+// opcode is received, the receiving endpoint MUST Fail the
+// WebSocket Connection.
+type FrameType uint8
+
 // [Non-control frames].
 //
 // [Non-control frames]: https://tools.ietf.org/html/rfc6455#section-11.8.
@@ -52,6 +57,12 @@ const (
 	FramePong // pong
 	// 11 - 15 are reserved for further control frames.
 )
+
+// IsControl returns true if the frame is valid and is a control frame (ping, pong or close).
+func (op FrameType) IsControl() bool { return op >= FrameClose && op <= FramePong }
+
+// IsUTF8 returns true if the frame type is a websocket text frame.
+func (ft FrameType) IsUTF8() bool { return ft == FrameText }
 
 // StatusCode represents a [WebSocket status code].
 //
@@ -109,6 +120,3 @@ func (sc StatusCode) isSendable() bool {
 	}
 	return sc >= StatusNormalClosure && sc < StatusTLSHandshake || sc >= 3000 && sc <= 4999
 }
-
-// IsUTF8 returns true if the frame type is a websocket text frame.
-func (ft FrameType) IsUTF8() bool { return ft == FrameText }

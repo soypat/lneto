@@ -471,21 +471,21 @@ func (hb *headerv1Buf) next(ss *scannerState) pairKV {
 func (h *HeaderV1) ConnectionClose() bool {
 	flags := h.Flags()
 	closed := flags.HasAny(flagConnClose) ||
-		h.hasConnectionToken(strClose) ||
-		(flags.HasAny(FlagNoHTTP11) && !h.hasConnectionToken(strKeepAlive))
+		h.HasToken(headerConnection, strClose) ||
+		(flags.HasAny(FlagNoHTTP11) && !h.HasToken(headerConnection, strKeepAlive))
 	if closed {
 		h.hbuf.kv.flags |= flagConnClose
 	}
 	return closed
 }
 
-// hasConnectionToken reports whether the Connection field lists token, which
-// must be lowercase. The field name, its comma list and each token all compare
-// case insensitively, RFC 9110 5.1 and 7.6.1.
-func (h *HeaderV1) hasConnectionToken(token string) bool {
+// HasToken reports whether the field named key lists token, i.e. "upgrade" in
+// "Connection: keep-alive, Upgrade". The field name, its comma list and each token
+// all compare case insensitively, RFC 9110 5.1 and 7.6.1.
+func (h *HeaderV1) HasToken(key, token string) bool {
 	kv := &h.hbuf.kv
-	// Every Connection line, as field lines of one name form one list, RFC 9110 5.3.
-	for i := kv.GetFoldIdxFrom(headerConnection, 0); i >= 0; i = kv.GetFoldIdxFrom(headerConnection, i+1) {
+	// Every line of key, as field lines of one name form one list, RFC 9110 5.3.
+	for i := kv.GetFoldIdxFrom(key, 0); i >= 0; i = kv.GetFoldIdxFrom(key, i+1) {
 		value := kv.AtValue(i)
 		for len(value) > 0 {
 			item := value

@@ -1,63 +1,63 @@
-//go:build ignore
-
 package websocket_test
 
 import (
-	"context"
-	"errors"
+	csrng "crypto/rand"
+	"crypto/sha1"
 	"io"
 	"log"
 	"net"
 	"time"
 
+	"github.com/soypat/lneto/http/httpraw"
 	"github.com/soypat/lneto/http/websocket"
 )
 
-func ExampleClient_echo() {
+// ExampleConn_OpenClient_echo has a client send a message to an echo server and wait for it to come back.
+func ExampleConn_OpenClient_echo() {
 	const (
+		host    = "localhost:8080"
 		message = "Hello!"
 	)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	client := websocket.NewClient("ws://localhost:8080", nil, nil)
-	err := client.DialViaHTTPClient(ctx, nil)
+	tcpConn, err := net.DialTimeout("tcp", host, time.Second)
 	if err != nil {
 		log.Fatal("while dialing:", err)
 	}
-	defer client.CloseWebsocket(&websocket.CloseError{
-		Status: websocket.StatusGoingAway,
-		Reason: []byte("bye bye"),
-	})
+	defer tcpConn.Close()
+	tcpConn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	var client websocket.Conn
+	err = client.Configure(make([]byte, 1024), make([]byte, 1024), websocket.Config{Entropy: csrng.Read})
+	if err != nil {
+		log.Fatal(err)
+	}
+	var hdr httpraw.HeaderV1
+	hdr.Reset(make([]byte, 0, 1024), 16) // Memory for the request and then the response.
+	hdr.SetRequestTarget("/echo")
+	hdr.Set("Host", host)
+	err = client.OpenClient(tcpConn, &hdr, sha1.New())
+	if err != nil {
+		log.Fatal("protocol switch:", err, hdr.String())
+	}
+	defer client.Close()
 	log.Printf("protocol switch success. prepare msg=%q", message)
-	go func() {
-		// This goroutine reads frames from network.
-		for {
-			err := client.HandleNextFrame()
-			if errors.Is(err, net.ErrClosed) {
-				log.Println("connection closed, ending loop")
-				return
-			}
-			if err != nil {
-				log.Println("read next frame failed:", err)
-				time.Sleep(500 * time.Millisecond)
-			}
-		}
-	}()
 
-	for {
-		// This goroutine gets messages that have been read
-		// from the client's buffer and prints them.
-		msg, _, err := client.BufferedMessageReader()
-		if err != nil {
-			if errors.Is(err, net.ErrClosed) {
-				log.Fatal("websocket closed")
-			}
-			log.Println("no next message err:", err)
-			time.Sleep(500 * time.Millisecond)
-			continue
-		}
+	err = client.WriteMessage(websocket.FrameText, []byte(message))
+	if err != nil {
+		log.Fatal("while writing:", err)
+	}
+	var buf [1024]byte
+	n, _, err := client.ReadMessage(buf[:])
+	if err != nil {
+		log.Fatal("while reading:", err)
+	}
+	log.Println("got message:", string(buf[:n]))
 
-		b, err := io.ReadAll(msg)
-		log.Println("got message:", string(b))
+	// Say goodbye and wait for the server to do so, dropping any message still on its way.
+	client.CloseWrite(websocket.StatusGoingAway, "bye bye")
+	for err == nil {
+		_, err = client.NextMessage()
+	}
+	if err != io.EOF {
+		log.Fatal("server did not close:", err)
 	}
 }
