@@ -13,7 +13,7 @@ import (
 
 // WebsocketConfig holds the optional settings of [Exchange.AcceptWebsocket], each off at its zero value.
 type WebsocketConfig struct {
-	// Subprotocol is the one to speak if the client offers it in its Sec-WebSocket-Protocol field, empty for none.
+	// Subprotocol is the one to speak if the client offers it in its Sec-WebSocket-Protocol field, empty for none. Case sensitive.
 	// Servers that speak several pick one per request.
 	Subprotocol string
 	// CheckOrigin returns true for the pages that may connect, by the request's Origin, i.e. "https://example.com", and Host fields.
@@ -32,7 +32,7 @@ type WebsocketConfig struct {
 //
 // On error the request was answered, if possible, conn is not open and the exchange is left to close the connection. Errors:
 //   - [lneto.ErrUnsupported] if the request is not for a websocket connection or the exchange's is no Transport.
-//   - [lneto.ErrInvalidField] if the request breaks the protocol.
+//   - [lneto.ErrInvalidField] if the request breaks the protocol or has a body.
 //   - [lneto.ErrConnRefused] if its origin is not allowed.
 //   - [lneto.ErrBufferFull] if there is no memory for the response, which takes some 100 bytes.
 //   - [lneto.ErrBadState] if the request was answered before or conn was open, in which case it is left so.
@@ -68,7 +68,7 @@ func (exch *Exchange) AcceptWebsocket(conn *websocket.Conn, sha1 hash.Hash, cfg 
 	}
 	exch.stageWebsocketAcceptV1(key, sha1)
 	exch.stageWebsocketUpgradeV1()
-	if cfg.Subprotocol != "" && exch.reqHdr.HasToken("Sec-WebSocket-Protocol", cfg.Subprotocol) {
+	if cfg.Subprotocol != "" && offersSubprotocol(&exch.reqHdr, cfg.Subprotocol) {
 		exch.StageHeader("Sec-WebSocket-Protocol", cfg.Subprotocol)
 	}
 	_, err = exch.WriteHeader(StatusSwitchingProtocols)
@@ -90,10 +90,12 @@ func (exch *Exchange) websocketKeyV1() (key []byte, err error) {
 	const sizeKey = 24 // 16 bytes in base64.
 	hdr := &exch.reqHdr
 	key = hdr.GetFold("Sec-WebSocket-Key")
+	bodyLength, _, lengthErr := hdr.ContentLength()
 	switch {
 	case !hdr.HasToken("Upgrade", "websocket"), !hdr.HasToken("Connection", "Upgrade"), b2s(hdr.GetFold("Sec-WebSocket-Version")) != websocketVersion:
 		return nil, lneto.ErrUnsupported
-	case exch.RequestMethod() != MethGet, hdr.Flags().HasAny(httpraw.FlagNoHTTP11), len(key) != sizeKey:
+	case exch.RequestMethod() != MethGet, hdr.Flags().HasAny(httpraw.FlagNoHTTP11), len(key) != sizeKey,
+		lengthErr != nil, bodyLength != 0, hdr.GetFold("Transfer-Encoding") != nil: // A body would be received as frames.
 		return nil, lneto.ErrInvalidField
 	}
 	return key, nil
@@ -119,6 +121,26 @@ func (exch *Exchange) stageWebsocketAcceptV1(key []byte, sha1 hash.Hash) {
 	line = httpraw.AppendWebsocketAccept(line, key, sha1)
 	line = append(line, '\r', '\n')
 	exch.respHeaderLen += uint16(len(line))
+}
+
+// offersSubprotocol is [httpraw.HeaderV1.HasToken] with case, which the client is to find as it sent it.
+func offersSubprotocol(hdr *httpraw.HeaderV1, subprotocol string) (offered bool) {
+	hdr.ForEach(func(key, value []byte) bool {
+		if !httpraw.EqualFoldASCII(b2s(key), "Sec-WebSocket-Protocol") {
+			return true
+		}
+		for len(value) > 0 && !offered {
+			item := value
+			if comma := bytes.IndexByte(value, ','); comma >= 0 {
+				item, value = value[:comma], value[comma+1:]
+			} else {
+				value = nil
+			}
+			offered = b2s(bytes.Trim(item, " \t")) == subprotocol
+		}
+		return !offered
+	})
+	return offered
 }
 
 func (cfg *WebsocketConfig) allowsOrigin(origin, host []byte) bool {

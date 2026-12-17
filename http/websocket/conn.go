@@ -310,8 +310,9 @@ func (c *Conn) fill() error {
 }
 
 // recv has app, op and done be the next data received, which may be empty, handling control frames meanwhile.
-// Called holding rmu with app read.
+// Called holding rmu with app read or to be dropped.
 func (c *Conn) recv() error {
+	c.app = nil // Views rbuf, overwritten below.
 	for {
 		c.mu.Lock()
 		n, app, op, done, err := c.h.Recv(c.rbuf[c.off:c.end])
@@ -344,6 +345,7 @@ func (c *Conn) recv() error {
 //   - [net.ErrClosed] after a Close frame was sent or received.
 //   - [StatusCode] once the peer broke the protocol.
 //   - The error of the Transport if a write to it failed, now or before, since it may have left part of a frame.
+//   - The error of [Config] Entropy, from then on too if part of p was sent.
 //   - [lneto.ErrBadState] if not open.
 func (c *Conn) WriteMessage(op FrameType, p []byte) error {
 	const fin = true
@@ -355,12 +357,15 @@ func (c *Conn) WriteMessage(op FrameType, p []byte) error {
 func (c *Conn) WriteFragment(op FrameType, p []byte, fin bool) error {
 	c.wmu.Lock()
 	defer c.unlockWrite()
-	for {
+	for sent := false; ; sent = true {
 		if err := c.flush(); err != nil {
 			return err
 		}
 		c.mu.Lock()
 		n, np, err := c.h.Seal(c.sbuf, p, op, fin)
+		if err != nil && sent && c.h.sendable() == nil {
+			c.werr = err // The next message would go on with this one.
+		}
 		c.mu.Unlock()
 		if err != nil {
 			return err

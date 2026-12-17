@@ -324,6 +324,30 @@ func TestConnReadInterrupted(t *testing.T) {
 	}
 }
 
+// Read after NextMessage timed out skipping a message returns only data of that message.
+// Returned the start of the ping received meanwhile, still masked.
+func TestConnSkipInterrupted(t *testing.T) {
+	tr := testTransport{in: part(FrameText, "hello").append(nil, RoleClient), inErr: os.ErrDeadlineExceeded}
+	c := newTestConn(t, MinBufferSize)
+	if err := c.OpenServer(&tr); err != nil {
+		t.Fatal(err)
+	}
+	var buf [8]byte
+	n, op, err := c.ReadMessage(buf[:1])
+	if string(buf[:n]) != "h" || op != FrameText || err != lneto.ErrShortBuffer {
+		t.Fatalf("got %q, %v, %v", buf[:n], op, err)
+	}
+	wire := frame(FrameContinuation, " world").append(ping("0123456789").append(nil, RoleClient), RoleClient)
+	tr.in = wire[:15] // Ping without its last byte.
+	if _, err = c.NextMessage(); err != os.ErrDeadlineExceeded {
+		t.Fatal("want deadline error, got", err)
+	}
+	tr.in = wire[15:]
+	if n, err = c.Read(buf[:]); string(buf[:n]) != " world" || err != nil {
+		t.Errorf("want rest of message, got %q, %v", buf[:n], err)
+	}
+}
+
 // TestConnReadPartly has messages be read in part only.
 func TestConnReadPartly(t *testing.T) {
 	var tr testTransport
@@ -412,6 +436,32 @@ func TestConnWrite(t *testing.T) {
 		} else if status != StatusGoingAway || string(reason) != "bye" {
 			t.Errorf("unexpected close status %d %q", status, reason)
 		}
+	}
+}
+
+// Writing fails for good once a message was sent in part for lack of a masking key.
+// The next message was sent as the rest of it, merging both.
+func TestConnWriteNoEntropy(t *testing.T) {
+	errEntropy := errors.New("no entropy")
+	c := newTestConn(t, 256) // Fits the request.
+	tr := testTransport{in: []byte(testResponse)}
+	if err := c.OpenClient(&tr, newTestRequest(512), sha1.New()); err != nil {
+		t.Fatal(err)
+	}
+	tr.out = nil
+	c.h.entropy = func(dst []byte) (int, error) {
+		if len(tr.out) > 0 {
+			return 0, errEntropy
+		}
+		return sampleEntropy(dst)
+	}
+	if err := c.WriteMessage(FrameText, make([]byte, 300)); err != errEntropy {
+		t.Fatal("want entropy error, got", err)
+	}
+	c.h.entropy = sampleEntropy
+	if err := c.WriteMessage(FrameText, []byte("next")); err != errEntropy {
+		sent, _ := describe(tr.out, RoleClient)
+		t.Errorf("want entropy error, got %v after sending %q", err, sent)
 	}
 }
 

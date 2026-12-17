@@ -130,7 +130,11 @@ func TestAcceptWebsocket(t *testing.T) {
 		{name: "subprotocol", request: with("Sec-WebSocket-Protocol: superchat, chat"), cfg: chat, wantStatus: "101", wantField: "Sec-WebSocket-Protocol:chat"},
 		{name: "subprotocol not offered", request: wsRequest, cfg: chat, wantStatus: "101"},
 		{name: "subprotocol not supported", request: with("Sec-WebSocket-Protocol: superchat"), cfg: chat, wantStatus: "101"},
+		// Answered chat, which the client did not offer: subprotocol names are case sensitive.
+		{name: "subprotocol of other case", request: with("Sec-WebSocket-Protocol: Chat"), cfg: chat, wantStatus: "101"},
+		{name: "subprotocol in later field", request: with("Sec-WebSocket-Protocol: Chat\r\nsec-websocket-protocol: a, chat"), cfg: chat, wantStatus: "101", wantField: "Sec-WebSocket-Protocol:chat"},
 		{name: "subprotocol empty", request: with("Sec-WebSocket-Protocol: superchat,,chat"), wantStatus: "101"},
+		{name: "empty body", request: with("Content-Length: 0"), wantStatus: "101"},
 		{name: "extension ignored", request: with("Sec-WebSocket-Extensions: permessage-deflate"), wantStatus: "101"},
 
 		{name: "other origin", request: with("Origin: http://evil.com"), wantStatus: "403", wantErr: lneto.ErrConnRefused},
@@ -154,6 +158,10 @@ func TestAcceptWebsocket(t *testing.T) {
 		{name: "no key", request: replace("Sec-WebSocket-Key: "+wsKey+"\r\n", ""), wantStatus: "400", wantErr: lneto.ErrInvalidField},
 		{name: "short key", request: replace(wsKey, wsKey[4:]), wantStatus: "400", wantErr: lneto.ErrInvalidField},
 		{name: "data before response", request: wsRequest + "a", wantStatus: "400", wantErr: lneto.ErrInvalidField},
+		// A body yet to arrive is refused as one that did. Were accepted, with the body then received as frames.
+		{name: "body to follow", request: with("Content-Length: 7"), wantStatus: "400", wantErr: lneto.ErrInvalidField},
+		{name: "chunked body to follow", request: with("Transfer-Encoding: chunked"), wantStatus: "400", wantErr: lneto.ErrInvalidField},
+		{name: "malformed length", request: with("Content-Length: x"), wantStatus: "400", wantErr: lneto.ErrInvalidField},
 	} {
 		conn := newWSConn(test.request)
 		ws := newWebsocket(t)
@@ -257,7 +265,7 @@ func TestAcceptWebsocketAllocs(t *testing.T) {
 	ws := newWebsocket(t)
 	var mux MuxSlice
 	var err error
-	mux.Handle("/", func(exch *Exchange) { err = exch.AcceptWebsocket(ws, hash, WebsocketConfig{}) })
+	mux.Handle("/", func(exch *Exchange) { err = exch.AcceptWebsocket(ws, hash, WebsocketConfig{Subprotocol: "chat"}) })
 	for _, test := range []struct {
 		size    int
 		wantErr error
