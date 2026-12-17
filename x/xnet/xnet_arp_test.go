@@ -3,7 +3,9 @@ package xnet
 import (
 	"bytes"
 	"net/netip"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/soypat/lneto/ethernet"
 	"github.com/soypat/lneto/ipv4"
@@ -49,4 +51,35 @@ func TestARPLocal(t *testing.T) {
 	} else if !bytes.Equal(hwaddr[:], hw2[:]) {
 		t.Errorf("expected hardware address %x, got %x", hw2, hwaddr)
 	}
+}
+
+// DoResolveHardwareAddress6 drops its ARP query while the stack keeps
+// egressing; run with -race.
+func TestResolveHardwareAddressConcurrentEgress(t *testing.T) {
+	s := newTestStack(t, "arp1", 1, ethernet.MaxMTU, 0, 0)
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		buf := make([]byte, ethernet.MaxMTU+ethernet.MaxOverheadSize)
+		for {
+			select {
+			case <-done:
+				return
+			default:
+				s.EgressEthernet(buf)
+			}
+		}
+	}()
+	blocking := s.StackBlocking(backoffYield)
+	for i := range 20 {
+		addr := netip.AddrFrom4([4]byte{10, 0, 1, byte(i + 1)})
+		_, err := blocking.DoResolveHardwareAddress6(addr, time.Millisecond)
+		if err == nil {
+			t.Fatalf("resolved %v with no peer", addr)
+		}
+	}
+	close(done)
+	wg.Wait()
 }
