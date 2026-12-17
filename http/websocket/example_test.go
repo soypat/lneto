@@ -1,4 +1,6 @@
-package peasocket_test
+//go:build ignore
+
+package websocket_test
 
 import (
 	"context"
@@ -8,7 +10,7 @@ import (
 	"net"
 	"time"
 
-	"github.com/soypat/peasocket"
+	"github.com/soypat/lneto/http/websocket"
 )
 
 func ExampleClient_echo() {
@@ -17,13 +19,13 @@ func ExampleClient_echo() {
 	)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	client := peasocket.NewClient("ws://localhost:8080", nil, nil)
+	client := websocket.NewClient("ws://localhost:8080", nil, nil)
 	err := client.DialViaHTTPClient(ctx, nil)
 	if err != nil {
 		log.Fatal("while dialing:", err)
 	}
-	defer client.CloseWebsocket(&peasocket.CloseError{
-		Status: peasocket.StatusGoingAway,
+	defer client.CloseWebsocket(&websocket.CloseError{
+		Status: websocket.StatusGoingAway,
 		Reason: []byte("bye bye"),
 	})
 	log.Printf("protocol switch success. prepare msg=%q", message)

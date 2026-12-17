@@ -1,15 +1,17 @@
-package peasocket
+package websocket
 
 import (
 	"bytes"
-	"io"
 	"math"
+	"slices"
 	"testing"
+
+	"github.com/soypat/lneto"
 )
 
 // The go generate command below adds the fuzz corpus in the cache to git VCS.
 //
-//go:generate mv $(go env GOCACHE)/fuzz/github.com/soypat/peasocket/. testdata/fuzz/
+//go:generate mv $(go env GOCACHE)/fuzz/github.com/soypat/lneto/http/websocket/. testdata/fuzz/
 func FuzzHeaderPut(f *testing.F) {
 	testCases := []struct {
 		payloadLen uint64
@@ -24,16 +26,15 @@ func FuzzHeaderPut(f *testing.F) {
 		f.Add(tc.payloadLen, tc.maskKey)
 	}
 	f.Fuzz(func(t *testing.T, payloadLen uint64, mask uint32) {
-		if payloadLen == 0 {
-			return
-		}
-		h := newHeader(FrameBinary, payloadLen, mask, false)
+		h := Header{Type: FrameBinary, PayloadLength: payloadLen, Masked: mask != 0, MaskKey: mask}
 		var buf [MaxHeaderSize]byte
 		n, err := h.Put(buf[:])
-		if err != nil {
+		if payloadLen > math.MaxInt64 && err == lneto.ErrInvalidLengthField {
+			return
+		} else if err != nil {
 			panic(err)
 		}
-		hgot, n2, err := DecodeHeader(bytes.NewReader(buf[:n]))
+		hgot, n2, err := ParseHeader(buf[:n])
 		if err != nil {
 			panic(err)
 		}
@@ -45,7 +46,8 @@ func FuzzHeaderPut(f *testing.F) {
 		}
 	})
 }
-func FuzzMaskedReader(f *testing.F) {
+
+func FuzzMask(f *testing.F) {
 	testCases := []struct {
 		data    []byte
 		maskKey uint32
@@ -60,33 +62,23 @@ func FuzzMaskedReader(f *testing.F) {
 		if len(data) == 0 {
 			return
 		}
-		mr := maskedReader{
-			R:       bytes.NewBuffer(data),
-			MaskKey: maskKey,
-		}
 		expect := append([]byte{}, data...)
 		expectKey := mask(maskKey, expect)
-		got1 := make([]byte, len(data)/2+1)
+		got := append([]byte{}, data...)
+		got1, got2 := got[:len(data)/2+1], got[len(data)/2+1:]
 		expect1 := expect[:len(got1)]
-		n, err := mr.Read(got1)
-		if err != nil || n != len(got1) {
-			t.Fatal(err, n, len(got1))
-		}
+		gotKey := maskWS(maskKey, got1)
 		if !bytes.Equal(expect1, got1) {
 			t.Errorf("expected %q, got %q", expect1, got1)
 		}
 		// Proceed with next mask op
-		got2 := make([]byte, len(expect)-len(got1))
 		expect2 := expect[len(got1):]
-		n, err = mr.Read(got2)
-		if err != nil || n != len(got2) {
-			t.Fatal(err, n, len(got2))
-		}
+		gotKey = maskWS(gotKey, got2)
 		if !bytes.Equal(expect2, got2) {
 			t.Errorf("second mask op expected %q, got %q", expect2, got2)
 		}
-		if expectKey != mr.MaskKey {
-			t.Errorf("bad mask key, expect %v, got %v", expectKey, mr.MaskKey)
+		if expectKey != gotKey {
+			t.Errorf("bad mask key, expect %v, got %v", expectKey, gotKey)
 		}
 	})
 }
@@ -103,53 +95,63 @@ func FuzzLoopbackMessage(f *testing.F) {
 		f.Add(tc.data, tc.maskKey)
 	}
 	f.Fuzz(func(t *testing.T, dataCanon []byte, maskKey uint32) {
-		if len(dataCanon) == 0 {
-			return
-		}
-		trp := &transport{}
-		loopBuf := &trp.buf
-		datacp := append([]byte{}, dataCanon...)
-		tx := &TxBuffered{
-			trp: trp,
-		}
-		rx := Rx{
-			trp: trp,
-		}
-		written, err := tx.WriteMessage(maskKey, datacp)
+		cl, sv, entropy := testPair(t)
+		entropy.calls = maskKey
+		buf := make([]byte, len(dataCanon)+MaxHeaderSize)
+		written, np, err := cl.Seal(buf, dataCanon, FrameBinary, true)
 		if err != nil {
 			t.Fatal(err)
+		} else if np != len(dataCanon) {
+			t.Error("expected message sealed whole", np, len(dataCanon))
 		}
-		actualWritten := loopBuf.Len()
-		if written != actualWritten {
-			t.Error("written bytes not match result of WriteMessage", written, loopBuf.Len())
-		}
-		callbackCalled := false
-		rx.RxCallbacks.OnMessage = func(rx *Rx, r io.Reader) error {
-			callbackCalled = true
-			b, err := io.ReadAll(r)
-			if err != nil {
-				t.Fatal(err)
-			}
-			pl := rx.LastReceivedHeader.PayloadLength
-			if uint64(len(b)) != pl {
-				t.Error("expected payload length not match read", len(b), pl)
-			}
-			if !bytes.Equal(b, dataCanon) {
-				dataMasked := append([]byte{}, dataCanon...)
-				maskWS(maskKey, dataMasked)
-				t.Errorf("data loopback failed for %v\ngot:\n\t%q\nexpect:\n\t%q\nexpect masked:\n\t%q", rx.LastReceivedHeader.String(), b, dataCanon, dataMasked)
-			}
-			return nil
-		}
-		n, err := rx.ReadNextFrame()
+		n, b, typ, done, err := sv.Recv(buf[:written])
 		if err != nil {
 			t.Error(err)
 		}
-		if !callbackCalled {
-			t.Error("callback not called")
+		if !bytes.Equal(b, dataCanon) {
+			t.Errorf("data loopback failed\ngot:\n\t%q\nexpect:\n\t%q", b, dataCanon)
+		}
+		if typ != FrameBinary || !done {
+			t.Error("message not received", typ, done)
 		}
 		if n != written {
-			t.Error("read bytes not match bytes written over loopback", n, actualWritten)
+			t.Error("read bytes not match bytes written over loopback", n, written)
+		}
+	})
+}
+
+// FuzzHandlerRecv has what is received not depend on how it arrives, whatever it is.
+func FuzzHandlerRecv(f *testing.F) {
+	for _, frames := range [][]testFrame{
+		{text("hello"), ping("a"), closing(StatusNormalClosure, "bye")},
+		{part(FrameText, "a"), ping(""), pong("\x00\x00\x00\x01"), part(FrameContinuation, ""), frame(FrameContinuation, "b")},
+		{frame(FrameBinary, string(make([]byte, 300))), frame(FrameClose, "")},
+		{raw("\x82\xff\x7f\xff\xff\xff\xff\xff\xff\xff\x00\x00\x00\x00a")},
+	} {
+		for _, role := range []Role{RoleClient, RoleServer} {
+			var wire []byte
+			for _, frame := range frames {
+				wire = frame.append(wire, role.peer())
+			}
+			f.Add(wire, role == RoleClient)
+		}
+	}
+	f.Fuzz(func(t *testing.T, wire []byte, isClient bool) {
+		h, sv, _ := testPair(t)
+		role := RoleClient
+		if !isClient {
+			h, role = sv, RoleServer
+		}
+		want, err := allAtOnce.record(h, role, wire)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := arrival{window: MinBufferSize, step: 1}.record(h, role, wire)
+		if err != nil {
+			t.Fatal(err)
+		} else if got.err != want.err || got.status != want.status || got.reason != want.reason ||
+			!slices.Equal(got.msgs, want.msgs) || !slices.Equal(got.sent, want.sent) {
+			t.Errorf("at once:\n\t%+v\none byte at a time:\n\t%+v", want, got)
 		}
 	})
 }

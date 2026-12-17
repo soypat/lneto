@@ -1,14 +1,9 @@
-package peasocket
+package websocket
 
 import (
-	"bytes"
-	"context"
 	"encoding/binary"
-	"io"
 	"math/bits"
-	"strings"
 	"testing"
-	"time"
 	"unsafe"
 )
 
@@ -46,93 +41,6 @@ func TestMask(t *testing.T) {
 		got = append(split1, split2...)
 		if string(got) != tc.expect {
 			t.Errorf("2STEP %v: key=%#X\n\tmessage:  %q\n\texpected: %q\n\tgot:      %q", tc.desc, tc.maskKey, tc.msg, tc.expect, got)
-		}
-	}
-}
-
-func TestFragment(t *testing.T) {
-	loopback := bytes.NewBuffer(nil)
-	tx := TxBuffered{}
-	rx := Rx{}
-	tx.SetTxTransport(&closer{Writer: loopback})
-	rx.SetRxTransport(io.NopCloser(loopback))
-	// e := defaultEntropy()
-	const message = "hello world!"
-	buffer := make([]byte, 24)
-	rd := strings.NewReader(message)
-	n, err := tx.WriteFragmentedMessage(0, rd, buffer)
-	wireLen := loopback.Len()
-	t.Log(loopback.String())
-	if err != nil {
-		t.Fatal(err)
-	} else if n != wireLen {
-		t.Error("returned bytes written of WriteFragmentedMessage not match written to loopback", n, wireLen)
-	}
-	done := false
-	var buf bytes.Buffer
-	rx.RxCallbacks.OnMessage = func(rx *Rx, message io.Reader) error {
-		done = rx.LastReceivedHeader.Fin()
-		buf.ReadFrom(message)
-		return nil
-	}
-	i := 0
-	for !done {
-		i++
-		n, err = rx.ReadNextFrame()
-		if err != nil || n != wireLen {
-			t.Error("error reading frame", n, wireLen, err)
-		}
-		if i > 8 {
-			t.Error("too many cycles, fin bit may have been incorrectly set")
-			break
-		}
-	}
-	got := buf.String()
-	if got != message {
-		t.Errorf("message garbled/incorrect after transferring with fragmentation\n\tgot:%q\n\twant:%q", got, message)
-	}
-}
-
-func TestServerClientPingPong(t *testing.T) {
-	const waitTimes = 1e7 * time.Millisecond
-	svRxloopback := &transport{}
-	svTxloopback := &transport{}
-	sv := NewServer(make([]byte, 1024))
-	cl := NewClient("abc", make([]byte, 1024), nil)
-	sv.rx.trp = svRxloopback
-	sv.tx.trp = svTxloopback
-	sv.state.OnConnect()
-	cl.rx.trp = svTxloopback
-	cl.tx.trp = svRxloopback
-	cl.state.OnConnect()
-	mainCtx := context.Background()
-	svPingMessage := []byte("hello, buenos dias")
-	for i := 0; i < 5; i++ {
-		doneSv := false
-		go func() {
-			ctx, cancel := context.WithTimeout(mainCtx, waitTimes)
-			defer cancel()
-			err := sv.Ping(ctx, svPingMessage)
-			if err != nil {
-				panic(err)
-			}
-			doneSv = true
-		}()
-		time.Sleep(50 * time.Millisecond)
-		err := cl.HandleNextFrame()
-		if err != nil {
-			t.Fatal(err)
-		}
-		err = sv.HandleNextFrame()
-		if err != nil {
-			t.Error("reading next frame", err)
-		}
-		time.Sleep(50 * time.Millisecond)
-		if sv.state.PendingAction() {
-			t.Error("server pending action")
-		}
-		if !doneSv {
-			t.Fatalf("server did not get response rx=%q tx=%q", svRxloopback.buf.String(), svTxloopback.buf.String())
 		}
 	}
 }
@@ -259,38 +167,4 @@ func mask(key uint32, b []byte) uint32 {
 	// Convert key back to big endian.
 	key = binary.BigEndian.Uint32((*[4]byte)(unsafe.Pointer(&key))[:])
 	return key
-}
-
-type closer struct {
-	io.Writer
-	closed bool
-}
-
-func (c *closer) Close() error {
-	c.closed = true
-	return nil
-}
-
-type transport struct {
-	buf    bytes.Buffer
-	closed bool
-}
-
-func (c *transport) Close() error {
-	c.closed = true
-	return nil
-}
-
-func (c *transport) Read(b []byte) (int, error) {
-	if c.closed {
-		return 0, io.EOF
-	}
-	return c.buf.Read(b)
-}
-
-func (c *transport) Write(b []byte) (int, error) {
-	if c.closed {
-		return 0, io.EOF
-	}
-	return c.buf.Write(b)
 }

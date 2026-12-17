@@ -1,4 +1,6 @@
-package peasocket
+//go:build ignore
+
+package websocket
 
 import (
 	"bufio"
@@ -158,7 +160,7 @@ func (c *Client) IsConnected() bool { return c.state.IsConnected() }
 // It only returns an error while the connection is closed.
 // One can test if the server gracefully closed the connection with
 //
-//	errors.As(err, &peasocket.CloseErr{})
+//	errors.As(err, &websocket.CloseErr{})
 //
 // Err is safe for concurrent use.
 func (c *Client) Err() error {
@@ -304,7 +306,7 @@ func (c *Client) CloseConn(err error) error {
 		r.Close()
 		return nil
 	}
-	return errors.New("transport(s) nil, will not attempt to close. this may be a bug in peasocket")
+	return errors.New("transport(s) nil, will not attempt to close. this may be a bug in websocket")
 }
 
 // CloseWebsocket sends a close control frame over the websocket connection. Does

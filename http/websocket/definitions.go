@@ -1,18 +1,7 @@
-package peasocket
+// package websocket implements the websocket protocol, RFC 6455.
+package websocket
 
-// CloseError implements the error interface. It represents the websocket
-// Close Frame metadata that elaborates the reason for closure and a status code.
-type CloseError struct {
-	Status StatusCode
-	Reason []byte
-}
-
-// Error implements the error interface for CloseError. Example of output:
-//
-//	"going away: a user defined reason"
-func (c *CloseError) Error() string {
-	return c.Status.String() + ": " + string(c.Reason)
-}
+//go:generate stringer -type=Role,FrameType,StatusCode -linecomment -output stringers.go .
 
 const (
 	// MaxControlPayload is the maximum length of a control frame payload as per [section 5.5].
@@ -22,48 +11,51 @@ const (
 	maxCloseReason    = MaxControlPayload - 2 // minus 2 to include 16 bit status code.
 	maxOpcode         = 0b1111
 	MaxHeaderSize     = 14
+	// MinBufferSize is the least memory to receive in and to send from: that of the largest control frame.
+	MinBufferSize = 2 + sizeMaskKey + MaxControlPayload
+
+	sizeMaskKey = 4
 )
 
+// Role is the side of the connection an endpoint is on, which decides who masks frames: clients do, servers do not.
+type Role uint8
+
 const (
-	httpProto      = "HTTP/1.1"
-	httpProtoMinor = 1
-	httpProtoMajor = 1
+	roleUndefined Role = iota // undefined
+	RoleClient                // client
+	RoleServer                // server
 )
 
 // [Non-control frames].
 //
 // [Non-control frames]: https://tools.ietf.org/html/rfc6455#section-11.8.
 const (
-	FrameContinuation FrameType = iota
-	FrameText
-	FrameBinary
+	FrameContinuation FrameType = iota // continuation
+	FrameText                          // text
+	FrameBinary                        // binary
 	// 3 - 7 are reserved for further non-control frames.
-	_
-	_
-	_
-	_
-	_
-	_numNCFrames
 )
 
 // [Control frames].
 //
 // [Control frames]: https://tools.ietf.org/html/rfc6455#section-11.8
 const (
-	FrameClose FrameType = iota + _numNCFrames
+	FrameClose FrameType = iota + 8 // connection close
 	// A Ping control frame may serve either as a keepalive or as a means to verify that
 	// the remote endpoint is still responsive.
 	// An endpoint MAY send a Ping frame any time after the connection is
 	// established and before the connection is closed.
-	FramePing
+	FramePing // ping
 	// A Pong control frame sent in response to a Ping frame must have identical
 	// "Application data" as found in the message body of the Ping frame
 	// being replied to.
-	FramePong
-	// 11-16 are reserved for further control frames.
+	FramePong // pong
+	// 11 - 15 are reserved for further control frames.
 )
 
 // StatusCode represents a [WebSocket status code].
+//
+// It is also the error of a connection ended because the peer broke the protocol: the status the peer was told.
 //
 // [WebSocket status code]: https://tools.ietf.org/html/rfc6455#section-7.4
 type StatusCode uint16
@@ -76,103 +68,46 @@ type StatusCode uint16
 //
 // [status codes defined by the protocol]: https://www.iana.org/assignments/websocket/websocket.xhtml#close-code-number
 const (
-	StatusNormalClosure   StatusCode = 1000
-	StatusGoingAway       StatusCode = 1001
-	StatusProtocolError   StatusCode = 1002
-	StatusUnsupportedData StatusCode = 1003
-	statusReserved        StatusCode = 1004 // 1004 is reserved and so unexported.
+	StatusNormalClosure   StatusCode = 1000 // normal closure
+	StatusGoingAway       StatusCode = 1001 // going away
+	StatusProtocolError   StatusCode = 1002 // protocol error
+	StatusUnsupportedData StatusCode = 1003 // unsupported data
+	// 1004 is reserved and so unexported.
+	statusReserved StatusCode = 1004 // reserved
 
 	// StatusNoStatusRcvd cannot be sent in a close message.
 	// It is reserved for when a close message is received without
 	// a status code.
-	StatusNoStatusRcvd StatusCode = 1005
+	StatusNoStatusRcvd StatusCode = 1005 // no status received
 
-	// StatusAbnormalClosure is exported for use only with Wasm.
-	// In non Wasm Go, the returned error will indicate whether the
-	// connection was closed abnormally.
-	StatusAbnormalClosure StatusCode = 1006
+	// StatusAbnormalClosure cannot be sent in a close message.
+	// It is reserved for connections that end without one.
+	StatusAbnormalClosure StatusCode = 1006 // abnormal closure
 
-	StatusInvalidFramePayloadData StatusCode = 1007
-	StatusPolicyViolation         StatusCode = 1008
-	StatusMessageTooBig           StatusCode = 1009
-	StatusMandatoryExtension      StatusCode = 1010
-	StatusInternalError           StatusCode = 1011
-	StatusServiceRestart          StatusCode = 1012
-	StatusTryAgainLater           StatusCode = 1013
-	StatusBadGateway              StatusCode = 1014
+	StatusInvalidFramePayloadData StatusCode = 1007 // invalid frame payload data
+	StatusPolicyViolation         StatusCode = 1008 // policy violation
+	StatusMessageTooBig           StatusCode = 1009 // message too big
+	StatusMandatoryExtension      StatusCode = 1010 // mandatory extension
+	StatusInternalError           StatusCode = 1011 // internal error
+	StatusServiceRestart          StatusCode = 1012 // service restart
+	StatusTryAgainLater           StatusCode = 1013 // try again later :)
+	StatusBadGateway              StatusCode = 1014 // bad gateway
 
-	// StatusTLSHandshake is only exported for use with Wasm.
-	// In non Wasm Go, the returned error will indicate whether there was
-	// a TLS handshake failure.
-	StatusTLSHandshake StatusCode = 1015
+	// StatusTLSHandshake cannot be sent in a close message.
+	// It is reserved for a TLS handshake failure.
+	StatusTLSHandshake StatusCode = 1015 // TLS handshake
 )
 
-// String returns the lower-cased human readable representation of the websocket closure status code.
-func (sc StatusCode) String() (s string) {
-	switch sc {
-	case StatusNormalClosure:
-		s = "normal closure"
-	case StatusGoingAway:
-		s = "going away"
-	case StatusProtocolError:
-		s = "protocol error"
-	case StatusUnsupportedData:
-		s = "unsupported data"
-	case statusReserved:
-		s = "reserved"
-	case StatusNoStatusRcvd:
-		s = "no status received"
-	case StatusAbnormalClosure:
-		s = "abnormal closure"
-	case StatusInvalidFramePayloadData:
-		s = "invalid frame payload data"
-	case StatusPolicyViolation:
-		s = "policy violation"
-	case StatusMessageTooBig:
-		s = "message too big"
-	case StatusMandatoryExtension:
-		s = "mandatory extension"
-	case StatusInternalError:
-		s = "internal error"
-	case StatusServiceRestart:
-		s = "service restart"
-	case StatusTryAgainLater:
-		s = "try again later :)"
-	case StatusBadGateway:
-		s = "bad gateway"
-	case StatusTLSHandshake:
-		s = "TLS handshake"
-	default:
-		s = "unknown websocket status code"
-	}
-	return s
-}
+// Error implements the error interface.
+func (sc StatusCode) Error() string { return sc.String() }
 
-// String returns the lower-case human readable representation of the websocket op code.
-func (ft FrameType) String() (s string) {
-	switch ft {
-	case FrameContinuation:
-		s = "continuation"
-	case FrameText:
-		s = "text"
-	case FrameBinary:
-		s = "binary"
-	case FrameClose:
-		s = "connection close"
-	case FramePing:
-		s = "ping"
-	case FramePong:
-		s = "pong"
-	default:
-		if ft >= 16 {
-			s = "invalid frame opcode value"
-		} else if ft >= 7 {
-			s = "reserved ctl"
-		} else {
-			s = "reserved non-ctl"
-		}
+// isSendable returns true for the codes a close message may carry, which are also the only ones to accept from the peer.
+func (sc StatusCode) isSendable() bool {
+	switch sc {
+	case statusReserved, StatusNoStatusRcvd, StatusAbnormalClosure:
+		return false
 	}
-	return s
+	return sc >= StatusNormalClosure && sc < StatusTLSHandshake || sc >= 3000 && sc <= 4999
 }
 
 // IsUTF8 returns true if the frame type is a websocket text frame.

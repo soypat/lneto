@@ -1,6 +1,6 @@
-//go:build !tinygo
+//go:build ignore && !tinygo
 
-package peasocket
+package websocket
 
 import (
 	"bufio"
@@ -207,7 +207,7 @@ func (sv *Server) Ping(ctx context.Context, message []byte) error {
 // It only returns an error while the connection is closed.
 // One can test if the client gracefully closed the connection with
 //
-//	errors.As(err, &peasocket.CloseErr{}) // true on graceful websocket closure
+//	errors.As(err, &websocket.CloseErr{}) // true on graceful websocket closure
 //
 // Err is safe for concurrent use.
 func (sv *Server) Err() error {
@@ -231,7 +231,7 @@ func (sv *Server) CloseConn(err error) error {
 		r.Close()
 		return nil
 	}
-	return errors.New("transport(s) nil, will not attempt to close. this may be a bug in peasocket")
+	return errors.New("transport(s) nil, will not attempt to close. this may be a bug in websocket")
 }
 
 // IsConnected returns true if the underlying transport of the websocket is ready to send/receive messages.
@@ -300,7 +300,7 @@ func checkSameOrigin(r *http.Request) bool {
 // helper that is why the name is the way it is. Calling this function with enable
 // set to true without a enable=false call in between will cause duplicated log output.
 //
-// Deprecated: ENABLE_DEBUG_LOG is deprecated. Will not stay in package peasocket.
+// Deprecated: ENABLE_DEBUG_LOG is deprecated. Will not stay in package websocket.
 func (sv *Server) ENABLE_DEBUG_LOG(enable bool) {
 	sv.state.mu.Lock()
 	defer sv.state.mu.Unlock()
