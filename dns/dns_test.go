@@ -345,6 +345,25 @@ func TestDecodeMessageSkipTruncated(t *testing.T) {
 	}
 }
 
+// CNAME data that is not a name is refused (RFC 1035 §3.3.1).
+// Was kept raw: its pointer, re-encoded, pointed into another message. lfuzzo found.
+func TestResourceDecodeBadCNAME(t *testing.T) {
+	// ID 0x3030 puts a label of 48 octets at offset 1.
+	hdr := []byte{0x30, 0x30, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0}
+	for _, data := range []string{
+		"\xc0\x01", // Pointer to a label past the end.
+		"\xc0\xff", // Pointer past the end.
+		"\x05a",    // Label past the end.
+	} {
+		msg := append(hdr[:len(hdr):len(hdr)], 0, 0, byte(TypeCNAME), 0, 1, 0, 0, 0, 0, 0, byte(len(data)))
+		msg = append(msg, data...)
+		var r Resource
+		if _, err := r.Decode(msg, SizeHeader); err == nil {
+			t.Errorf("data %q: decoded as % x", data, r.RawData())
+		}
+	}
+}
+
 // testResponseFlags are QR=1 (response), RD=1, RA=1.
 const testResponseFlags = HeaderFlags(1<<15 | 1<<8 | 1<<7)
 

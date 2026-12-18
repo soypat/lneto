@@ -352,6 +352,54 @@ func TestExchangeTest_listenDropsSynData(t *testing.T) {
 	test.RunB(t) // Only B, the passive opener: the SYN text models a mutated segment, not A's own send.
 }
 
+// Text and FIN following the peer's FIN are dropped (RFC 9293 §3.10.7.4).
+// Previously RCV.NXT advanced past them, so they were acknowledged and text was read after EOF. lfuzzo found.
+func TestExchangeTest_dropsTextAfterFIN(t *testing.T) {
+	const issA, issB, windowA, windowB = 100, 300, 1000, 1000
+	test := tcp.ExchangeTest{
+		ISSA:       issA,
+		ISSB:       issB,
+		WindowA:    windowA,
+		WindowB:    windowB,
+		InitStateA: tcp.StateEstablished,
+		InitStateB: tcp.StateEstablished,
+		Steps: []tcp.SegmentStep{
+			0: { // A sends its FIN.
+				Seg:      tcp.Segment{SEQ: issA, ACK: issB, Flags: FINACK, WND: windowA},
+				Action:   tcp.StepASends,
+				BState:   tcp.StateCloseWait,
+				BPending: &tcp.Segment{SEQ: issB, ACK: issA + 1, Flags: tcp.FlagACK, WND: windowB},
+			},
+			1: { // A sends text after it.
+				Seg:      tcp.Segment{SEQ: issA + 1, ACK: issB, Flags: PSHACK, WND: windowA, DATALEN: 10},
+				Action:   tcp.StepASends,
+				BState:   tcp.StateCloseWait,
+				BPending: &tcp.Segment{SEQ: issB, ACK: issA + 1, Flags: tcp.FlagACK, WND: windowB},
+				WantErr:  lneto.ErrPacketDrop,
+			},
+			2: { // A sends another FIN after it.
+				Seg:      tcp.Segment{SEQ: issA + 1, ACK: issB, Flags: FINACK, WND: windowA},
+				Action:   tcp.StepASends,
+				BState:   tcp.StateCloseWait,
+				BPending: &tcp.Segment{SEQ: issB, ACK: issA + 1, Flags: tcp.FlagACK, WND: windowB},
+				WantErr:  lneto.ErrPacketDrop,
+			},
+			3: { // B acknowledges only the first FIN, with its own.
+				Seg:    tcp.Segment{SEQ: issB, ACK: issA + 1, Flags: FINACK, WND: windowB},
+				Action: tcp.StepBSends,
+				BState: tcp.StateLastAck,
+			},
+			4: {
+				Seg:     tcp.Segment{SEQ: issA + 1, ACK: issB, Flags: PSHACK, WND: windowA, DATALEN: 10},
+				Action:  tcp.StepASends,
+				BState:  tcp.StateLastAck,
+				WantErr: lneto.ErrPacketDrop,
+			},
+		},
+	}
+	test.RunB(t) // Only B: A does not conform.
+}
+
 // Out-of-window segments past the challenge ACK limit are dropped silently, never aborting (RFC 5961 §7).
 // Previously the 10th aborted ESTABLISHED without RST, leaving the peer retransmitting forever. lfuzzo found.
 func TestExchangeTest_challengeAckFloodNoAbort(t *testing.T) {

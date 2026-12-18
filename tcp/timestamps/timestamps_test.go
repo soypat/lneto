@@ -311,6 +311,31 @@ func TestWithSACK(t *testing.T) {
 	}
 }
 
+// The option is left out of segments whose buffer does not fit it.
+// Panicked writing it past the buffer.
+func TestShortBuffer(t *testing.T) {
+	for size := 20; size <= 60; size++ {
+		var now int64
+		buf := make([]byte, size)
+		syn := newHandler(t)
+		syn.SetPolicy(newPolicy(t, &now, true, nil))
+		if err := syn.OpenActive(1, 2, 300); err != nil {
+			t.Fatal(err)
+		} else if n, err := syn.Send(buf); err != nil || n == 0 || n > size {
+			t.Errorf("SYN in buffer of %d: %d, %v", size, n, err)
+		}
+		client, server := newHandler(t), newHandler(t)
+		client.SetPolicy(newPolicy(t, &now, true, nil))
+		server.SetPolicy(newPolicy(t, &now, true, nil))
+		establish(t, client, server)
+		if err := server.Recv(sendData(t, client, []byte("DATA"))); err != nil {
+			t.Fatal(err)
+		} else if n, err := server.Send(buf); err != nil || n == 0 || n > size {
+			t.Errorf("ACK in buffer of %d: %d, %v", size, n, err)
+		}
+	}
+}
+
 func TestLessThanWraps(t *testing.T) {
 	if !lessThan(0xffff_fff0, 0x10) || lessThan(0x10, 0xffff_fff0) || lessThan(5, 5) {
 		t.Fatal("timestamp comparison does not wrap modulo 2^32")

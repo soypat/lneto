@@ -12,6 +12,26 @@ import (
 	"github.com/soypat/lneto/internal"
 )
 
+// Writes after Close are refused also while datagrams written before are yet to be sent.
+// They were queued and sent, so a writer could hold the connection open. lfuzzo found.
+func TestConn_WriteAfterCloseUnsent(t *testing.T) {
+	conn := newTestConn(t)
+	if _, err := conn.Write([]byte("before")); err != nil {
+		t.Fatal(err)
+	}
+	conn.Close()
+	if _, err := conn.Write([]byte("after")); err != net.ErrClosed {
+		t.Errorf("Write got %v", err)
+	}
+	if err := conn.WriteTo([]byte("after"), conn.LocalPort(), conn.RemoteAddrPort()); err != net.ErrClosed {
+		t.Errorf("WriteTo got %v", err)
+	}
+	var buf [64]byte
+	if n, err := conn.Encapsulate(buf[:], -1, 0); err != nil || string(buf[sizeHeader:max(n, sizeHeader)]) != "before" {
+		t.Errorf("want datagram written before Close sent, got %d, %v", n, err)
+	}
+}
+
 // makeUDPFrame builds a minimal UDP frame with the given ports and payload.
 func makeUDPFrame(src, dst uint16, payload []byte) []byte {
 	buf := make([]byte, 8+len(payload))

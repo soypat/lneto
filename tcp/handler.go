@@ -428,9 +428,10 @@ func (h *Handler) deliverReassembled() {
 	if h.reasm.buffered() == 0 {
 		return
 	}
-	if h.shutdownRx {
+	if h.shutdownRx || !h.scb.State().RxDataOpen() {
 		// Discard mode skips the gap-filling write, so staged bytes can no
 		// longer be committed coherently; drop them (the peer retransmits).
+		// Likewise nothing follows the peer's FIN.
 		h.reasm.clear()
 		return
 	}
@@ -561,7 +562,7 @@ func (h *Handler) Send(b []byte) (int, error) {
 			}
 			segment, ok = h.scb.PendingSegment(maxPayload)
 		}
-		if !ok && buffered > 0 && txLimit > 0 && h.policyEnabled() {
+		if !ok && buffered > 0 && txLimit > 0 && maxPayload > 0 && h.policyEnabled() {
 			// Probe a closed peer window. The probe octet is resent only by the
 			// Policy's retransmission timer, so none is sent without a Policy.
 			segment, ok = h.scb.ZeroWindowProbe()
@@ -741,12 +742,14 @@ func wndShiftFor(bufSize int) (shift uint8) {
 }
 
 // putSynOptions writes the option block shared by SYN and SYN-ACK segments.
-// MSS always, then the NOP-padded window-scale offer. An active SYN always
+// MSS if it fits, then the NOP-padded window-scale offer. An active SYN always
 // offers scaling, since a zero shift still lets the peer scale its own window
 // (RFC 7323 §2.5). A SYN-ACK echoes the offer only when the peer's SYN carried
 // it (§2.2). Returns the number of 32-bit header words written.
 func (h *Handler) putSynOptions(b []byte, mss uint16, isSynack bool) uint8 {
-	h.optcodec.PutOption16(b, OptMaxSegmentSize, mss)
+	if _, err := h.optcodec.PutOption16(b, OptMaxSegmentSize, mss); err != nil {
+		return 0
+	}
 	words := uint8(1)
 	if (!isSynack || h.peerOfferedWS) && len(b) >= 8 {
 		b[4] = byte(OptNop)

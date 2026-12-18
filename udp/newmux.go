@@ -323,8 +323,8 @@ func (mux *Mux) ReadNext(b []byte) (n int, lport uint16, raddr netip.AddrPort, e
 // Write enqueues a datagram payload for later transmission on first port range port.
 // See [Mux.WriteTo] for all errors.
 func (mux *Mux) Write(b []byte) error {
-	if mux.IsTxClosed() {
-		return net.ErrClosed
+	if mux.IsRxClosed() {
+		return net.ErrClosed // Tx closes only once all is sent.
 	} else if mux.remote.addrlen == 0 {
 		return lneto.ErrZeroDestination
 	}
@@ -337,8 +337,8 @@ func (mux *Mux) Write(b []byte) error {
 //   - [lneto.ErrInvalidAddr]: lport not open; [lneto.ErrZeroDestination]: raddr invalid.
 //   - [lneto.ErrMismatch]: raddr is not the remote of a connected handler.
 func (mux *Mux) WriteTo(b []byte, lport uint16, raddr netip.AddrPort) error {
-	if mux.IsTxClosed() {
-		return net.ErrClosed
+	if mux.IsRxClosed() {
+		return net.ErrClosed // Tx closes only once all is sent.
 	} else if !raddr.IsValid() || raddr.Port() == 0 || raddr.Addr().IsUnspecified() {
 		return lneto.ErrZeroDestination
 	} else if mux.idxOfRange(lport) < 0 {

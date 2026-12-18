@@ -75,6 +75,35 @@ func TestReceiverBlocks(t *testing.T) {
 	}
 }
 
+// Options are left out of segments whose buffer does not fit them.
+// Panicked writing them past the buffer.
+func TestShortBuffer(t *testing.T) {
+	for size := 20; size <= 60; size++ {
+		buf := make([]byte, size)
+		syn := newHandler(t)
+		syn.SetPolicy(new(Policy))
+		if err := syn.OpenActive(1, 2, 300); err != nil {
+			t.Fatal(err)
+		} else if n, err := syn.Send(buf); err != nil || n == 0 || n > size {
+			t.Errorf("SYN in buffer of %d: %d, %v", size, n, err)
+		}
+		client, server := newHandler(t), newHandler(t)
+		client.SetPolicy(new(Policy))
+		server.SetPolicy(new(Policy))
+		establish(t, client, server)
+		for i := range 6 {
+			if pkt := sendData(t, client, []byte("DATA")); i%2 == 0 {
+				continue // Lost.
+			} else if err := server.Recv(pkt); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if n, err := server.Send(buf); err != nil || n == 0 || n > size {
+			t.Errorf("duplicate ACK in buffer of %d: %d, %v", size, n, err)
+		}
+	}
+}
+
 // TestSenderRecovery loses two of six segments. With the retransmission timer
 // never expiring, the sender must resend exactly the two lost segments, each
 // once, from the receiver's blocks, and the stream must arrive intact.
