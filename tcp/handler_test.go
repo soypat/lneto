@@ -246,6 +246,32 @@ func TestHandler(t *testing.T) {
 	sendDataFull(t, client, server, []byte("hello"), rawbuf[:])
 }
 
+// SYN segments leave out options that do not fit the buffer, at least a header long.
+// Returned 24 bytes sent in a buffer of 20, which panicked with a Policy set.
+func TestHandler_SYNShortBuffer(t *testing.T) {
+	for size := sizeHeaderTCP; size <= sizeHeaderTCP+8; size++ {
+		client, server := newHandler(t, 1024, 3), newHandler(t, 1024, 3)
+		setupClientServer(t, rand.New(rand.NewSource(1)), client, server)
+		buf := make([]byte, size)
+		for _, from := range []*Handler{client, server} {
+			n, err := from.Send(buf)
+			if err != nil || n < sizeHeaderTCP || n > size {
+				t.Fatalf("buffer of %d: Send = %d, %v", size, n, err)
+			}
+			to := client
+			if from == client {
+				to = server
+			}
+			if err = to.Recv(buf[:n]); err != nil {
+				t.Fatalf("buffer of %d: %v", size, err)
+			}
+		}
+		if client.State() != StateEstablished {
+			t.Errorf("buffer of %d: client ended in %v", size, client.State())
+		}
+	}
+}
+
 func TestHandler_RequeueControlRetransmitsSYN(t *testing.T) {
 	const mtu = ethernet.MaxMTU
 	const maxpackets = 3
@@ -794,12 +820,15 @@ func TestHandler_ZeroWindowProbeGate(t *testing.T) {
 		policy    *recordingPolicy
 		txLimit   Size
 		close     bool
+		noRoom    bool
 		wantProbe bool
 	}{
 		{name: "policy", policy: newRecordingPolicy(), txLimit: TransmitUnlimited, wantProbe: true},
 		{name: "write-then-close", policy: newRecordingPolicy(), txLimit: TransmitUnlimited, close: true, wantProbe: true},
 		{name: "no-policy"},
 		{name: "new-data-held", policy: newRecordingPolicy(), txLimit: 0},
+		// A buffer that only fits the header sends no probe. Panicked writing its octet past the buffer.
+		{name: "no-room", policy: newRecordingPolicy(), txLimit: TransmitUnlimited, noRoom: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			client, server := newHandler(t, mtu, 4), newHandler(t, mtu, 4)
@@ -836,7 +865,11 @@ func TestHandler_ZeroWindowProbeGate(t *testing.T) {
 			if tc.wantProbe {
 				wantN = sizeHeaderTCP + 1
 			}
-			n, err := client.Send(buf[:])
+			size := mtu
+			if tc.noRoom {
+				size = sizeHeaderTCP
+			}
+			n, err := client.Send(buf[:size:size])
 			if err != nil || n != wantN {
 				t.Fatalf("stalled Send = %d, %v; want %d", n, err, wantN)
 			}
@@ -2110,6 +2143,31 @@ func TestHandler_OutOfOrderDiscardedAfterShutdownRead(t *testing.T) {
 	}
 	if server.BufferedInput() != 0 {
 		t.Fatalf("discard mode must hold no data, buffered=%d", server.BufferedInput())
+	}
+}
+
+// Data held past the peer's FIN is not delivered once the FIN fills the gap.
+// Was read after the data of the FIN, off by the octet the FIN takes in sequence space. lfuzzo found.
+func TestHandler_OutOfOrderDiscardedAfterFIN(t *testing.T) {
+	const mtu = ethernet.MaxMTU
+	client, server := newHandler(t, mtu, 4), newHandler(t, mtu, 4)
+	setupClientServer(t, rand.New(rand.NewSource(100)), client, server)
+	var buf [mtu]byte
+	establish(t, client, server, buf[:])
+
+	fin := emitClientData(t, client, buf[:], "AAAA")
+	beyond := emitClientData(t, client, buf[:], "BBBB")
+	frm, _ := NewFrame(fin)
+	frm.SetOffsetAndFlags(5, FlagFIN|FlagACK)
+	frm, _ = NewFrame(beyond)
+	frm.SetSeq(frm.Seq() + 1)
+	for _, pkt := range [][]byte{beyond, fin} {
+		if err := server.Recv(pkt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, err := io.ReadAll(server); err != nil || string(got) != "AAAA" {
+		t.Errorf("read %q, %v; want the data up to the FIN", got, err)
 	}
 }
 

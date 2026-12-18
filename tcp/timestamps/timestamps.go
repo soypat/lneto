@@ -228,7 +228,7 @@ func (p *Policy) writeOption(frm tcp.Frame, data []byte) bool {
 	const size = 2 + 2 + optDataLen
 	offset, flags := frm.OffsetAndFlags()
 	used := int(offset)*4 - 20
-	if used+size > maxOptions {
+	if used+size > min(maxOptions, len(frm.RawData())-20) {
 		return false
 	}
 	frm.SetOffsetAndFlags(offset+size/4, flags)
