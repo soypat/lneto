@@ -238,9 +238,17 @@ func (h *Handler) Abort() {
 
 // enactListenRST forgets the peer whose RST returned a passive open to LISTEN, so that others can connect.
 func (h *Handler) enactListenRST() {
+	if h.closing {
+		h.Abort() // Close raced the RST.
+		return
+	}
 	h.remotePort = 0
 	h.peerOfferedWS = false
 	h.wndShiftPeer = 0
+	h.reasm.clear()
+	if h.policyEnabled() {
+		h.policy.Reset()
+	}
 }
 
 // isAborted reports whether connection state was discarded. Clean closes never clear remotePort:

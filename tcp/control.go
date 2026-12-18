@@ -777,6 +777,10 @@ func (tcb *ControlBlock) handleRST(seq Value) error {
 		// RFC 9293 §3.5.3: RST in LISTEN state is ignored.
 		return errDropSegment
 	case StateSynRcvd:
+		if tcb._statePrev == StateSynSent {
+			tcb.Abort() // Active open refused (RFC 9293 §3.10.7.4), not returned to LISTEN.
+			return net.ErrClosed
+		}
 		// RFC 9293 §3.5.3: SYN-RCVD (passive open) returns to LISTEN on RST.
 		tcb.pending[0] = 0
 		tcb.newState(StateListen)
