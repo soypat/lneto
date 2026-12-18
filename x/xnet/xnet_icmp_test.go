@@ -1,7 +1,9 @@
 package xnet
 
 import (
+	"net/netip"
 	"testing"
+	"time"
 )
 
 func TestStackAsync_ICMPEcho(t *testing.T) {
@@ -119,4 +121,44 @@ func newICMPStacks(t testing.TB, randSeed int64, mtu int) (*StackAsync, *StackAs
 	}
 
 	return s1, s2
+}
+
+// TestStackBlocking_DoPing pings a stack that is served from another goroutine,
+// as a device runner serves the stack on hardware: the reply is not there
+// when DoPing first looks.
+func TestStackBlocking_DoPing(t *testing.T) {
+	sender, receiver := newICMPStacks(t, 42, 1500)
+	for _, s := range []*StackAsync{sender, receiver} {
+		if err := s.EnableICMP(true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sender.SetGatewayHardwareAddr(receiver.HardwareAddr())
+	receiver.SetGatewayHardwareAddr(sender.HardwareAddr())
+
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		buf := make([]byte, 2048)
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(5 * time.Millisecond): // the wire's delay
+			}
+			exchangeEthernetOnce(t, sender, receiver, buf)
+			exchangeEthernetOnce(t, receiver, sender, buf)
+		}
+	}()
+	defer func() { close(stop); <-done }()
+
+	blk := sender.StackBlocking(func(uint) time.Duration { return time.Millisecond })
+	rtt, err := blk.DoPing(netip.AddrFrom4(receiver.Addr4()), 2*time.Second)
+	if err != nil {
+		t.Fatalf("DoPing = %v", err)
+	}
+	if rtt < 5*time.Millisecond {
+		t.Errorf("rtt = %v, the reply cannot be faster than the wire", rtt)
+	}
 }
