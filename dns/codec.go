@@ -422,11 +422,13 @@ func (r *Resource) Decode(b []byte, off uint16) (uint16, error) {
 		// The labels go straight into r.data: a local Name would escape to the
 		// heap under TinyGo, which allocated on every CNAME record.
 		r.data = r.data[:0]
-		if _, derr := visitAllLabels(b, off, r.appendLabel, allowCompression); derr == nil {
-			r.data = append(r.data, 0) // Terminator.
-			r.header.Length = uint16(len(r.data))
-			return end, nil
+		if _, err = visitAllLabels(b, off, r.appendLabel, allowCompression); err != nil {
+			r.data = r.data[:0]
+			return off, err
 		}
+		r.data = append(r.data, 0) // Terminator.
+		r.header.Length = uint16(len(r.data))
+		return end, nil
 	}
 	r.data = append(r.data[:0], b[off:end]...)
 	return end, nil
