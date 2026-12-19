@@ -37,14 +37,16 @@ type Multipart struct {
 	// Boundary is the delimiter parameter of the body's Content-Type field,
 	// without the leading "--" the delimiter carries on the wire.
 	Boundary []byte
+	// bodyStart is set while the next NextBody data begins the part's content.
+	bodyStart bool
 }
 
 // MultipartHeader is a part's header block and the Content-Disposition
 // parameters that identify it.
 type MultipartHeader struct {
-	// PartView is the part's raw header block, ending in its final CRLF. It
-	// aliases the buffer it was parsed from, so it is only valid until that
-	// buffer is compacted or read into again.
+	// PartView is the part's raw header block, ending in its final CRLF and
+	// empty for a part with no fields. It aliases the buffer it was parsed
+	// from, so it is only valid until that buffer is compacted or read into again.
 	PartView []byte
 	// Name is the name parameter of a part's Content-Disposition field,
 	// i.e: "photo" for `form-data; name="photo"; filename="beach.png"`.
@@ -67,14 +69,15 @@ func (hdr *MultipartHeader) Reset() {
 // Content-Type field value, i.e: "abc123" for
 // "multipart/form-data; boundary=abc123". The leading "--" the delimiter carries
 // on the wire is not included. Fails when the parameter is absent or is not
-// 1 to 70 characters long, RFC 2046 5.1.1; a zero length boundary would match
-// every "--" in the body.
+// 1 to 70 bchars not ending in SP, RFC 2046 5.1.1; a zero length boundary would
+// match every "--" in the body.
 func (m *Multipart) SetContentType(contentType []byte) error {
 	bound, err := contentParam(contentType, "boundary")
 	if err != nil {
 		return err
-	} else if len(bound) == 0 || len(bound) > 70 {
-		return errNoBoundary // RFC 2046 5.1.1: 1..70 characters, required.
+	} else if len(bound) == 0 || len(bound) > 70 || bound[len(bound)-1] == ' ' || notBchar.IndexAny(b2s(bound)) >= 0 {
+		// RFC 2046 5.1.1: 1..70 bchars, required. Other bytes let parsers disagree on the delimiter.
+		return errNoBoundary
 	}
 	m.Boundary = bound
 	return nil
@@ -110,11 +113,21 @@ func (m *Multipart) NextHeader(dst *MultipartHeader, data []byte) (parsedLen int
 		return 0, errBadDelimiter
 	}
 	after++
-	end := bytes.Index(data[after:], []byte("\r\n\r\n"))
-	if end < 0 {
+	// Header block ends at its first empty line, which may be the first: a part with no fields,
+	// RFC 2046 5.1.1. Lines end in CRLF or LF, as partField reads them.
+	end := after // Preceded by the delimiter line's LF.
+	for ; end < len(data); end++ {
+		if data[end] == '\n' && (data[end-1] == '\n' || data[end-1] == '\r' && data[end-2] == '\n') {
+			break
+		}
+	}
+	if end == len(data) {
 		return 0, ErrNeedMoreData
 	}
-	dst.PartView = data[after : after+end+2]
+	dst.PartView = data[after:end]
+	if data[end-1] == '\r' {
+		dst.PartView = data[after : end-1]
+	}
 	disposition := partField(dst.PartView)
 	rest := disposition
 	seenName := false
@@ -141,7 +154,11 @@ func (m *Multipart) NextHeader(dst *MultipartHeader, data []byte) (parsedLen int
 			dst.Filename = append(dst.Filename, value...)
 		}
 	}
-	return after + end + 4, nil
+	if !MediaTypeIs(disposition, "form-data") {
+		dst.Name, dst.Filename = dst.Name[:0], dst.Filename[:0] // Only form-data names a field, RFC 7578 4.2.
+	}
+	m.bodyStart = true
+	return end + 1, nil
 }
 
 // NextBody reports how much of data is part content, data[:bodyLen], and where
@@ -150,6 +167,12 @@ func (m *Multipart) NextHeader(dst *MultipartHeader, data []byte) (parsedLen int
 // data[restOff:] begins the next part's delimiter; otherwise the bytes past
 // bodyLen are a tail held back because it could still turn into a delimiter.
 func (m *Multipart) NextBody(data []byte) (bodyLen, restOff int, done bool) {
+	if m.bodyStart && len(data) >= len("--")+len(m.Boundary) {
+		m.bodyStart = false
+		if data[0] == '-' && data[1] == '-' && b2s(data[2:2+len(m.Boundary)]) == b2s(m.Boundary) {
+			return 0, 0, true // Body omitted: the blank line's CRLF is the delimiter's, RFC 2046 5.1.1.
+		}
+	}
 	idx := m.indexPartEnd(data)
 	if idx >= 0 {
 		return idx, idx + len("\r\n"), true
@@ -170,7 +193,8 @@ func (m *Multipart) indexDelimiter(data []byte) int {
 		if i+len("--")+len(m.Boundary) > len(data) {
 			return -1
 		}
-		if data[i+1] == '-' && b2s(data[i+2:i+2+len(m.Boundary)]) == b2s(m.Boundary) {
+		lineStart := i == 0 || data[i-1] == '\n' // Delimiter begins a line, RFC 2046 5.1.1.
+		if lineStart && data[i+1] == '-' && b2s(data[i+2:i+2+len(m.Boundary)]) == b2s(m.Boundary) {
 			return i
 		}
 	}
@@ -216,8 +240,9 @@ func MediaTypeIs(value []byte, mediaType string) bool {
 //		// use key, val.
 //	}
 //
-// Quoted values come without quotes and with escapes as on the wire. A parameter without value
-// or an unterminated quoted string returns nil key and an error, failing closed like mime.ParseMediaType.
+// Quoted values come without quotes and with escapes as on the wire. A parameter that is not
+// token "=" ( token / quoted-string ), RFC 9110 5.6.6, returns nil key and an error, failing closed
+// like mime.ParseMediaType.
 func NextContentParam(value []byte) (key, paramValue, rest []byte, err error) {
 	semi := bytes.IndexByte(value, ';')
 	if semi < 0 {
@@ -232,6 +257,9 @@ func NextContentParam(value []byte) (key, paramValue, rest []byte, err error) {
 		return nil, nil, nil, errBadParam // Empty parameter key or no value found.
 	}
 	key = trimOWS(value[:eq])
+	if notToken.IndexAny(b2s(key)) >= 0 {
+		return nil, nil, nil, errBadParam // parameter-name is a token, RFC 9110 5.6.6.
+	}
 	paramValue = value[eq+1:]
 	if len(paramValue) > 0 && paramValue[0] == '"' {
 		end := 1 // Closing quote index, skipping quoted-pairs, RFC 9110 5.6.4.
@@ -243,6 +271,8 @@ func NextContentParam(value []byte) (key, paramValue, rest []byte, err error) {
 		}
 		if end >= len(paramValue) {
 			return nil, nil, nil, errBadParam // Unterminated quoted string.
+		} else if after := trimOWS(paramValue[end+1:]); len(after) > 0 && after[0] != ';' {
+			return nil, nil, nil, errBadParam // Junk after quoted-string.
 		}
 		return key, paramValue[1:end], paramValue[end+1:], nil
 	}
@@ -250,7 +280,11 @@ func NextContentParam(value []byte) (key, paramValue, rest []byte, err error) {
 	if end >= 0 {
 		paramValue, rest = paramValue[:end], paramValue[end:]
 	}
-	return key, trimOWS(paramValue), rest, nil
+	paramValue = trimOWS(paramValue)
+	if len(paramValue) == 0 || notToken.IndexAny(b2s(paramValue)) >= 0 {
+		return nil, nil, nil, errBadParam // parameter-value is token or quoted-string, RFC 9110 5.6.6.
+	}
+	return key, paramValue, rest, nil
 }
 
 // contentParam returns the value of a parameter of a header field value, i.e:

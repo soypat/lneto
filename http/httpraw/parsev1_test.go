@@ -179,6 +179,19 @@ func TestReadFromBytes_Empty(t *testing.T) {
 	}
 }
 
+// Bytes buffered count against MaxKVBufferLen, not the buffer's capacity.
+// A buffer of that capacity or more refused every ReadFromBytes while empty.
+func TestReadFromBytesLimit(t *testing.T) {
+	var f Form
+	f.Reset(make([]byte, 0, MaxKVBufferLen+1), defaultKVCap)
+	if err := f.ReadFromBytes([]byte("a=1")); err != nil {
+		t.Fatalf("want 3 bytes to fit an empty buffer, got %v", err)
+	}
+	if err := f.ReadFromBytes(make([]byte, MaxKVBufferLen-2)); err != ErrBufferExhausted {
+		t.Errorf("want %v past MaxKVBufferLen, got %v", ErrBufferExhausted, err)
+	}
+}
+
 func TestBufferFreeAndCapacity(t *testing.T) {
 	var hdr HeaderV1
 	hdr.Reset(make([]byte, 0, 100), defaultKVCap)
@@ -290,6 +303,25 @@ func TestConnectionClose(t *testing.T) {
 			t.Error("HTTP/1.0 with keep-alive should not close")
 		}
 	})
+
+	t.Run("HTTP11_SplitAcrossReads", func(t *testing.T) {
+		// A field block split across reads is still HTTP/1.1 keep-alive.
+		// Got close: TryParse's ErrNeedMoreData mid-field marked the connection to close.
+		full := "GET / HTTP/1.1\r\nHost: test\r\n\r\n"
+		var hdr HeaderV1
+		hdr.Reset(make([]byte, 0, 64), 4)
+		hdr.ReadFromBytes([]byte(full[:20]))
+		if needMore, err := hdr.TryParse(false); !needMore {
+			t.Fatalf("want ErrNeedMoreData, got %v", err)
+		}
+		hdr.ReadFromBytes([]byte(full[20:]))
+		if _, err := hdr.TryParse(false); err != nil {
+			t.Fatal(err)
+		}
+		if hdr.ConnectionClose() {
+			t.Error("HTTP/1.1 split across reads should not close")
+		}
+	})
 }
 
 func TestTryParse_AlreadyParsed(t *testing.T) {
@@ -370,24 +402,6 @@ func TestCookie_ForEach(t *testing.T) {
 	}
 }
 
-func TestHeader_MultilineValue(t *testing.T) {
-	// RFC 7230: obsolete line folding with \r\n followed by space/tab.
-	full := "GET / HTTP/1.1\r\nX-Multi: line1\r\n\tline2\r\nHost: test\r\n\r\n"
-	var hdr HeaderV1
-	err := hdr.ParseBytes(false, []byte(full))
-	if err != nil {
-		t.Fatal(err)
-	}
-	val := hdr.Get("X-Multi")
-	if val == nil {
-		t.Fatal("X-Multi header not found")
-	}
-	// Value should contain both lines (raw, before normalization).
-	if !bytes.Contains(val, []byte("line1")) {
-		t.Error("missing line1 in multiline value")
-	}
-}
-
 func TestHeader_ResponseRoundTrip(t *testing.T) {
 	var hdr HeaderV1
 	hdr.Reset(make([]byte, 0, 256), defaultKVCap)
@@ -425,6 +439,12 @@ func TestHeader_ResponseRoundTrip(t *testing.T) {
 	}
 	if string(text) != "Not Found" {
 		t.Errorf("re-parsed text = %q; want Not Found", text)
+	}
+	buf2, err := hdr2.AppendResponse(nil)
+	if err != nil {
+		t.Fatalf("append re-parsed response: %v", err)
+	} else if string(buf2) != string(buf) {
+		t.Errorf("re-appended response = %q; want %q", buf2, buf)
 	}
 }
 
@@ -476,6 +496,14 @@ func TestParseResponse_StatusCodeOnly(t *testing.T) {
 		t.Errorf("code = %q; want 204", code)
 	}
 	_ = text // Text may be empty, that's OK.
+	// reason-phrase is optional, RFC 9112 4, so a parsed response appends back.
+	// Got errBadStatusCodeTxt: AppendResponse refused the empty reason-phrase.
+	buf, err := hdr.AppendResponse(nil)
+	if err != nil {
+		t.Fatal(err)
+	} else if string(buf) != "HTTP/1.1 204 \r\n\r\n" {
+		t.Errorf("appended %q; want %q", buf, "HTTP/1.1 204 \r\n\r\n")
+	}
 }
 
 func TestParseResponse_HTTP10(t *testing.T) {
@@ -605,7 +633,11 @@ func TestConnectionCloseFolded(t *testing.T) {
 		{proto: "HTTP/1.0", field: "connection: keep-alive", wantClose: false},
 		{proto: "HTTP/1.0", field: "Connection: Keep-Alive", wantClose: false},
 		{proto: "HTTP/1.0", field: "Connection: TE, keep-alive", wantClose: false},
-		{proto: "HTTP/1.0", field: "Host: h", wantClose: true},
+		{proto: "HTTP/1.0", field: "Accept: */*", wantClose: true},
+		// Field lines of one name are one comma list, RFC 9110 5.3.
+		// Got only the first Connection line read for close and keep-alive.
+		{proto: "HTTP/1.1", field: "Connection: keep-alive\r\nConnection: close", wantClose: true},
+		{proto: "HTTP/1.0", field: "Connection: TE\r\nConnection: keep-alive", wantClose: false},
 	} {
 		t.Run(test.proto+" "+test.field, func(t *testing.T) {
 			var hdr HeaderV1
@@ -635,6 +667,11 @@ func TestHeaderV1RejectsUnsupportedVersion(t *testing.T) {
 		{name: "h2c preface", raw: "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"},
 		{name: "request http09 no version", raw: "GET /index.html\r\nHost: h\r\n\r\n"},
 		{name: "request bogus proto", raw: "GET / BANANA\r\nHost: h\r\n\r\n"},
+		// HTTP-version is "HTTP/" DIGIT "." DIGIT (RFC 9112 2.3). Previously only the "HTTP/1." prefix was checked. lfuzzo found.
+		{name: "request v1 no minor", raw: "GET / HTTP/1.\r\nHost: h\r\n\r\n"},
+		{name: "request v1 minor not digit", raw: "GET / HTTP/1.x\r\nHost: h\r\n\r\n"},
+		{name: "request v1 minor too long", raw: "GET / HTTP/1.11\r\nHost: h\r\n\r\n"},
+		{name: "response v1 no minor", raw: "HTTP/1. 200 OK\r\nServer: s\r\n\r\n", asResponse: true},
 		{name: "response http2", raw: "HTTP/2.0 200 OK\r\nServer: s\r\n\r\n", asResponse: true},
 		{name: "response http09", raw: "HTTP/0.9 200 OK\r\nServer: s\r\n\r\n", asResponse: true},
 	} {
@@ -657,24 +694,33 @@ func TestHeaderV1RejectsUnsupportedVersion(t *testing.T) {
 	}
 }
 
-// Both HTTP/1 versions stay supported: only non-1.x is refused.
+// Every HTTP/1 minor is accepted: only non-1.x is refused. Only 1.0 closes by
+// default; higher minors are processed as HTTP/1.1, RFC 9110 6.2.
 func TestHeaderV1AcceptsV1Versions(t *testing.T) {
 	for _, test := range []struct {
 		raw        string
 		asResponse bool
+		wantClose  bool
 	}{
 		{raw: "GET / HTTP/1.1\r\nHost: h\r\n\r\n"},
-		{raw: "GET / HTTP/1.0\r\nHost: h\r\n\r\n"},
+		{raw: "GET / HTTP/1.0\r\nHost: h\r\n\r\n", wantClose: true},
+		{raw: "GET / HTTP/1.2\r\nHost: h\r\n\r\n"},
+		{raw: "GET / HTTP/1.9\r\nHost: h\r\n\r\n"},
 		{raw: "HTTP/1.1 200 OK\r\nServer: s\r\n\r\n", asResponse: true},
-		{raw: "HTTP/1.0 200 OK\r\nServer: s\r\n\r\n", asResponse: true},
+		{raw: "HTTP/1.0 200 OK\r\nServer: s\r\n\r\n", asResponse: true, wantClose: true},
+		{raw: "HTTP/1.2 200 OK\r\nServer: s\r\n\r\n", asResponse: true},
 	} {
-		t.Run(test.raw[:12], func(t *testing.T) {
+		firstLine, _, _ := strings.Cut(test.raw, "\r")
+		t.Run(firstLine, func(t *testing.T) {
 			var h HeaderV1
 			if err := h.ParseBytes(test.asResponse, []byte(test.raw)); err != nil {
 				t.Fatalf("want parsed, got %v", err)
 			}
 			if !h.ParsingSuccess() {
 				t.Error("want a successful parse")
+			}
+			if got := h.ConnectionClose(); got != test.wantClose {
+				t.Errorf("want ConnectionClose=%v, got %v", test.wantClose, got)
 			}
 		})
 	}
@@ -690,16 +736,62 @@ func TestHeaderV1ParseErrors(t *testing.T) {
 	}{
 		{raw: "HTTP/1.1 200 OK\x00\r\n", asResponse: true, wantErr: errInvalidResponseLine},
 		{raw: "GET / HTTP/1.1\x00\r\n", asResponse: false, wantErr: errInvalidRequestLine},
-		{raw: "HTTP\r\n", asResponse: true, wantErr: ErrNeedMoreData},
-		{raw: "GET\r\n", asResponse: false, wantErr: ErrNeedMoreData},
+		// A complete first line is never ErrNeedMoreData: more bytes cannot fix it.
+		{raw: "HTTP\r\n", asResponse: true, wantErr: errInvalidResponseLine},
+		{raw: "GET\r\n", asResponse: false, wantErr: errInvalidRequestLine},
+		{raw: "HTTP/1.1\r\n", asResponse: true, wantErr: errInvalidResponseLine},
 		{raw: "\x00aasdadsbc\r\n", asResponse: true, wantErr: errInvalidResponseLine},
 		{raw: "HTTP/1.1 200 OK\x00\r\n", asResponse: true, wantErr: errInvalidResponseLine},
 		{raw: "HTTP/1.1 200 OK\t\r\n\r\n", asResponse: true, wantErr: nil},
+		// Only CRLF or LF is an empty line before the first line, RFC 9112 2.2; bare CR is invalid.
+		// Got method "0" from "\r0": every leading CR was skipped as an empty line.
+		{raw: "\r0 * HTTP/1.0\r\n\r\n", asResponse: false, wantErr: errInvalidRequestLine},
+		{raw: "\rHTTP/1.1 200 OK\r\n\r\n", asResponse: true, wantErr: errInvalidResponseLine},
+		{raw: "\r\n\nGET / HTTP/1.1\r\n\r\n", asResponse: false, wantErr: nil},
 	} {
 		h.Reset(buf[:], 4)
 		err := h.ParseBytes(test.asResponse, []byte(test.raw))
 		if err != test.wantErr {
 			t.Errorf("response=%v %q\n\twant %q, got %q", test.asResponse, test.raw, test.wantErr, err)
+		}
+	}
+}
+
+// TestConnectionClose_Incremental verifies a header arriving in pieces, as
+// one spread over TCP segments does, keeps the connection as the same header
+// arriving whole would: waiting for more data is no reason to close it.
+func TestConnectionClose_Incremental(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		asResponse bool
+		header     string
+		wantClose  bool
+	}{
+		{name: "request keep-alive", header: "GET / HTTP/1.1\r\nHost: test\r\nAccept: */*\r\n\r\n"},
+		{name: "request close", header: "GET / HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n", wantClose: true},
+		{name: "response keep-alive", asResponse: true, header: "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n"},
+		{name: "response close", asResponse: true, header: "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n", wantClose: true},
+		{name: "response http/1.0", asResponse: true, header: "HTTP/1.0 200 OK\r\nContent-Length: 5\r\n\r\n", wantClose: true},
+	} {
+		for _, step := range []int{1, 2, 7, len(tc.header)} {
+			var hdr HeaderV1
+			hdr.Reset(make([]byte, 0, 256), 8)
+			needMore := true
+			var err error
+			for off := 0; needMore && off < len(tc.header); off += step {
+				if err = hdr.ReadFromBytes([]byte(tc.header[off:min(off+step, len(tc.header))])); err != nil {
+					t.Fatal(err)
+				}
+				if needMore, err = hdr.TryParse(tc.asResponse); err != nil && !needMore {
+					t.Fatalf("%s step %d: %v", tc.name, step, err)
+				}
+			}
+			if needMore {
+				t.Fatalf("%s step %d: header incomplete", tc.name, step)
+			}
+			if got := hdr.ConnectionClose(); got != tc.wantClose {
+				t.Errorf("%s step %d: ConnectionClose = %v, want %v", tc.name, step, got, tc.wantClose)
+			}
 		}
 	}
 }

@@ -2,18 +2,22 @@ package xnet
 
 import (
 	"context"
+	"net"
 	"net/netip"
 	"time"
 
 	"github.com/soypat/lneto"
+	"github.com/soypat/lneto/tcp"
+	"github.com/soypat/lneto/udp"
 	"github.com/soypat/lneto/x/netdev"
 )
 
 // Netstack is a more modern outward facing API wrapper on StackAsync.
 type Netstack struct {
 	stack StackAsync
-	//gstack references stack above.
+	// gstack and tlsgo reference stack above: gstack serves plain sockets, tlsgo [Netstack.DialTLS].
 	gstack    StackGo
+	tlsgo     StackGo
 	awaitDHCP bool
 }
 
@@ -21,24 +25,83 @@ var _ netdev.Stack = (*Netstack)(nil)
 
 // NetstackConfig used to configure [Netstack].
 type NetstackConfig struct {
-	StackConfig   StackConfig
-	BackoffStack  lneto.BackoffStrategy
+	StackConfig  StackConfig
+	BackoffStack lneto.BackoffStrategy
+	// TCPPoolConfig configures the [TCPPool] of plain TCP listeners and dials.
+	// Zero PoolSize makes TCP sockets unsupported.
 	TCPPoolConfig TCPPoolConfig
-	UDPConfig     UDPConfig
+	// UDPPoolConfig configures the [UDPPool] of UDP listeners and dials.
+	// Zero PoolSize makes UDP sockets unsupported.
+	UDPPoolConfig  UDPPoolConfig
+	TCPDialTimeout time.Duration
+	TCPDialRetries int
+	// TLSDialer secures [Netstack.DialTLS] conns, drawn from their own pool configured by TLSPoolConfig
+	// whose RxBufSize must fit a full TLS record. nil, with zero TLSPoolConfig, makes TLS unsupported.
+	TLSDialer     TLSDialer
+	TLSPoolConfig TCPPoolConfig
 }
 
 // Configure configures this Stack with the argument mac, ip and gateway addresses.
 // The Stack must resolve the gateway hardware address if set.
 func (netstack *Netstack) Reset(cfg NetstackConfig) error {
+	if (cfg.TLSDialer == nil) != (cfg.TLSPoolConfig.PoolSize == 0) {
+		return lneto.ErrInvalidConfig // TLS needs both its dialer and its pool.
+	}
 	err := netstack.stack.Reset(cfg.StackConfig)
 	if err != nil {
 		return err
 	}
-	netstack.gstack = netstack.stack.StackGo(cfg.BackoffStack, StackGoConfig{
-		ListenerPoolConfig: cfg.TCPPoolConfig,
-		UDPConfig:          cfg.UDPConfig,
-	})
+	pool, err := netstack.newPool(cfg.TCPPoolConfig)
+	if err != nil {
+		return err
+	}
+	tlspool, err := netstack.newPool(cfg.TLSPoolConfig)
+	if err != nil {
+		return err
+	}
+	upool, err := netstack.newUDPPool(cfg.UDPPoolConfig)
+	if err != nil {
+		return err
+	}
+	gocfg := StackGoConfig{
+		TCPPool:        pool,
+		UDPPool:        upool,
+		TCPDialTimeout: cfg.TCPDialTimeout,
+		TCPDialRetries: cfg.TCPDialRetries,
+	}
+	netstack.gstack = netstack.stack.StackGo(cfg.BackoffStack, gocfg)
+	gocfg.TCPPool, gocfg.TLSDialer = tlspool, cfg.TLSDialer
+	netstack.tlsgo = netstack.stack.StackGo(cfg.BackoffStack, gocfg)
 	return nil
+}
+
+// newPool returns a [TCPPool] timed by the reset stack, nil for zero PoolSize.
+func (netstack *Netstack) newPool(cfg TCPPoolConfig) (tcp.Pool, error) {
+	if cfg.PoolSize == 0 {
+		return nil, nil
+	}
+	pool, err := netstack.stack.NewTCPPool(cfg)
+	if err != nil {
+		return nil, err // Untyped nil: a nil *TCPPool is a non-nil tcp.Pool.
+	}
+	return pool, nil
+}
+
+// newUDPPool returns a [UDPPool] timed by the reset stack, nil for zero PoolSize.
+func (netstack *Netstack) newUDPPool(cfg UDPPoolConfig) (udp.Pool, error) {
+	if cfg.PoolSize == 0 {
+		return nil, nil
+	}
+	pool, err := netstack.stack.NewUDPPool(cfg)
+	if err != nil {
+		return nil, err // Untyped nil: a nil *UDPPool is a non-nil udp.Pool.
+	}
+	return pool, nil
+}
+
+// DialTLS is [StackGo.DialTLS] over the TLS pool. [lneto.ErrUnsupported] without a TLSDialer.
+func (netstack *Netstack) DialTLS(ctx context.Context, laddr, raddr netip.AddrPort, host string, scratch []netip.Addr) (net.Conn, error) {
+	return netstack.tlsgo.DialTLS(ctx, laddr, raddr, host, scratch)
 }
 
 func (netstack *Netstack) IPAddr4() [4]byte {

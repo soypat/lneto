@@ -87,7 +87,8 @@ func ExampleMuxSlice_query_forms_multipart() {
 	mux.Handle("GET /file-upload", func(ex *httphi.Exchange) {
 		// File upload directly onto server using multipart.
 		formbuf := make([]byte, 1024)
-		_, err := ex.ReadMultiparts(nil, formbuf, func(hdr *httpraw.MultipartHeader) io.WriteCloser {
+		var parts [8]httphi.MultipartSink // A body with more parts is refused.
+		_, err := ex.ReadMultiparts(parts[:], formbuf, func(hdr *httpraw.MultipartHeader) io.WriteCloser {
 			fp, err := os.Create(string(hdr.Filename))
 			if err != nil {
 				return nil

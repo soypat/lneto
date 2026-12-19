@@ -144,8 +144,7 @@ func (s StackBlocking) DoResolveHardwareAddress6(addr netip.Addr, timeout time.D
 	if err != nil {
 		err = errDeadlineExceed // Loop only ends on the deadline; err is stale.
 	}
-	ip4 := addr.As4()
-	s.async.arp.CacheRemove(ip4[:])
+	s.async.DiscardResolveHardwareAddress6(addr)
 	return hw, err
 }
 
@@ -226,10 +225,13 @@ func (s StackBlocking) waitDialTCP(ctx context.Context, conn *tcp.Conn, timeout 
 		if err = ctx.Err(); err != nil {
 			return err
 		}
+		// AwaitingSynSend before State: a SYN sent between the reads then shows as SYN-SENT.
+		// Reversed, a dial could read CLOSED and then no pending SYN, and fail while healthy.
+		awaitingSyn := conn.AwaitingSynSend()
 		state := conn.State()
 		if state == tcp.StateEstablished {
 			return nil
-		} else if state != tcp.StateSynSent && state != tcp.StateSynRcvd && !conn.AwaitingSynSend() {
+		} else if state != tcp.StateSynSent && state != tcp.StateSynRcvd && !awaitingSyn {
 			// Unexpected state, abort and terminate connection.
 			if err = conn.Err(); err != nil {
 				return err

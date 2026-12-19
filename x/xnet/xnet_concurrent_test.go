@@ -63,7 +63,7 @@ func TestTCPListener_ConcurrentEcho(t *testing.T) {
 	}
 
 	var listener tcp.Listener
-	err = listener.Reset(serverPort, tcpPool)
+	err = listener.Reset(serverPort, tcpPool, serverStack.ListenerISS())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -576,7 +576,7 @@ func TestStackGoDialRefusedNoRedial(t *testing.T) {
 		t.Fatal(err)
 	}
 	var l tcp.Listener
-	if err := l.Reset(svPort, pool); err != nil {
+	if err := l.Reset(svPort, pool, sv.ListenerISS()); err != nil {
 		t.Fatal(err)
 	}
 	if err := sv.RegisterListenerTCP(&l); err != nil {
@@ -643,12 +643,7 @@ func TestStackGoDialPeerClosesAfterAccept(t *testing.T) {
 	tsched := ltesto.NewSched(t)
 	tgoro := tsched.Goro()
 	sg := client.StackBlocking(tgoro.Yield).StackGo(StackGoConfig{
-		ListenerPoolConfig: TCPPoolConfig{
-			QueueSize:  4,
-			TxBufSize:  mtu,
-			RxBufSize:  mtu,
-			NewBackoff: func() lneto.BackoffStrategy { return backoffYield },
-		},
+		TCPPool:        newTestTCPPool(t, client, TCPPoolConfig{TxBufSize: mtu, RxBufSize: mtu}),
 		TCPDialTimeout: time.Minute,
 		TCPDialRetries: 1,
 	})

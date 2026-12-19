@@ -203,17 +203,21 @@ func run() error {
 	}()
 
 	// Create blocking + Berkeley stack
+	tcpPool, err := stack.NewTCPPool(xnet.TCPPoolConfig{
+		PoolSize:           uint16(flagPoolSize),
+		QueueSize:          3,
+		TxBufSize:          mtu,
+		RxBufSize:          mtu,
+		EstablishedTimeout: 5 * time.Second,
+		ClosingTimeout:     5 * time.Second,
+		NewBackoff:         func() lneto.BackoffStrategy { return tcpBackoff },
+	})
+	if err != nil {
+		return fmt.Errorf("creating TCP pool: %w", err)
+	}
 	blocking := stack.StackBlocking(stackBackoff)
 	berkeley := blocking.StackGo(xnet.StackGoConfig{
-		ListenerPoolConfig: xnet.TCPPoolConfig{
-			PoolSize:           uint16(flagPoolSize),
-			QueueSize:          3,
-			TxBufSize:          mtu,
-			RxBufSize:          mtu,
-			EstablishedTimeout: 5 * time.Second,
-			ClosingTimeout:     5 * time.Second,
-			NewBackoff:         func() lneto.BackoffStrategy { return tcpBackoff },
-		},
+		TCPPool: tcpPool,
 	})
 
 	// Perform DHCP to get address.

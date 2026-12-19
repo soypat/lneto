@@ -610,6 +610,30 @@ func (s *StackAsync) isn4(raddr []byte, rport, lport uint16) tcp.Value {
 	return tcp.ISN(&s.key, s.mono.Nanotime(), localaddr[:], raddr, lport, rport)
 }
 
+// ListenerISS returns a [tcp.Listener.Reset] ISS func keyed by the stack's ISN key. It does not lock the stack.
+func (s *StackAsync) ListenerISS() func(local, remote netip.AddrPort) tcp.Value {
+	s.mu.Lock()
+	key := s.key
+	mono := s.mono
+	s.mu.Unlock()
+	return func(local, remote netip.AddrPort) tcp.Value {
+		var laddr, raddr [16]byte
+		nl := putAddr(&laddr, local.Addr())
+		nr := putAddr(&raddr, remote.Addr())
+		return tcp.ISN(&key, mono.Nanotime(), laddr[:nl], raddr[:nr], local.Port(), remote.Port())
+	}
+}
+
+// putAddr writes addr's 4 or 16 byte representation into dst and returns its length.
+func putAddr(dst *[16]byte, addr netip.Addr) int {
+	if addr.Is4() {
+		a4 := addr.As4()
+		return copy(dst[:], a4[:])
+	}
+	*dst = addr.As16()
+	return 16
+}
+
 func (s *StackAsync) RegisterListenerTCP(listener *tcp.Listener) (err error) {
 	// TODO(pato): Possible to forward both IPv4 and IPv6 packets to the listener and have it selectively mux out correctly?
 	// Can try changing listener to inspect carrierData on demux and get the IPversion to know which tcp.Conns match the IP version.
@@ -637,10 +661,10 @@ func (s *StackAsync) RegisterUDP4(node lneto.StackNode, remoteAddr [4]byte, remo
 	return s.udps.RegisterMACFiltered(&s.userUDPs[idx], nil)
 }
 
-func (s *StackAsync) RegisterListenerUDP(pktconn *udp.PacketConn) (err error) {
+func (s *StackAsync) RegisterListenerUDP(conn *udp.Conn) (err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.udps.RegisterMACFiltered(pktconn, nil)
+	return s.udps.RegisterMACFiltered(conn, nil)
 }
 
 func (s *StackAsync) RegisterListenerTCP6(listener *tcp.Listener) (err error) {
@@ -652,13 +676,13 @@ func (s *StackAsync) RegisterListenerTCP6(listener *tcp.Listener) (err error) {
 	return s.stack6.RegisterListenerTCP6(listener)
 }
 
-func (s *StackAsync) RegisterListenerUDP6(pktconn *udp.PacketConn) (err error) {
+func (s *StackAsync) RegisterListenerUDP6(conn *udp.Conn) (err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.ipv6enabled {
 		return lneto.ErrUnsupported
 	}
-	return s.stack6.RegisterListenerUDP6(pktconn)
+	return s.stack6.RegisterListenerUDP6(conn)
 }
 
 var (

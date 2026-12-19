@@ -132,14 +132,7 @@ func TestStackGoTCPDialRetriesPendingControl(t *testing.T) {
 	tsched := ltesto.NewSched(t)
 	tgoro := tsched.Goro()
 	sg := client.StackBlocking(tgoro.Yield).StackGo(StackGoConfig{
-		ListenerPoolConfig: TCPPoolConfig{
-			QueueSize: 4,
-			TxBufSize: MTU,
-			RxBufSize: MTU,
-			NewBackoff: func() lneto.BackoffStrategy {
-				return backoffYield
-			},
-		},
+		TCPPool:        newTestTCPPool(t, client, TCPPoolConfig{TxBufSize: MTU, RxBufSize: MTU}),
 		TCPDialTimeout: tcptimeout,
 		TCPDialRetries: 2,
 	})
@@ -262,16 +255,29 @@ func TestStackAsyncTCP_singlepacket(t *testing.T) {
 }
 
 func newTestStackGo(s *StackAsync, poolSize uint16, timeouts time.Duration, dialRetries int) StackGo {
+	pool, err := s.NewTCPPool(TCPPoolConfig{
+		PoolSize:           poolSize,
+		QueueSize:          4,
+		TxBufSize:          ethernet.MaxMTU,
+		RxBufSize:          ethernet.MaxMTU,
+		EstablishedTimeout: timeouts,
+		ClosingTimeout:     timeouts,
+		NewBackoff:         newBackoffYield,
+	})
+	if err != nil {
+		panic(err)
+	}
+	upool, err := s.NewUDPPool(UDPPoolConfig{
+		PoolSize:       poolSize,
+		ClosingTimeout: timeouts,
+		NewBackoff:     newBackoffYield,
+	})
+	if err != nil {
+		panic(err)
+	}
 	return s.StackBlocking(backoffYield).StackGo(StackGoConfig{
-		ListenerPoolConfig: TCPPoolConfig{
-			PoolSize:           poolSize,
-			QueueSize:          4,
-			TxBufSize:          ethernet.MaxMTU,
-			RxBufSize:          ethernet.MaxMTU,
-			EstablishedTimeout: timeouts,
-			ClosingTimeout:     timeouts,
-			NewBackoff:         newBackoffYield,
-		},
+		TCPPool:        pool,
+		UDPPool:        upool,
 		TCPDialTimeout: timeouts,
 		TCPDialRetries: dialRetries,
 	})
@@ -1327,14 +1333,7 @@ func TestStackGoTCPDialSurvivesManyWaitIterations(t *testing.T) {
 	tsched := ltesto.NewSched(t)
 	tgoro := tsched.Goro()
 	sg := client.StackBlocking(tgoro.Yield).StackGo(StackGoConfig{
-		ListenerPoolConfig: TCPPoolConfig{
-			QueueSize: 4,
-			TxBufSize: MTU,
-			RxBufSize: MTU,
-			NewBackoff: func() lneto.BackoffStrategy {
-				return backoffYield
-			},
-		},
+		TCPPool:        newTestTCPPool(t, client, TCPPoolConfig{TxBufSize: MTU, RxBufSize: MTU}),
 		TCPDialTimeout: tcptimeout,
 		TCPDialRetries: 1,
 	})

@@ -185,7 +185,7 @@ func (sv *Server) initScratch(n int) {
 		s.form.EnableBufferGrowth(false)
 		s.cookie.Reset(s.cookieBuf[:0], cookieNumPairs)
 		s.cookie.EnableBufferGrowth(false)
-		s.parts = make([]httphi.MultipartSink, 0, maxMultipartParts)
+		s.parts = make([]httphi.MultipartSink, maxMultipartParts)
 		sv.scratch <- s
 	}
 }
@@ -370,7 +370,7 @@ func (sv *Server) file(exch *httphi.Exchange) {
 
 // upload streams a "multipart/form-data" body, counting each file part instead
 // of storing it. Parts declare no length, so the body is read a bufferful at a
-// time and the header of a part that outgrows the buffer is refused 413.
+// time. A part header that outgrows the buffer is refused 413, as are too many parts.
 //
 //	ffuf -X POST -u http://localhost:8080/upload -w names.txt \
 //	     -H 'Content-Type: multipart/form-data; boundary=X' \
@@ -385,24 +385,23 @@ func (sv *Server) upload(exch *httphi.Exchange) {
 	s.uploads.n = 0
 	// The sink is a field of the scratch, so handing it over as an io.WriteCloser
 	// boxes a pointer that is already on the heap and allocates nothing.
-	parts, err := exch.ReadMultiparts(s.parts[:0], s.mpBuf[:], func(hdr *httpraw.MultipartHeader) io.WriteCloser {
+	n, err := exch.ReadMultiparts(s.parts, s.mpBuf[:], func(hdr *httpraw.MultipartHeader) io.WriteCloser {
 		if len(hdr.Filename) == 0 {
 			return nil // A plain field, not a file: keep the header, drop the content.
 		}
 		return &s.uploads
 	})
-	// Kept even on failure: the headers parsed so far own buffers worth reusing.
-	// The slice grows with the number of parts, which only the connection's read
-	// deadline bounds, so a real server would cap it.
-	s.parts = parts
 	if err != nil {
 		if err == lneto.ErrShortBuffer {
 			exch.RespondString(httphi.StatusRequestEntityTooLarge, "text/plain", "part header too large\n")
+		} else if err == lneto.ErrExhausted {
+			exch.RespondString(httphi.StatusRequestEntityTooLarge, "text/plain", "too many parts\n")
 		} else {
 			exch.RespondString(httphi.StatusBadRequest, "text/plain", "malformed multipart body\n")
 		}
 		return
 	}
+	parts := s.parts[:n]
 	body := append(s.out[:0], "parts: "...)
 	body = strconv.AppendInt(body, int64(len(parts)), 10)
 	body = append(body, '\n')

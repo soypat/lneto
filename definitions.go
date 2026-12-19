@@ -39,6 +39,23 @@ type StackNode interface {
 	// SetFlagPending(flagPending func(numPendingEncapsulations int))
 }
 
+// ReaderBuffered is the in-memory equivalent to an [io.Reader] which can provide the benefit of zero-copy parsing of held data.
+// Implementers of ReaderBuffered are synchronous and never block.
+type ReaderBuffered interface {
+	// ReadDiscard discards up to n bytes and returns the amount discarded. Discarding fewer than n
+	// because less is buffered is not an error; n<0 is.
+	ReadDiscard(n int) (int, error)
+	// SizeInput returns the maximum number of bytes BufferedData can store.
+	SizeInput() int
+	// BufferedData returns unread bytes without consuming them. data1 is non-empty when unread data is not contiguous
+	// and contains data immediately following data0. Ring and ping-pong buffers are typical data1!=nil returners.
+	// Slices must stay valid until next Read, ReadDiscard, LinearizeInput or reset of ReaderBuffered. err should be same error Read would return.
+	BufferedData() (data0, data1 []byte, err error)
+	// LinearizeInput moves unread bytes so BufferedData returns them all in data0. Needed to have contiguous input
+	// to things like cryptographic primitives that require contiguous data. Returns true if data moved.
+	LinearizeInput() bool
+}
+
 // IPProto represents the IP protocol number.
 type IPProto uint8
 

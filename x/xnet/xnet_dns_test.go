@@ -74,18 +74,26 @@ type dnsTestServer struct {
 // respond answers one query and reports whether the client had one pending.
 // A query for a name not in the zone fails the test.
 func (s *dnsTestServer) respond() bool {
-	t := s.t
-	t.Helper()
+	s.t.Helper()
 	n, err := s.client.EgressEthernet(s.buf[:])
 	if err != nil || n == 0 {
 		return false
 	}
-	txid, port, err := extractDNSTxIDAndPort(s.buf[:n])
+	s.answer(s.buf[:n])
+	return true
+}
+
+// answer feeds the client the reply to query, its frame to the DNS server.
+// A query for a name not in the zone fails the test.
+func (s *dnsTestServer) answer(query []byte) {
+	t := s.t
+	t.Helper()
+	txid, port, err := extractDNSTxIDAndPort(query)
 	if err != nil {
 		t.Fatal("failed to extract DNS txid:", err)
 	}
 	var q dns.Question
-	if _, err = q.Decode(extractDNSPayload(s.buf[:n]), dns.SizeHeader); err != nil {
+	if _, err = q.Decode(extractDNSPayload(query), dns.SizeHeader); err != nil {
 		t.Fatal("failed to decode question:", err)
 	}
 	s.queries++
@@ -109,7 +117,6 @@ func (s *dnsTestServer) respond() bool {
 	if err = s.client.IngressEthernet(pkt); err != nil {
 		t.Fatal("client Demux failed:", err)
 	}
-	return true
 }
 
 func newDNSTestClient(t *testing.T) *StackAsync {

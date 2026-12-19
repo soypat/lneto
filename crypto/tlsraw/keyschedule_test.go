@@ -2,6 +2,10 @@ package tlsraw
 
 import (
 	"bytes"
+	"crypto/hkdf"
+	"crypto/sha256"
+	"crypto/sha512"
+	"hash"
 	"testing"
 
 	"github.com/soypat/lneto"
@@ -128,4 +132,45 @@ func (*recorderAEAD) Seal(dst, nonce, plaintext, additionalData []byte) []byte {
 }
 func (*recorderAEAD) Open(dst, nonce, ciphertext, additionalData []byte) ([]byte, error) {
 	panic("unused")
+}
+
+// TestUpdateTrafficSecret checks two generations of RFC 8446 7.2 updates in place against
+// crypto/hkdf, and that the new secret is left nowhere in the schedule.
+func TestUpdateTrafficSecret(t *testing.T) {
+	for _, h := range []func() hash.Hash{sha256.New, sha512.New384} {
+		var ks KeySchedule
+		if err := ks.Configure(h(), h(), true); err != nil {
+			t.Fatal(err)
+		}
+		secret := make([]byte, ks.Size())
+		for i := range secret {
+			secret[i] = byte(i + 1)
+		}
+		for gen := 1; gen <= 2; gen++ {
+			want := hkdfExpandLabel(t, h, secret, "traffic upd")
+			ks.UpdateTrafficSecret(secret)
+			if !bytes.Equal(secret, want) {
+				t.Fatalf("size %d generation %d: got %x, want %x", ks.Size(), gen, secret, want)
+			} else if bytes.Contains(scheduleBytes(&ks), secret) {
+				t.Errorf("size %d generation %d: secret left in the key schedule", ks.Size(), gen)
+			}
+		}
+		allocs := testing.AllocsPerRun(10, func() { ks.UpdateTrafficSecret(secret) })
+		if allocs != 0 {
+			t.Errorf("size %d: UpdateTrafficSecret allocs=%v, want 0", ks.Size(), allocs)
+		}
+	}
+}
+
+// hkdfExpandLabel is HKDF-Expand-Label of RFC 8446 7.1 with an empty context, built on crypto/hkdf.
+func hkdfExpandLabel(t *testing.T, h func() hash.Hash, secret []byte, label string) []byte {
+	full := "tls13 " + label
+	info := []byte{0, byte(len(secret)), byte(len(full))}
+	info = append(info, full...)
+	info = append(info, 0)
+	out, err := hkdf.Expand(h, secret, string(info), len(secret))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
 }

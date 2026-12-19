@@ -3,8 +3,10 @@ package lneto_test
 import (
 	"bytes"
 	"encoding/binary"
+	"io/fs"
 	"math/rand"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/soypat/lneto"
@@ -171,6 +173,26 @@ func TestNoDeps(t *testing.T) {
 	}
 	if bytes.Contains(data, []byte("require")) {
 		t.Fatal("no dependencies allowed in lneto")
+	}
+}
+
+// TestNoStringerMaps guards against stringer's map for sparse values, which TinyGo
+// builds on the heap at startup. Drop such a type from go:generate and hand write a switch.
+func TestNoStringerMaps(t *testing.T) {
+	err := filepath.WalkDir(".", func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || d.Name() != "stringers.go" {
+			return err
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		} else if bytes.Contains(data, []byte("map[")) {
+			t.Errorf("%s: stringer emitted a map", path)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 }
 

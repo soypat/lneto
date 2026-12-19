@@ -50,7 +50,11 @@ const (
 	ctlScratchShift, ctlScratchMask = 25, 0xf
 	// Bit 29 makes the multipart sink discard part content.
 	ctlDiscardShift, ctlDiscardMask = 29, 0x1
-	// Next knob starts at bit 30.
+	// Bits 30..31 limit the multipart parts accepted, 0 for a limit data cannot reach.
+	ctlMaxPartsShift, ctlMaxPartsMask = 30, 0x3
+	// Bit 32 parses the query into the form too, bit 33 ahead of the body.
+	ctlFormQueryShift, ctlFormQueryFirstShift, ctlFormMask = 32, 33, 0x1
+	// Next knob starts at bit 34.
 )
 
 // Handler operations, selected by the ctlHandlerOps field. Values are frozen:
@@ -222,6 +226,14 @@ func FuzzHandleRequest(f *testing.F) {
 // both of which decode percent escapes in place over caller memory.
 func FuzzQueryAndForm(f *testing.F) {
 	addSeeds(f)
+	// The shared seeds' zero ctrl refuses a form header with 431, so these size
+	// the buffers to reach the body, alone and joined to the query either way.
+	const fits = ctlBufMask<<ctlReqBufShift | 1<<ctlKVCapShift | ctlScratchMask<<ctlScratchShift
+	form := []byte("POST /fuzz?q=%31&b HTTP/1.1\r\nHost: h\r\nContent-Type: application/x-www-form-urlencoded\r\n" +
+		"Content-Length: 12\r\n\r\na=1&b+c=%20&")
+	f.Add(uint64(fits), form)
+	f.Add(uint64(fits|1<<ctlFormQueryShift), form)
+	f.Add(uint64(fits|1<<ctlFormQueryShift|1<<ctlFormQueryFirstShift), form)
 	f.Fuzz(func(t *testing.T, ctrl uint64, data []byte) {
 		if len(data) > maxFuzzInput {
 			return
@@ -229,6 +241,8 @@ func FuzzQueryAndForm(f *testing.F) {
 		exch, _ := fuzzExchange(t, ctrl, data)
 		decoded := ctlField(ctrl, ctlDecodeShift, ctlDecodeMask) != 0
 		scratchLen := 8 + int(ctlField(ctrl, ctlScratchShift, ctlScratchMask))*16
+		parseURL := ctlField(ctrl, ctlFormQueryShift, ctlFormMask) != 0
+		queryFirst := ctlField(ctrl, ctlFormQueryFirstShift, ctlFormMask) != 0
 
 		Handle(exch, fuzzMux(func(exch *Exchange) {
 			// Every pair the iterator yields must be reachable by name, or the
@@ -251,8 +265,42 @@ func FuzzQueryAndForm(f *testing.F) {
 
 			var form httpraw.Form
 			buf := make([]byte, scratchLen)
-			if err := exch.RequestParseForm(&form, false, false); err != nil {
+			form.Reset(buf[:0], len(buf))
+			form.EnableBufferGrowth(false)
+			if err := exch.RequestParseForm(&form, parseURL, queryFirst); err != nil {
 				return
+			}
+			// The form must hold the pairs of its sources, read off the wire here.
+			var sources [2][]byte
+			if length, _, _ := exch.RequestContentLength(); length > 0 && exch.RequestContentType() != nil {
+				body := data[exch.RequestHeaderV1Raw().BufferParsed():]
+				if length > int64(len(body)) {
+					t.Fatalf("form parsed from %d of the %d body bytes declared", len(body), length)
+				}
+				sources[0] = body[:length]
+			}
+			if parseURL {
+				sources[1] = exch.RequestQuery()
+			}
+			if queryFirst {
+				sources[0], sources[1] = sources[1], sources[0]
+			}
+			pair := 0
+			for _, source := range sources {
+				key, val, rest := httpraw.NextQueryPair(source)
+				for ; key != nil; key, val, rest = httpraw.NextQueryPair(rest) {
+					if pair >= form.Len() {
+						t.Fatalf("form holds %d pairs, missing %q of %q", form.Len(), key, sources)
+					}
+					k, v := form.Pair(pair)
+					if !bytes.Equal(k, key) || !bytes.Equal(v, val) || (v == nil) != (val == nil) {
+						t.Fatalf("pair %d: want %q=%#v, got %q=%#v of %q", pair, key, val, k, v, sources)
+					}
+					pair++
+				}
+			}
+			if pair != form.Len() {
+				t.Fatalf("want %d pairs, got %d of %q", pair, form.Len(), sources)
 			}
 			total := 0
 			lens := make([]int, form.Len())
@@ -299,6 +347,14 @@ func (c *countSink) Close() error {
 // unknown length through a buffer the caller sized.
 func FuzzMultipart(f *testing.F) {
 	addSeeds(f)
+	// The shared seeds' zero ctrl refuses a multipart header with 431, so these
+	// size the buffers to reach the body, without and with a limit of one part.
+	const fits = ctlBufMask<<ctlReqBufShift | 1<<ctlKVCapShift | ctlScratchMask<<ctlScratchShift
+	twoParts := []byte("POST /fuzz HTTP/1.1\r\nHost: h\r\nContent-Type: multipart/form-data; boundary=b\r\n\r\n" +
+		"--b\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nbody\r\n" +
+		"--b\r\nContent-Disposition: form-data; name=\"g\"; filename=\"h\"\r\n\r\nbody\r\n--b--\r\n")
+	f.Add(uint64(fits), twoParts)
+	f.Add(uint64(fits|1<<ctlMaxPartsShift), twoParts)
 	f.Fuzz(func(t *testing.T, ctrl uint64, data []byte) {
 		if len(data) > maxFuzzInput {
 			return
@@ -306,10 +362,16 @@ func FuzzMultipart(f *testing.F) {
 		exch, _ := fuzzExchange(t, ctrl, data)
 		discard := ctlField(ctrl, ctlDiscardShift, ctlDiscardMask) != 0
 		bufLen := 16 + int(ctlField(ctrl, ctlScratchShift, ctlScratchMask))*16
+		maxParts := int(ctlField(ctrl, ctlMaxPartsShift, ctlMaxPartsMask))
+		if maxParts == 0 {
+			maxParts = len(data)/len("--b\n\n") + 1
+		}
 
 		Handle(exch, fuzzMux(func(exch *Exchange) {
 			var sinks []*countSink
-			_, err := exch.ReadMultiparts(nil, make([]byte, bufLen), func(hdr *httpraw.MultipartHeader) io.WriteCloser {
+			newSinks := 0
+			n, err := exch.ReadMultiparts(make([]MultipartSink, maxParts), make([]byte, bufLen), func(hdr *httpraw.MultipartHeader) io.WriteCloser {
+				newSinks++
 				if discard {
 					return nil
 				}
@@ -317,6 +379,9 @@ func FuzzMultipart(f *testing.F) {
 				sinks = append(sinks, sink)
 				return sink
 			})
+			if newSinks != n {
+				t.Fatalf("newSink called %d times for %d parts, limit %d", newSinks, n, maxParts)
+			}
 			if err != nil {
 				return // Sinks are left for the caller to deal with on error.
 			}

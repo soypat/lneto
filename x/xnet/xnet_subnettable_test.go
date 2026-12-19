@@ -80,7 +80,7 @@ func TestStackAsync_ListenerSynAckAddressedToClient(t *testing.T) {
 		t.Fatal(err)
 	}
 	var listener tcp.Listener
-	if err = listener.Reset(svPort, pool); err != nil {
+	if err = listener.Reset(svPort, pool, sv.ListenerISS()); err != nil {
 		t.Fatal(err)
 	}
 	if err = sv.RegisterListenerTCP(&listener); err != nil {

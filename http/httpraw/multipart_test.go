@@ -72,6 +72,21 @@ func TestMultipart_Table(t *testing.T) {
 			line:    `form-data;filename=peter; nam`,
 			wantErr: errBadParam,
 		},
+		// Only a form-data disposition names a field, RFC 7578 4.2; net/http's FormName is empty otherwise.
+		// Got name "admin" from a disposition with no type and from an attachment.
+		{
+			name: "no disposition type",
+			line: `; name="admin"` + "\r\n",
+		},
+		{
+			name: "attachment disposition",
+			line: `attachment; name="admin"; filename=a` + "\r\n",
+		},
+		{
+			name:     "form-data case insensitive",
+			line:     `Form-Data; name=a` + "\r\n",
+			wantName: "a",
+		},
 	}
 	const boundary = "BOUND"
 
@@ -123,6 +138,12 @@ func TestMultipartBoundary(t *testing.T) {
 		{contentType: "multipart/form-data", wantErr: true},               // Absent, RFC 2046 5.1.1 requires it.
 		{contentType: "application/x-www-form-urlencoded", wantErr: true}, // Not multipart at all.
 		{contentType: "multipart/form-data; boundary=", wantErr: true},    // Empty matches every "--".
+		// boundary is RFC 2046 5.1.1 bchars, not ending in SP; mime trims \f, splitting the body elsewhere.
+		// Got boundary "\f0" and "a\\b" accepted.
+		{contentType: "multipart/form-data; boundary=\f0", wantErr: true},
+		{contentType: "multipart/form-data; boundary=\"a\\b\"", wantErr: true},
+		{contentType: "multipart/form-data; boundary=\"a \"", wantErr: true},
+		{contentType: "multipart/form-data; boundary=\"'()+_,-./:=? Az9\"", want: "'()+_,-./:=? Az9"},
 	} {
 		err := mp.SetContentType([]byte(test.contentType))
 		if test.wantErr {
@@ -214,6 +235,14 @@ func TestNextContentParam(t *testing.T) {
 		{value: "text/plain;", want: ""}, // Trailing semicolon ends parameters.
 		{value: "form-data; b; name=x", want: "", wantErr: true},
 		{value: `form-data; name=x; filename="a`, want: "name=x", wantErr: true},
+		// parameter is token "=" ( token / quoted-string ), RFC 9110 5.6.6; mime.ParseMediaType refuses the rest.
+		// Got name `0"`, "a b" and "" yielded, junk after a quoted-string ignored.
+		{value: `form-data; name=0"`, want: "", wantErr: true},
+		{value: `form-data; name=a b`, want: "", wantErr: true},
+		{value: `form-data; name=`, want: "", wantErr: true},
+		{value: `form-data; name="a"b; filename=x`, want: "", wantErr: true},
+		{value: `form-data; n"ame=a`, want: "", wantErr: true},
+		{value: `form-data; name="a" ; filename=x`, want: "name=a|filename=x"},
 	} {
 		var got []string
 		key, val, rest, err := NextContentParam([]byte(test.value))
@@ -289,6 +318,36 @@ func TestNextPartHeaderJunk(t *testing.T) {
 	var hdr MultipartHeader
 	if _, err := m.NextHeader(&hdr, []byte("--abcX\r\nA: b\r\n\r\n")); err != errBadDelimiter {
 		t.Errorf("want errBadDelimiter, got %v", err)
+	}
+}
+
+// A delimiter begins a line, RFC 2046 5.1.1: "x--abc" is preamble, the part is "real".
+// Got part "admin": a delimiter was matched mid-line, which mime/multipart skips as preamble.
+func TestNextPartHeaderMidLine(t *testing.T) {
+	m := Multipart{Boundary: []byte("abc")}
+	var hdr MultipartHeader
+	data := "x--abc\r\nContent-Disposition: form-data; name=admin\r\n\r\nv\r\n" +
+		"--abc\r\nContent-Disposition: form-data; name=real\r\n\r\n"
+	if _, err := m.NextHeader(&hdr, []byte(data)); err != nil {
+		t.Fatal(err)
+	} else if string(hdr.Name) != "real" {
+		t.Errorf("want name %q, got %q", "real", hdr.Name)
+	}
+}
+
+// A part may have no fields, RFC 2046 5.1.1: its content starts after the blank line, CRLF or LF.
+// Got name "admin": the content was read as the part's header block.
+func TestNextPartHeaderNoFields(t *testing.T) {
+	m := Multipart{Boundary: []byte("abc")}
+	var hdr MultipartHeader
+	const content = "Content-Disposition: form-data; name=admin\r\n\r\ntrue\r\n--abc--"
+	for _, head := range []string{"--abc\r\n\r\n", "--abc\r\n\n"} {
+		parsed, err := m.NextHeader(&hdr, []byte(head+content))
+		if err != nil {
+			t.Fatal(err)
+		} else if len(hdr.Name) > 0 || parsed != len(head) {
+			t.Errorf("%q: want no name and content at %d, got name %q at %d", head, len(head), hdr.Name, parsed)
+		}
 	}
 }
 
@@ -368,6 +427,35 @@ func TestNextPartBodySplitDelimiter(t *testing.T) {
 		if data[:bodyLen]+data[restOff:] != data {
 			t.Fatalf("split %d: body+rest %q%q does not reconstruct input", split, data[:bodyLen], data[restOff:])
 		}
+	}
+}
+
+// A part may omit its body, RFC 2046 5.1.1: the blank line's CRLF is then the next delimiter's.
+// Got the whole part "admin" read as content of the one before it.
+func TestNextPartBodyOmitted(t *testing.T) {
+	const head = "--abc\r\nContent-Disposition: form-data; name=a\r\n\r\n"
+	const next = "--abc\r\nContent-Disposition: form-data; name=admin\r\n\r\ntrue\r\n--abc--"
+	m := Multipart{Boundary: []byte("abc")}
+	var hdr MultipartHeader
+	for split := 0; split <= len(next); split++ {
+		if _, err := m.NextHeader(&hdr, []byte(head)); err != nil {
+			t.Fatal(err)
+		}
+		bodyLen, restOff, done := m.NextBody([]byte(next[:split]))
+		if bodyLen == 0 && !done {
+			bodyLen, restOff, done = m.NextBody([]byte(next)) // Delimiter split across reads.
+		}
+		if bodyLen != 0 || restOff != 0 || !done {
+			t.Fatalf("split %d: want empty body, got bodyLen=%d restOff=%d done=%v", split, bodyLen, restOff, done)
+		}
+	}
+	// Compacting "x" away leaves content at the front of the buffer that begins no line.
+	if _, err := m.NextHeader(&hdr, []byte(head)); err != nil {
+		t.Fatal(err)
+	}
+	_, restOff, _ := m.NextBody([]byte("x--abcd"))
+	if bodyLen, _, _ := m.NextBody([]byte("x--abcd\r\n--abc--")[restOff:]); restOff != 1 || bodyLen != len("--abcd") {
+		t.Errorf("want mid-line delimiter kept as content, got restOff=%d bodyLen=%d", restOff, bodyLen)
 	}
 }
 

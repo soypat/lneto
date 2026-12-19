@@ -10,6 +10,9 @@ of more branching.
 
 package tlsraw
 
+import "strconv"
+
+// AlertDescription is left out: its sparse values make stringer emit a map. See [AlertDescription.String].
 //go:generate stringer -type=ContentType,HandshakeType,AlertLevel,NamedGroup,SignatureScheme,CipherSuite -linecomment -output stringers.go .
 
 // Sizes of fixed length headers and the record size limits of RFC 8446 5.2.
@@ -144,6 +147,71 @@ const (
 	AlertCertificateRequired          AlertDescription = 116 // certificate_required
 	AlertNoApplicationProtocol        AlertDescription = 120 // no_application_protocol
 )
+
+func (alert AlertDescription) Error() string {
+	return alert.String()
+}
+
+// String returns the alert's RFC 8446 name. Hand written: stringer would emit a map, built on the heap at startup on TinyGo.
+func (alert AlertDescription) String() string {
+	switch alert {
+	case AlertCloseNotify:
+		return "close_notify"
+	case AlertUnexpectedMessage:
+		return "unexpected_message"
+	case AlertBadRecordMAC:
+		return "bad_record_mac"
+	case AlertRecordOverflow:
+		return "record_overflow"
+	case AlertHandshakeFailure:
+		return "handshake_failure"
+	case AlertBadCertificate:
+		return "bad_certificate"
+	case AlertUnsupportedCertificate:
+		return "unsupported_certificate"
+	case AlertCertificateRevoked:
+		return "certificate_revoked"
+	case AlertCertificateExpired:
+		return "certificate_expired"
+	case AlertCertificateUnknown:
+		return "certificate_unknown"
+	case AlertIllegalParameter:
+		return "illegal_parameter"
+	case AlertUnknownCA:
+		return "unknown_ca"
+	case AlertAccessDenied:
+		return "access_denied"
+	case AlertDecodeError:
+		return "decode_error"
+	case AlertDecryptError:
+		return "decrypt_error"
+	case AlertProtocolVersion:
+		return "protocol_version"
+	case AlertInsufficientSecurity:
+		return "insufficient_security"
+	case AlertInternalError:
+		return "internal_error"
+	case AlertInappropriateFallback:
+		return "inappropriate_fallback"
+	case AlertUserCanceled:
+		return "user_canceled"
+	case AlertMissingExtension:
+		return "missing_extension"
+	case AlertUnsupportedExtension:
+		return "unsupported_extension"
+	case AlertUnrecognizedName:
+		return "unrecognized_name"
+	case AlertBadCertificateStatusResponse:
+		return "bad_certificate_status_response"
+	case AlertUnknownPSKIdentity:
+		return "unknown_psk_identity"
+	case AlertCertificateRequired:
+		return "certificate_required"
+	case AlertNoApplicationProtocol:
+		return "no_application_protocol"
+	}
+	return "AlertDescription(" + strconv.Itoa(int(alert)) + ")"
+}
 
 // Protocol versions as they appear on the wire.
 const (

@@ -388,28 +388,31 @@ func (c *Client) handleReconfigure(frm Frame) error {
 
 // setOptions parses all DHCPv6 options in frm and stores relevant values.
 func (c *Client) setOptions(frm Frame) error {
-	return frm.ForEachOption(func(_ int, code OptCode, data []byte) error {
-		switch code {
-		case OptServerID:
-			c.serverDUID = append(c.serverDUID[:0], data...)
-		case OptIANA:
-			c.parseIANA(data)
-		case OptIAPD:
-			c.parseIAPD(data)
-		case OptDNSServers:
-			if len(c.dns) > 0 || len(data)%16 != 0 {
-				break // skip if already populated or malformed
-			}
-			for i := 0; i+16 <= len(data) && len(c.dns) < c.limits.MaxDNSServers; i += 16 {
-				c.dns = append(c.dns, netip.AddrFrom16([16]byte(data[i:i+16])))
-			}
-		case OptDomainList:
-			c.parseDomainSearch(data)
-		case OptNTPServer:
-			c.parseNTPServer(data)
+	// A method value, not a closure: TinyGo allocates a closure that captures c.
+	return frm.ForEachOption(c.setOption)
+}
+
+func (c *Client) setOption(_ int, code OptCode, data []byte) error {
+	switch code {
+	case OptServerID:
+		c.serverDUID = append(c.serverDUID[:0], data...)
+	case OptIANA:
+		c.parseIANA(data)
+	case OptIAPD:
+		c.parseIAPD(data)
+	case OptDNSServers:
+		if len(c.dns) > 0 || len(data)%16 != 0 {
+			break // skip if already populated or malformed
 		}
-		return nil
-	})
+		for i := 0; i+16 <= len(data) && len(c.dns) < c.limits.MaxDNSServers; i += 16 {
+			c.dns = append(c.dns, netip.AddrFrom16([16]byte(data[i:i+16])))
+		}
+	case OptDomainList:
+		c.parseDomainSearch(data)
+	case OptNTPServer:
+		c.parseNTPServer(data)
+	}
+	return nil
 }
 
 func (c *Client) parseIAPD(data []byte) {

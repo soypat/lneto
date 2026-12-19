@@ -3,15 +3,19 @@ package rfc8448
 import (
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/ecdh"
 	"crypto/sha256"
 	"errors"
 	"hash"
+	"io"
 
+	"github.com/soypat/lneto"
 	"github.com/soypat/lneto/crypto/internal/lcrypto"
 )
 
 var (
 	_ lcrypto.AEADCipher = (*gcmAEAD)(nil)
+	_ lcrypto.Exchanger  = (*x25519)(nil)
 )
 
 // errUnkeyed is returned by Open on a cipher that has not been keyed with Rekey.
@@ -84,3 +88,70 @@ func (g *gcmAEAD) Rekey(key []byte) error {
 // old state is left to the garbage collector. Only an in-house AES-GCM can
 // honour this method fully.
 func (g *gcmAEAD) Zeroize() { g.aead = nil }
+
+// NewX25519 returns an unkeyed x25519 Exchanger. Its private key is the first 32 bytes
+// read from rand, so rand over [ClientPriv] or [ServerPriv] reproduces the trace's shares.
+func NewX25519() lcrypto.Exchanger { return new(x25519) }
+
+const x25519Size = 32 // Private key, share and shared secret length.
+
+// x25519 adapts crypto/ecdh X25519 to [lcrypto.Exchanger]. It reads the private key
+// from rand itself: ecdh.Curve.GenerateKey does not consume rand deterministically.
+// Unkeyed, ClientShared fails with [lneto.ErrBadState].
+type x25519 struct {
+	priv *ecdh.PrivateKey
+}
+
+// ClientGenerateRekey leaves x unkeyed on error.
+func (x *x25519) ClientGenerateRekey(dstClientShare []byte, rand io.Reader) (int, error) {
+	x.priv = nil
+	if len(dstClientShare) < x25519Size {
+		return 0, lneto.ErrShortBuffer
+	}
+	var scalar [x25519Size]byte
+	_, err := io.ReadFull(rand, scalar[:])
+	if err == nil {
+		x.priv, err = ecdh.X25519().NewPrivateKey(scalar[:])
+	}
+	clear(scalar[:])
+	if err != nil {
+		return 0, err
+	}
+	return copy(dstClientShare, x.priv.PublicKey().Bytes()), nil
+}
+
+func (x *x25519) ServerSharedRekey(dstServerShare, dstShared, clientShare []byte, rand io.Reader) (nShare, nShared int, err error) {
+	if len(dstShared) < x25519Size {
+		return 0, 0, lneto.ErrShortBuffer
+	}
+	nShare, err = x.ClientGenerateRekey(dstServerShare, rand)
+	if err == nil {
+		nShared, err = x.ClientShared(dstShared, clientShare)
+	}
+	if err != nil {
+		return 0, 0, err
+	}
+	return nShare, nShared, nil
+}
+
+func (x *x25519) ClientShared(dstShared, serverShare []byte) (int, error) {
+	if x.priv == nil {
+		return 0, lneto.ErrBadState
+	} else if len(dstShared) < x25519Size {
+		return 0, lneto.ErrShortBuffer
+	}
+	peer, err := ecdh.X25519().NewPublicKey(serverShare)
+	if err != nil {
+		return 0, err
+	}
+	shared, err := x.priv.ECDH(peer)
+	if err != nil {
+		return 0, err
+	}
+	n := copy(dstShared, shared)
+	clear(shared)
+	return n, nil
+}
+
+// Zeroize drops the key, leaving it to the garbage collector: crypto/ecdh offers no wipe.
+func (x *x25519) Zeroize() { x.priv = nil }
