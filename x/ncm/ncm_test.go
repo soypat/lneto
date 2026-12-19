@@ -29,19 +29,23 @@ func frame(n int, fill byte) []byte { return bytes.Repeat([]byte{fill}, n) }
 // index and length pairs. It adds no terminator. Datagram bytes are their entry number.
 func build(size, ndp int, entries ...[2]int) []byte {
 	b := make([]byte, size)
+	// Datagrams go first so that one placed over a header does not corrupt it.
+	for i, e := range entries {
+		if e[0] != 0 && e[0]+e[1] <= size {
+			copy(b[e[0]:], frame(e[1], byte(i+1)))
+		}
+	}
 	copy(b, "NCMH")
 	binary.LittleEndian.PutUint16(b[4:], sizeNTH)
 	binary.LittleEndian.PutUint16(b[8:], uint16(size))
 	binary.LittleEndian.PutUint16(b[10:], uint16(ndp))
 	copy(b[ndp:], "NCM0")
 	binary.LittleEndian.PutUint16(b[ndp+4:], uint16(sizeNDPHeader+sizeEntry*(len(entries)+1)))
+	clear(b[ndp+6 : ndp+sizeNDPHeader+sizeEntry*(len(entries)+1)])
 	for i, e := range entries {
 		at := ndp + sizeNDPHeader + i*sizeEntry
 		binary.LittleEndian.PutUint16(b[at:], uint16(e[0]))
 		binary.LittleEndian.PutUint16(b[at+2:], uint16(e[1]))
-		if e[0] != 0 && e[0]+e[1] <= size {
-			copy(b[e[0]:], frame(e[1], byte(i+1)))
-		}
 	}
 	return b
 }
@@ -174,6 +178,23 @@ func TestValidateSize(t *testing.T) {
 func TestNewBlockShort(t *testing.T) {
 	if _, err := NewBlock(make([]byte, sizeNTH+sizeNDPHeader+2*sizeEntry-1)); err != lneto.ErrTruncatedFrame {
 		t.Errorf("got %v", err)
+	}
+	// A zero Block must fail validation, not panic.
+	var v lneto.Validator
+	Block{}.ValidateSize(&v)
+	if err := v.ErrPop(); err != lneto.ErrTruncatedFrame {
+		t.Errorf("zero Block: got %v", err)
+	}
+}
+
+func TestRawData(t *testing.T) {
+	b := build(256, 12, [2]int{64, 60})
+	blk, err := NewBlock(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if raw := blk.RawData(); &raw[0] != &b[0] || len(raw) != len(b) {
+		t.Error("RawData is not the buffer the block was created with")
 	}
 }
 
