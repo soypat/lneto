@@ -513,9 +513,11 @@ func (conn *Conn) Demux(buf []byte, off int) (err error) {
 	}
 	conn.trace("tcpconn.Recv", slog.Uint64("lport", uint64(conn.h.LocalPort())), slog.Uint64("rport", uint64(conn.h.remotePort)))
 	prevState := conn.h.State()
+	// An active open is still unanswered in SYN-SENT, or in SYN-RECEIVED after a simultaneous open.
+	dialing := prevState == StateSynSent || prevState == StateSynRcvd && conn.h.scb.StatePrevious() == StateSynSent
 	err = conn.h.Recv(buf[off:])
 	if err != nil {
-		if err == net.ErrClosed && prevState == StateSynSent {
+		if err == net.ErrClosed && dialing {
 			conn.abortErr = lneto.ErrConnRefused
 		}
 		if conn.h.scb.RSTReturnedToListen() {

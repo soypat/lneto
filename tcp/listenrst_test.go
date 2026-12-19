@@ -3,6 +3,7 @@ package tcp
 import (
 	"bytes"
 	"fmt"
+	"net/netip"
 	"testing"
 
 	"github.com/soypat/lneto"
@@ -149,6 +150,26 @@ func TestConn_ListenCloseRacesRST(t *testing.T) {
 	lrConnRecv(t, conn, 3, 1001, Segment{SEQ: 900, WND: 512, Flags: FlagSYN})
 	if st := conn.State(); st != StateClosed {
 		t.Fatal("closed listener did not reach CLOSED:", st)
+	}
+}
+
+// TestConn_SimultaneousOpenRefusedErr verifies a refused simultaneous open reports
+// [lneto.ErrConnRefused], like a RST in SYN-SENT does.
+func TestConn_SimultaneousOpenRefusedErr(t *testing.T) {
+	conn := newConfiguredConn(t)
+	if err := conn.OpenActive(80, netip.MustParseAddrPort("10.0.0.2:1000"), 100); err != nil {
+		t.Fatal(err)
+	}
+	lrSend(t, &conn.h) // SYN.
+	if err := lrConnRecv(t, conn, 2, 1000, Segment{SEQ: 500, WND: 512, Flags: FlagSYN}); err != nil || conn.State() != StateSynRcvd {
+		t.Fatal("simultaneous SYN:", err, conn.State())
+	}
+	lrConnRecv(t, conn, 2, 1000, Segment{SEQ: 501, Flags: FlagRST})
+	if conn.State() != StateClosed {
+		t.Fatal("want CLOSED after RST, got", conn.State())
+	}
+	if err := conn.Err(); err != lneto.ErrConnRefused {
+		t.Errorf("Err() = %v, want %v", err, lneto.ErrConnRefused)
 	}
 }
 
