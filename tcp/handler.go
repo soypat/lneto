@@ -236,8 +236,23 @@ func (h *Handler) Abort() {
 	h.reset(0, 0, 0)
 }
 
-// isAborted reports whether connection state was discarded. Only [Handler.reset] clears
-// remotePort, and clean closes never reset: zero remotePort means aborted or never connected.
+// enactListenRST forgets the peer whose RST returned a passive open to LISTEN, so that others can connect.
+func (h *Handler) enactListenRST() {
+	if h.closing {
+		h.Abort() // Close raced the RST.
+		return
+	}
+	h.remotePort = 0
+	h.peerOfferedWS = false
+	h.wndShiftPeer = 0
+	h.reasm.clear()
+	if h.policyEnabled() {
+		h.policy.Reset()
+	}
+}
+
+// isAborted reports whether connection state was discarded. Clean closes never clear remotePort:
+// zero remotePort means aborted, never connected or returned to LISTEN by a RST.
 func (h *Handler) isAborted() bool { return h.remotePort == 0 }
 
 // isReleased checks if data can no longer observe buffered data: aborted or read size shut down, so may be recycled.
@@ -306,6 +321,8 @@ func (h *Handler) Recv(incomingPacket []byte) error {
 		if h.scb.State() == StateClosed {
 			h.Abort()           // Closed by RST: do not leave Handler armed to resend SYN.
 			err = net.ErrClosed // Signal caller to tear down.
+		} else if h.scb.RSTReturnedToListen() {
+			h.enactListenRST()
 		}
 		return err
 	}
