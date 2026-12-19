@@ -214,21 +214,21 @@ func (s *StackAsync) MTU() int {
 }
 
 func (s *StackAsync) Reset(cfg StackConfig) (err error) {
+	return s.resetUpper(&cfg)
+}
+
+func (s *StackAsync) resetUpper(cfg *StackConfig) (err error) {
 	ipv6Enabled := cfg.IPv6Stack != nil
 	if cfg.RandSeed == 0 || cfg.Hostname == "" || cfg.PassivePeers > 255 {
 		return lneto.ErrInvalidConfig
 	} else if !internal.IsZeroed(cfg.StaticAddress6) && !ipv6Enabled {
 		return lneto.ErrBug // Forgot to EnableIPv6 after setting static IPv6 address.
 	}
-	mac := cfg.HardwareAddress
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.prng = uint32(cfg.RandSeed)
 	s.hostname = cfg.Hostname
 	s.log = cfg.Logger
-	// Treat last character of hostname as number.
-	id := cfg.id()
-	linkNodes := 2 // ARP and IPv4 nodes
 	s.ipv6enabled = ipv6Enabled
 	s.stack6 = nil
 	s.mono.Config(cfg.Nanotime)
@@ -247,14 +247,23 @@ func (s *StackAsync) Reset(cfg StackConfig) (err error) {
 	}
 
 	if s.ipv6enabled {
-		linkNodes = 3 // IPv6
-		err = cfg.IPv6Stack.Reset6(&cfg)
+		err = cfg.IPv6Stack.Reset6(cfg)
 		if err != nil {
 			s.ipv6enabled = false
 			return err
 		}
 	}
 	s.stack6 = cfg.IPv6Stack
+	return s.resetLower(cfg)
+}
+
+func (s *StackAsync) resetLower(cfg *StackConfig) (err error) {
+	id := cfg.id()
+	mac := cfg.HardwareAddress
+	linkNodes := 2
+	if s.ipv6enabled {
+		linkNodes = 3
+	}
 	ecfg := internet.StackEthernetConfig{
 		MTU:         int(cfg.MTU),
 		MaxNodes:    linkNodes,
