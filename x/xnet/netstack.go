@@ -133,7 +133,7 @@ func (netstack *Netstack) EnableICMP(enabled bool) error {
 func (netstack *Netstack) EnableDHCP(ctx context.Context, enabled bool, requestAddr netip.Addr) (assigned netip.Addr, routerGW netip.Addr, subnetBits int, err error) {
 	var addr [4]byte
 	if !enabled {
-		netstack.stack.dhcp.Reset()
+		netstack.stack.dhcp.Abort()
 		return netip.Addr{}, netip.Addr{}, 0, nil
 	} else if requestAddr.Is4() {
 		addr = requestAddr.As4()

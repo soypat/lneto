@@ -710,7 +710,7 @@ func (pc *PacketBreakdown) CaptureDHCPv4(dst []Frame, pkt []byte, bitOffset int)
 				field.Class = FieldClassOperation
 
 			// Identifier options.
-			case dhcpv4.OptClientIdentifier, dhcpv4.OptClientIdentifier1:
+			case dhcpv4.OptClientIdentifier, dhcpv4.OptVendorClassIdentifier:
 				field.Class = FieldClassText
 				for _, c := range data {
 					if c < 32 || c > 127 { // If clientID is ascii, print as is.

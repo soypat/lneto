@@ -1,15 +1,19 @@
 package xnet
 
 import (
+	"errors"
+	"net"
 	"net/netip"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/soypat/lneto"
 	"github.com/soypat/lneto/dhcp/dhcpv4"
 	"github.com/soypat/lneto/ethernet"
 	"github.com/soypat/lneto/ipv4"
+	"github.com/soypat/lneto/udp"
 )
 
 const dhcpTestMTU = 1500
@@ -246,6 +250,69 @@ func TestStackAsyncDHCP(t *testing.T) {
 			}
 			if got := client.Addr4(); got != tc.want.AssignedAddr4 {
 				t.Errorf("Addr4 after assimilate=%v, want %v", got, tc.want.AssignedAddr4)
+			}
+		})
+	}
+}
+
+func TestStackBlockingDHCP(t *testing.T) {
+	const ipOff, dhcpOff = 14, 14 + 20 + 8
+	svAddr := [4]byte{192, 168, 1, 1}
+	svcfg := dhcpv4.ServerConfig{ServerAddr: svAddr, Gateway: svAddr, Subnet: ipv4.PrefixFrom(svAddr, 24)}
+	isAck := func(opt dhcpv4.OptNum, data []byte) bool {
+		return opt == dhcpv4.OptMessageType && dhcpv4.MessageType(data[0]) == dhcpv4.MsgAck
+	}
+	tests := []struct {
+		name string
+		// onAck may modify the ACK before it reaches the client.
+		onAck   func(client *StackAsync, ack []byte, msgType *byte)
+		wantErr error
+	}{
+		{name: "ack", onAck: func(*StackAsync, []byte, *byte) {}},
+		{name: "nak", wantErr: dhcpv4.ErrNAK, onAck: func(_ *StackAsync, ack []byte, msgType *byte) {
+			*msgType = byte(dhcpv4.MsgNack)
+			ufrm, _ := udp.NewFrame(ack[ipOff+20:])
+			ufrm.SetCRC(0) // Not checked.
+		}},
+		{name: "superseded", wantErr: net.ErrClosed, onAck: func(client *StackAsync, _ []byte, _ *byte) {
+			if err := client.StartDHCPv4Request([4]byte{}); err != nil {
+				t.Error(err)
+			}
+		}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			server, _ := newDHCPServerStack(t, svcfg)
+			client := newDHCPClientStack(t)
+			var buf [dhcpTestMTU + ethernet.MaxOverheadSize]byte
+			pump := func(uint) time.Duration {
+				n, _ := client.EgressEthernet(buf[:])
+				if n > 0 {
+					server.IngressEthernet(buf[:n])
+				}
+				n, _ = server.EgressEthernet(buf[:])
+				if n == 0 {
+					return time.Millisecond
+				}
+				frm, err := dhcpv4.NewFrame(buf[dhcpOff:n])
+				if err != nil {
+					t.Error(err)
+				}
+				frm.ForEachOption(func(_ int, opt dhcpv4.OptNum, data []byte) error {
+					if isAck(opt, data) {
+						tc.onAck(client, buf[:n], &data[0])
+					}
+					return nil
+				})
+				client.IngressEthernet(buf[:n])
+				return lneto.BackoffFlagNop
+			}
+			res, err := client.StackBlocking(pump).DoDHCPv4([4]byte{}, 200*time.Millisecond)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("got err %v, want %v", err, tc.wantErr)
+			}
+			if err == nil && res.AssignedAddr4 != [4]byte{192, 168, 1, 2} {
+				t.Errorf("got address %v", res.AssignedAddr4)
 			}
 		})
 	}

@@ -1,6 +1,7 @@
 package dhcpv4
 
 import (
+	"errors"
 	"unsafe"
 
 	"github.com/soypat/lneto"
@@ -8,25 +9,37 @@ import (
 
 //go:generate stringer -type=OptNum,Op,MessageType,ClientState -linecomment -output stringers.go
 
+// ErrNAK signals the server refused or revoked the lease. A new lease must be requested.
+// Not returned by [Client], which enters [StateClosed] instead. For use by callers of [Client.Peek].
+var ErrNAK = errors.New("dhcpv4: server sent NAK")
+
 // ClientState transition table during request:
 //
 //	StateInit      -> | Send out Discover  | -> StateSelecting
 //	StateSelecting -> |Accept Offer+Request| -> StateRequesting
 //	StateRequesting-> |    Receive Ack     | -> StateBound
+//	StateBound     -> | BeginRenew+Request | -> StateRenewing  -> | Receive Ack | -> StateBound
+//	StateRenewing  -> | BeginRebind+Request| -> StateRebinding -> | Receive Ack | -> StateBound
+//
+// Receiving a Nack while requesting, renewing or rebinding leads to StateClosed.
 type ClientState uint8
 
 const (
-	_ ClientState = iota
-	// On clean slate boot, abort, NAK or decline enter the INIT state.
+	// No exchange and no lease: before first request, after abort or NAK.
+	StateClosed ClientState = iota // closed
+	// On beginning a request after clean slate boot, abort, NAK or decline enter the INIT state.
 	StateInit // init
 	// After sending out a Discover enter SELECTING.
 	StateSelecting // selecting
 	// After receiving a worthy offer and sending out request for offer enter REQUESTING.
 	StateRequesting // requesting
 	// On ACK to Request enter BOUND.
-	StateBound      // bound
-	StateRenewing   // renewing
-	StateRebinding  // rebinding
+	StateBound // bound
+	// On extending the lease with the server that granted it enter RENEWING.
+	StateRenewing // renewing
+	// On extending the lease with any server enter REBINDING.
+	StateRebinding // rebinding
+	// States below are defined by RFC 2131 and not used by Client nor Server.
 	StateInitReboot // init-reboot
 	StateRebooting  // rebooting
 )
@@ -130,8 +143,8 @@ const (
 	OptMaximumMessageSize          OptNum = 57 // DHCP maximum message size
 	OptRenewTimeValue              OptNum = 58 // DHCP renewal (T1) time
 	OptRebindingTimeValue          OptNum = 59 // DHCP rebinding (T2) time
-	OptClientIdentifier            OptNum = 60 // Client identifier
-	OptClientIdentifier1           OptNum = 61 // Client identifier(1)
+	OptVendorClassIdentifier       OptNum = 60 // Vendor class identifier
+	OptClientIdentifier            OptNum = 61 // Client identifier
 
 )
 
@@ -157,4 +170,8 @@ const (
 	MsgInform                      // inform
 )
 
+// Flags is the flags field of the DHCP header. See [Frame.Flags].
 type Flags uint16
+
+// FlagBroadcast asks the server to broadcast its replies to a client with no address yet.
+const FlagBroadcast Flags = 0x8000

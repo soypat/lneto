@@ -46,20 +46,24 @@ func (s StackBlocking) deadlineTO(timeout time.Duration) int64 {
 	return int64(timeout) + s.nanotime()
 }
 
+// DoDHCPv4 obtains a new lease. reqAddr is the address suggested to the server, zero for none.
+// Returns [dhcpv4.ErrNAK] if refused by server and [net.ErrClosed] if aborted or superseded by another request.
+// The lease is not applied to the stack, see [StackAsync.AssimilateDHCPResults].
 func (s StackBlocking) DoDHCPv4(reqAddr [4]byte, timeout time.Duration) (*DHCPResults, error) {
-	err := s.async.StartDHCPv4Request(reqAddr)
+	xid, err := s.async.startDHCPv4(reqAddr)
 	if err != nil {
 		return nil, err
 	}
 	var backoffs uint
 	deadline := s.deadlineTO(timeout)
-	requested := false
-	var lastState dhcpv4.ClientState
+	lastState := dhcpv4.StateInit
 	for ok := true; ok; ok = s.checkDeadline(deadline) == nil {
 		s.async.mu.Lock()
-		state := s.async.dhcp.State()
+		state, active := s.async.dhcp.Peek(xid)
 		s.async.mu.Unlock()
-		if state == lastState {
+		if !active {
+			return nil, net.ErrClosed // Aborted or superseded by another request.
+		} else if state == lastState {
 			s.backoff(backoffs)
 			backoffs++
 			continue
@@ -67,9 +71,8 @@ func (s StackBlocking) DoDHCPv4(reqAddr [4]byte, timeout time.Duration) (*DHCPRe
 		// State change indicates something happened.
 		backoffs = 0
 		lastState = state
-		requested = requested || state > dhcpv4.StateInit
-		if requested && state == dhcpv4.StateInit {
-			return nil, errors.New("DHCP NACK")
+		if state == dhcpv4.StateClosed {
+			return nil, dhcpv4.ErrNAK
 		} else if state == dhcpv4.StateBound {
 			return s.async.ResultDHCP() // DHCP done succesfully.
 		}
