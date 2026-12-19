@@ -61,6 +61,7 @@ lneto is currently being used primarily by embedded developers and those who nee
 - [`lneto/internal`](./internal): Lightweight and flexible ring buffer implementation and debugging primitives.
 - [`lneto/x`](./x): Experimental packages.
     - [`lneto/x/xnet`](./x/xnet/): `net` package like abstractions of stack implementations for ease of reuse. Still in testing phase and likely subject to breaking API change.
+    - [`lneto/x/ncm`](./x/ncm/): USB CDC-NCM transfer block (NTB16) codec, for running a stack over a USB network function. No USB or hardware dependency.
     - [`lneto/x/nts`](./x/nts/): Network Time Security (RFC 8915). NTS-KE key exchange over TLS 1.3 and AEAD-authenticated NTP client/server. Ships no cryptography itself; the caller supplies the mandated `AEAD_AES_SIV_CMAC_256` `cipher.AEAD` implementation.
 
 
