@@ -76,6 +76,9 @@ func NewBlock(buf []byte) (Block, error) {
 // It supports blocks with a single NDP16 and no CRC.
 type Block struct {
 	buf []byte
+	// numDatagram is set by ValidateSize: the number of datagrams plus one,
+	// or 0 for a block that did not pass.
+	numDatagram int
 }
 
 // RawData returns the underlying slice with which the block was created.
@@ -107,15 +110,13 @@ func (blk Block) maxEntries() int {
 	return (int(blk.NDPLength()) - sizeNDPHeader) / sizeEntry
 }
 
-// NumDatagrams returns the number of Ethernet frames in the block.
-// Call only on blocks that passed [Block.ValidateSize].
-func (blk Block) NumDatagrams() (n int) {
-	for max := blk.maxEntries(); n < max; n++ {
-		if off, length := blk.entry(n); off == 0 || length == 0 {
-			break // Null entry, section 3.7.
-		}
+// NumDatagrams returns the number of Ethernet frames in the block, as counted
+// by [Block.ValidateSize]. It panics if the block did not pass validation.
+func (blk Block) NumDatagrams() int {
+	if blk.numDatagram == 0 {
+		panic("ncm: block not validated")
 	}
-	return n
+	return blk.numDatagram - 1
 }
 
 // DatagramOffset returns the offset in the block of the i'th Ethernet frame and its length.
@@ -132,7 +133,8 @@ func (blk Block) Datagram(i int) []byte {
 // ValidateSize checks the whole block: both headers, every entry of the
 // datagram table and that each datagram lies inside the block. After it adds
 // no error all datagrams are safe to read, so no frame of a malformed block
-// needs to be delivered.
+// needs to be delivered. It stores the number of datagrams it found for
+// [Block.NumDatagrams].
 //
 // Entries after the first null entry are ignored, as section 3.7 asks.
 // It is stricter than the specification where that protects the receiver:
@@ -145,69 +147,70 @@ func (blk Block) Datagram(i int) []byte {
 //
 // The overlap check compares each datagram with those before it, so the time
 // taken grows with the square of the number of datagrams.
-func (blk Block) ValidateSize(v *lneto.Validator) {
+func (blk *Block) ValidateSize(v *lneto.Validator) { blk.numDatagram = blk.validate(v) }
+
+// validate returns the number of datagrams plus one, or zero after adding an error to v.
+func (blk Block) validate(v *lneto.Validator) int {
 	b := blk.buf
 	if len(b) < sizeNTH+sizeNDPHeader+2*sizeEntry {
 		v.AddError(lneto.ErrTruncatedFrame)
-		return
+		return 0
 	}
 	if binary.LittleEndian.Uint32(b) != signatureNTH {
 		v.AddError(lneto.ErrInvalidField)
-		return
+		return 0
 	}
 	if n := int(blk.BlockLength()); binary.LittleEndian.Uint16(b[4:]) != sizeNTH || n != 0 && n != len(b) {
 		v.AddError(lneto.ErrInvalidLengthField)
-		return
+		return 0
 	}
 	ndp := int(blk.NDPIndex())
 	if ndp < sizeNTH || ndp%4 != 0 || ndp+sizeNDPHeader+2*sizeEntry > len(b) {
 		v.AddError(lneto.ErrInvalidField)
-		return
+		return 0
 	}
 	switch binary.LittleEndian.Uint32(b[ndp:]) {
 	case signatureNDP:
 	case signatureNDPCRC:
 		v.AddError(lneto.ErrUnsupported)
-		return
+		return 0
 	default:
 		v.AddError(lneto.ErrInvalidField)
-		return
+		return 0
 	}
 	if binary.LittleEndian.Uint16(b[ndp+6:]) != 0 {
 		v.AddError(lneto.ErrUnsupported) // Chained NDP16.
-		return
+		return 0
 	}
 	size := int(blk.NDPLength())
 	if size < sizeNDPHeader+2*sizeEntry || size%4 != 0 || ndp+size > len(b) {
 		v.AddError(lneto.ErrInvalidLengthField)
-		return
+		return 0
 	}
-	terminated := false
 	for i, max := 0, blk.maxEntries(); i < max; i++ {
 		off, length := blk.entry(i)
 		if off == 0 || length == 0 {
-			terminated = true
-			break
+			// Null entry, section 3.7: the table ends here.
+			return i + 1
 		}
 		end := off + length
 		if off < sizeNTH || length < sizeEthHeader || end > len(b) {
 			v.AddError(lneto.ErrInvalidLengthField)
-			return
+			return 0
 		}
 		if off < ndp+size && end > ndp {
 			v.AddError(lneto.ErrInvalidField) // Datagram over the NDP16.
-			return
+			return 0
 		}
 		for j := range i {
 			if prev, prevLen := blk.entry(j); off < prev+prevLen && end > prev {
 				v.AddError(lneto.ErrInvalidField) // Datagram over another.
-				return
+				return 0
 			}
 		}
 	}
-	if !terminated {
-		v.AddError(lneto.ErrInvalidField)
-	}
+	v.AddError(lneto.ErrInvalidField) // Table without a null entry.
+	return 0
 }
 
 // PutHeader writes the [SizeHeader] bytes of a block that carries the one

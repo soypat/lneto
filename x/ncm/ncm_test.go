@@ -181,9 +181,38 @@ func TestNewBlockShort(t *testing.T) {
 	}
 	// A zero Block must fail validation, not panic.
 	var v lneto.Validator
-	Block{}.ValidateSize(&v)
+	var zero Block
+	zero.ValidateSize(&v)
 	if err := v.ErrPop(); err != lneto.ErrTruncatedFrame {
 		t.Errorf("zero Block: got %v", err)
+	}
+}
+
+// NumDatagrams must refuse a block that was not validated, that failed
+// validation, or that failed it after passing once.
+func TestNumDatagramsNeedsValidation(t *testing.T) {
+	panics := func(blk Block) (panicked bool) {
+		defer func() { panicked = recover() != nil }()
+		blk.NumDatagrams()
+		return false
+	}
+	b := build(256, 12, [2]int{64, 60})
+	blk, err := NewBlock(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !panics(blk) {
+		t.Error("no panic before ValidateSize")
+	}
+	var v lneto.Validator
+	blk.ValidateSize(&v)
+	if err = v.ErrPop(); err != nil || panics(blk) || blk.NumDatagrams() != 1 {
+		t.Fatalf("valid block: err=%v", err)
+	}
+	b[0] = 0 // Break the signature of the validated block.
+	blk.ValidateSize(&v)
+	if err = v.ErrPop(); err == nil || !panics(blk) {
+		t.Errorf("no panic after a failed ValidateSize, err=%v", err)
 	}
 }
 
