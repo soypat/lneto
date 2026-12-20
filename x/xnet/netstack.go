@@ -156,7 +156,8 @@ func (netstack *Netstack) EnableDHCP(ctx context.Context, enabled bool, requestA
 	// Resolve gateway hardware address so egress packets are unicasted to the
 	// router rather than broadcast. Failure is non-fatal.
 	if results.Router.IsValid() {
-		gwHW, gwErr := netstack.gstack.blk.DoResolveHardwareAddress6(results.Router, 2*time.Second)
+		// A router may ignore the first ARP request; retry within the 2s budget.
+		gwHW, gwErr := netstack.gstack.blk.StackRetrying().DoResolveHardwareAddress6(results.Router, 500*time.Millisecond, 4)
 		if gwErr == nil {
 			netstack.stack.SetGatewayHardwareAddr(gwHW)
 		}

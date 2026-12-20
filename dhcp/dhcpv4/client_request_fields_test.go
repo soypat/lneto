@@ -51,6 +51,9 @@ func TestInitialClientRequestAddressFields(t *testing.T) {
 		if got := *frame.SIAddr(); got != ([4]byte{}) {
 			t.Errorf("%s siaddr = %v, want zero", message, got)
 		}
+		if got := frame.Flags(); got != FlagBroadcast {
+			t.Errorf("%s flags = %#04x, want %#04x", message, got, FlagBroadcast)
+		}
 		if message == MsgDiscover || message == MsgRequest {
 			var requested, serverID []byte
 			err := frame.ForEachOption(func(_ int, opt OptNum, data []byte) error {

@@ -158,3 +158,6 @@ const (
 )
 
 type Flags uint16
+
+// FlagBroadcast requests broadcast DHCP replies (RFC 2131 section 2).
+const FlagBroadcast Flags = 1 << 15

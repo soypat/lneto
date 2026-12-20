@@ -311,6 +311,11 @@ func (c *Client) setHeader(frm Frame) {
 	frm.SetXID(c.currentXID)
 	frm.SetHardware(1, 6, 0)
 	frm.SetSecs(1)
+	// Some DHCP servers ARP for the offered IP before replying unicast; a
+	// client without an IP yet cannot answer, so ask for broadcast replies.
+	if !c.state.HasIP() {
+		frm.SetFlags(FlagBroadcast)
+	}
 	if c.state.HasIP() {
 		*frm.CIAddr() = c.offer.addr
 	}
