@@ -2,6 +2,7 @@ package dhcpv4
 
 import (
 	"encoding/binary"
+	"io"
 
 	"github.com/soypat/lneto"
 )
@@ -131,28 +132,42 @@ func (frm Frame) ForEachOption(fn func(off int, opt OptNum, data []byte) error) 
 	} else if len(frm.buf[ptr:]) == 0 {
 		return lneto.ErrInvalidField
 	}
-	callback := fn != nil
-	for ptr+1 < len(frm.buf) {
-		optnum := OptNum(frm.buf[ptr])
-		if optnum == 0xff {
-			break
-		} else if optnum == OptWordAligned {
-			ptr++
-			continue
+	for {
+		n, optnum, optionData, err := NextOption(frm.buf[ptr:])
+		if err == io.EOF {
+			return nil
+		} else if err != nil {
+			return err
 		}
-		optlen := int(frm.buf[ptr+1])
-		if ptr+2+optlen > len(frm.buf) {
-			return lneto.ErrInvalidLengthField
-		}
-		if callback {
-			optionData := frm.buf[ptr+2 : ptr+2+optlen]
-			if err := fn(ptr, optnum, optionData); err != nil {
+		if fn != nil {
+			optStart := ptr + n - 2 - len(optionData) // Skip Pad bytes NextOption consumed.
+			if err = fn(optStart, optnum, optionData); err != nil {
 				return err
 			}
 		}
-		ptr += optlen + 2
+		ptr += n
 	}
-	return nil
+}
+
+// NextOption parses the first option of data, e.g. [Frame.OptionsPayload]. n counts the Pad bytes
+// skipped before it. End, or no option left, returns [io.EOF] with n past End. optData is capacity capped.
+func NextOption(data []byte) (n int, optnum OptNum, optData []byte, _ error) {
+	for n < len(data) && OptNum(data[n]) == OptWordAligned {
+		n++
+	}
+	if n == len(data) {
+		return n, 0, nil, io.EOF
+	} else if OptNum(data[n]) == OptEnd {
+		return n + 1, 0, nil, io.EOF
+	} else if n+1 == len(data) {
+		return 0, 0, nil, lneto.ErrTruncatedFrame
+	}
+	optnum = OptNum(data[n])
+	end := n + 2 + int(data[n+1])
+	if end > len(data) {
+		return 0, 0, nil, lneto.ErrInvalidLengthField
+	}
+	return end, optnum, data[n+2 : end : end], nil
 }
 
 //

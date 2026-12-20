@@ -407,12 +407,12 @@ func TestClient_Lease(t *testing.T) {
 		{name: "default times", ack: seconds(OptIPAddressLeaseTime, 3600), want: lease{renew: 1800, rebind: 3150, end: 3600}},
 		{name: "infinite lease", ack: seconds(OptIPAddressLeaseTime, 0xffff_ffff), want: lease{renew: 0x7fff_ffff, rebind: 0xe000_0000, end: 0xffff_ffff}},
 		{name: "many servers", ack: slices.Concat(option(OptDNSServers, dns10...), option(OptNTPServersAddresses, ntp10...)),
-			want: lease{dns: dns10Addrs[:3], ntp: ntp10Addrs[:2]}},
+			want: lease{dns: dns10Addrs[:maxDNSServers], ntp: ntp10Addrs[:maxNTPServers]}},
 		{name: "many routers", ack: option(OptRouter, append(testServer1[:], testServer2[:]...)...), want: lease{router: testServer1}},
 		{name: "bad address lengths", ack: slices.Concat(option(OptRouter, 1, 2, 3), option(OptDNSServers, 1, 2, 3, 4, 5), option(OptNTPServersAddresses, 1))},
 		{name: "renewal replaces lease", ack: slices.Concat(full, option(OptNTPServersAddresses, ntp10...)),
 			renew: slices.Concat(option(OptDNSServers, dns10...), seconds(OptIPAddressLeaseTime, 800)),
-			want:  lease{dns: dns10Addrs[:3], renew: 400, rebind: 700, end: 800}},
+			want:  lease{dns: dns10Addrs[:maxDNSServers], renew: 400, rebind: 700, end: 800}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

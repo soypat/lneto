@@ -16,8 +16,8 @@ import (
 const (
 	maxHostname   = 36 // [bytes]
 	maxClientID   = 32 // [bytes]
-	maxDNSServers = 3  // Excess servers in lease are ignored.
-	maxNTPServers = 2
+	maxDNSServers = 4  // Excess servers in lease are ignored.
+	maxNTPServers = 3
 )
 
 // Client obtains and extends a single DHCPv4 lease. Exchanges with the server are started
@@ -49,13 +49,14 @@ type Client struct {
 
 // leaseParams are the parameters granted by the last ACK.
 type leaseParams struct {
-	tRenew     uint32
-	tRebind    uint32
-	tIPLease   uint32
-	router     addr4
-	subnet     addr4
-	broadcast  addr4
-	gateway    addr4
+	tRenew    uint32
+	tRebind   uint32
+	tIPLease  uint32
+	router    addr4
+	subnet    addr4
+	broadcast addr4
+	gateway   addr4
+	// TODO(soypat): make max dynamic?
 	dns        [maxDNSServers][4]byte
 	ntps       [maxNTPServers][4]byte
 	ndns, nntp uint8
