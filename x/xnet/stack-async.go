@@ -48,6 +48,11 @@ type StackAsync struct {
 	dhcpUDP     internet.StackUDPPort
 	dhcp        dhcpv4.Client
 	dhcpResults DHCPResults
+	// dhcpMAC is the destination of DHCP messages, the server while renewing and broadcast otherwise.
+	dhcpMAC     [6]byte
+	dhcpState   dhcpv4.ClientState
+	dhcpBoundAt int64
+	dhcpRetryAt int64
 	arpt        subnetTable
 
 	dnsUDP  internet.StackUDPPort
@@ -148,6 +153,7 @@ func (s *StackAsync) IngressEthernet(ethernetFrame []byte) error {
 	if err == nil {
 		s.arpt.learnFromIngressEthernet(ethernetFrame)
 	}
+	s.dhcpTrack(s.mono.Nanotime())
 	return err
 }
 
@@ -156,6 +162,7 @@ func (s *StackAsync) IngressEthernet(ethernetFrame []byte) error {
 func (s *StackAsync) EgressEthernet(dstEthernetFrame []byte) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.dhcpTick()
 	n, err := s.link.Encapsulate(dstEthernetFrame, -1, 0)
 	s.stats.TotalSent += uint64(n)
 	if n > 0 {
@@ -831,8 +838,11 @@ func (s *StackAsync) StartDHCPv4Request(request [4]byte) error {
 		return err
 	}
 
+	// After the first lease the default destination is the gateway, not broadcast.
+	s.dhcpMAC = ethernet.BroadcastAddr()
+	s.dhcpState = 0
 	s.dhcpUDP.SetStackNode(&s.dhcp, nil, dhcpv4.DefaultServerPort)
-	err = s.udps.RegisterMACFiltered(&s.dhcpUDP, nil)
+	err = s.udps.RegisterMACFiltered(&s.dhcpUDP, s.dhcpMAC[:])
 	if err != nil {
 		return err
 	}
@@ -845,6 +855,69 @@ func (s *StackAsync) RetransmitDHCPv4() {
 	s.mu.Lock()
 	s.dhcp.Retransmit()
 	s.mu.Unlock()
+}
+
+// dhcpTick renews the lease at T1, rebinds it at T2 and drops the address when
+// it expires, following RFC 2131 section 4.4.5. Called with s.mu held.
+func (s *StackAsync) dhcpTick() {
+	now := s.mono.Nanotime()
+	state := s.dhcpTrack(now)
+	lease := int64(s.dhcp.IPLeaseSeconds())
+	if !state.HasIP() || lease == 0 || lease == math.MaxUint32 {
+		return
+	}
+	t1, t2 := int64(s.dhcp.RenewalSeconds()), int64(s.dhcp.RebindingSeconds())
+	if t1 == 0 || t1 >= lease {
+		t1 = lease / 2
+	}
+	if t2 <= t1 || t2 >= lease {
+		t2 = lease * 7 / 8
+	}
+	sec := int64(time.Second)
+	lease, t1, t2 = lease*sec, t1*sec, t2*sec
+	elapsed := now - s.dhcpBoundAt
+	switch {
+	case elapsed >= lease:
+		s.dhcp.Expire()
+		s.setIPAddr4([4]byte{})
+	case elapsed >= t2 && state != dhcpv4.StateRebinding:
+		if s.dhcp.BeginRebind(s.prand32()|1) == nil {
+			s.dhcpMAC = ethernet.BroadcastAddr()
+			s.dhcpRetryAt = now + dhcpRetryIn(lease-elapsed)
+		}
+	case elapsed >= t1 && state == dhcpv4.StateBound:
+		if s.dhcp.BeginRenew(s.prand32()|1) == nil {
+			s.dhcpMAC = s.link.Gateway6()
+			s.dhcpRetryAt = now + dhcpRetryIn(t2-elapsed)
+		}
+	case state != dhcpv4.StateBound && now >= s.dhcpRetryAt:
+		end := t2
+		if state == dhcpv4.StateRebinding {
+			end = lease
+		}
+		s.dhcp.Retransmit()
+		s.dhcpRetryAt = now + dhcpRetryIn(end-elapsed)
+	}
+	s.dhcpState = s.dhcp.State()
+}
+
+// dhcpTrack records when the lease started and drops the address after a NAK.
+func (s *StackAsync) dhcpTrack(now int64) dhcpv4.ClientState {
+	state := s.dhcp.State()
+	if state != s.dhcpState {
+		if state == dhcpv4.StateBound {
+			s.dhcpBoundAt = now
+		} else if state == dhcpv4.StateInit && s.dhcpState.HasIP() {
+			s.setIPAddr4([4]byte{})
+		}
+		s.dhcpState = state
+	}
+	return state
+}
+
+// dhcpRetryIn waits half the time left, at least 60 seconds. RFC 2131 section 4.4.5.
+func dhcpRetryIn(left int64) int64 {
+	return max(left/2, int64(60*time.Second))
 }
 
 func (s *StackAsync) StartNTP(addr netip.Addr) error {
