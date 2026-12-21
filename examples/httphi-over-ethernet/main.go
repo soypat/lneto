@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	csrng "crypto/rand"
 	_ "embed"
 	"encoding/hex"
@@ -214,12 +215,13 @@ func run() (err error) {
 		dhcpRetries = 2
 	)
 	timeDHCP := timer("DHCP request completed")
-	results, err := rstack.DoDHCPv4([4]byte{192, 168, 1, 96}, dhcpTimeout, dhcpRetries)
+	var results xnet.DHCPResults
+	err = rstack.DoDHCPv4(context.Background(), &results, xnet.DHCPv4Config{RequestedAddr: [4]byte{192, 168, 1, 96}}, dhcpTimeout, dhcpRetries)
 	if err != nil {
 		return fmt.Errorf("DHCP failed: %w", err)
 	}
 	timeDHCP()
-	err = stack.AssimilateDHCPResults(results)
+	err = stack.AssimilateDHCPResults(&results)
 	if err != nil {
 		return fmt.Errorf("assimilating DHCP results: %w", err)
 	}
@@ -229,13 +231,17 @@ func run() (err error) {
 		arpTimeout = 2 * time.Second
 		arpRetries = 2
 	)
-	timeResolveRouterHW := timer("Router ARP resolution")
-	routerHw, err := rstack.DoResolveHardwareAddress6(results.Router, arpTimeout, arpRetries)
-	if err != nil {
-		return fmt.Errorf("ARP resolution of router failed: %w", err)
+	if results.Router.IsValid() {
+		timeResolveRouterHW := timer("Router ARP resolution")
+		routerHw, err := rstack.DoResolveHardwareAddress6(results.Router, arpTimeout, arpRetries)
+		if err != nil {
+			return fmt.Errorf("ARP resolution of router failed: %w", err)
+		}
+		timeResolveRouterHW()
+		stack.SetGatewayHardwareAddr(routerHw)
+	} else {
+		slog.Warn("dhcp-no-router: only local subnet reachable")
 	}
-	timeResolveRouterHW()
-	stack.SetGatewayHardwareAddr(routerHw)
 
 	svPort := uint16(flagPort)
 	fmt.Printf("Listening on %s:%d\n", ipv4.AppendFormatAddr(nil, stack.Addr4()), svPort)

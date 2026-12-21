@@ -42,9 +42,6 @@ func TestInitialClientRequestAddressFields(t *testing.T) {
 		if got := client.getMessageType(frame); got != message {
 			t.Fatalf("message = %v, want %v", got, message)
 		}
-		if got := frame.Flags(); got != FlagBroadcast {
-			t.Errorf("%s flags = %#x, want broadcast", message, got)
-		}
 		if got := *frame.CIAddr(); got != ([4]byte{}) {
 			t.Errorf("%s ciaddr = %v, want zero", message, got)
 		}

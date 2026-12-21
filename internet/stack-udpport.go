@@ -23,6 +23,9 @@ func (sudp *StackUDPPort) SetStackNode(node lneto.StackNode, raddr []byte, rmpor
 	sudp.raddr = append(sudp.raddr[:0], raddr...)
 }
 
+// IsClosed returns true if there is no node set or if the registration of the node ended, after which another may be set.
+func (sudp *StackUDPPort) IsClosed() bool { return sudp.h.IsInvalid() }
+
 func (sudp *StackUDPPort) Protocol() uint64 { return uint64(lneto.IPProtoUDP) }
 
 func (sudp *StackUDPPort) LocalPort() uint16 { return sudp.h.lport }
@@ -89,6 +92,9 @@ func (sudp *StackUDPPort) Encapsulate(carrierData []byte, offsetToIP, offsetToFr
 	}
 	// Child payload starts 8 bytes after UDP header start.
 	n, err := sudp.h.callbacks.Encapsulate(carrierData, offsetToIP, offsetToFrame+8)
+	if err != nil && checkNodeErr(&sudp.h, err) {
+		sudp.h.destroy()
+	}
 	if n == 0 {
 		if err != nil {
 			internal.LogAttrs(nil, slog.LevelError, "stackudp:encapsulate", slog.String("err", err.Error()))

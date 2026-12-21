@@ -1,6 +1,7 @@
 package internet
 
 import (
+	"encoding/binary"
 	"io"
 	"log/slog"
 	"sync/atomic"
@@ -61,6 +62,8 @@ type stackip4 struct {
 	ip4             [4]byte
 	acceptMulticast bool
 	acceptBroadcast bool
+	// broadcastPorts knows which UDP ports accept broadcasts. Nil if none.
+	broadcastPorts *StackPortsMACFiltered
 }
 
 func (si4 *stackip4) reset4(vld *lneto.Validator, maxNodes int) {
@@ -89,8 +92,31 @@ func (si4 *stackip4) IsRegistered4(proto lneto.IPProto) bool {
 func (si4 *stackip4) SetAcceptMulticast4(accept bool) {
 	si4.acceptMulticast = accept
 }
+
+// SetAcceptBroadcast4 sets whether all IPv4 broadcasts are accepted, whatever their protocol or port.
+// See [StackIPv4.SetBroadcastPorts4] to accept those sent to certain UDP ports.
 func (si4 *stackip4) SetAcceptBroadcast4(accept bool) {
 	si4.acceptBroadcast = accept
+}
+
+// SetBroadcastPorts4 has the stack accept UDP broadcasts to the nodes registered on udp with
+// [StackPortsMACFiltered.RegisterBroadcast]. udp must also be registered on the stack. Nil disables.
+func (si4 *stackip4) SetBroadcastPorts4(udp *StackPortsMACFiltered) {
+	si4.broadcastPorts = udp
+}
+
+// acceptsBroadcast4 returns true if a broadcast frame not yet validated is to be received.
+func (si4 *stackip4) acceptsBroadcast4(ifrm ipv4.Frame) bool {
+	if si4.acceptBroadcast {
+		return true
+	} else if si4.broadcastPorts == nil || ifrm.Protocol() != lneto.IPProtoUDP {
+		return false
+	}
+	frame, off := ifrm.RawData(), ifrm.HeaderLength()
+	if off < 20 || len(frame) < off+4 {
+		return false
+	}
+	return si4.broadcastPorts.acceptsBroadcast(binary.BigEndian.Uint16(frame[off+2:]))
 }
 
 func (si4 *stackip4) Addr4() [4]byte { return si4.ip4 }
@@ -111,7 +137,7 @@ func (si4 *stackip4) demux4(carrierData []byte, offset int) error {
 		switch {
 		case si4.acceptMulticast && ipv4.IsMulticast(*dst):
 			// accept multicast.
-		case si4.acceptBroadcast && ipv4.IsBroadcast(*dst):
+		case ipv4.IsBroadcast(*dst) && si4.acceptsBroadcast4(ifrm):
 			// accept broadcast.
 		default:
 			si4.handlers.debug("ip:not-for-us")

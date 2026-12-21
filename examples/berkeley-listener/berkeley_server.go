@@ -224,22 +224,27 @@ func run() error {
 	rstack := stack.StackRetrying(stackBackoff)
 	const dhcpTimeout = 6 * time.Second
 	const dhcpRetries = 2
-	results, err := rstack.DoDHCPv4([4]byte{192, 168, 1, 96}, dhcpTimeout, dhcpRetries)
+	var results xnet.DHCPResults
+	err = rstack.DoDHCPv4(context.Background(), &results, xnet.DHCPv4Config{RequestedAddr: [4]byte{192, 168, 1, 96}}, dhcpTimeout, dhcpRetries)
 	if err != nil {
 		return fmt.Errorf("DHCP failed: %w", err)
 	}
-	if err = stack.AssimilateDHCPResults(results); err != nil {
+	if err = stack.AssimilateDHCPResults(&results); err != nil {
 		return fmt.Errorf("assimilating DHCP results: %w", err)
 	}
 	slog.Info("dhcp-complete", slog.String("assignedIP", string(ipv4.AppendFormatAddr(nil, results.AssignedAddr4))), slog.String("routerIP", results.Router.String()))
 
 	// Resolve router HW and set gateway
-	routerHw, err := rstack.DoResolveHardwareAddress6(results.Router, 2*time.Second, 2)
-	if err != nil {
-		return fmt.Errorf("ARP resolution of router failed: %w", err)
+	if results.Router.IsValid() {
+		routerHw, err := rstack.DoResolveHardwareAddress6(results.Router, 2*time.Second, 2)
+		if err != nil {
+			return fmt.Errorf("ARP resolution of router failed: %w", err)
+		}
+		// Set gateway on the async stack (exported API).
+		stack.SetGatewayHardwareAddr(routerHw)
+	} else {
+		slog.Warn("dhcp-no-router: only local subnet reachable")
 	}
-	// Set gateway on the async stack (exported API).
-	stack.SetGatewayHardwareAddr(routerHw)
 
 	// Create Berkeley listener via SocketNetip
 	laddr := netip.AddrPortFrom(netip.IPv4Unspecified(), uint16(flagPort))

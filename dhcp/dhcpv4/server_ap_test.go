@@ -12,6 +12,26 @@ import (
 	"github.com/soypat/lneto/ipv4"
 )
 
+// hideClientID replaces the client identifier of a message with an option ignored by the server.
+func hideClientID(t *testing.T, msg []byte) {
+	t.Helper()
+	frm, err := NewFrame(msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hidden := false
+	frm.ForEachOption(func(off int, opt OptNum, _ []byte) error {
+		if opt == OptClientIdentifier {
+			msg[off] = byte(OptVendorClassIdentifier)
+			hidden = true
+		}
+		return nil
+	})
+	if !hidden {
+		t.Fatal("message has no client identifier")
+	}
+}
+
 // doraNoClientID runs a complete DORA exchange using raw DHCP frames
 // (no ClientID option) with the given chaddr. The client uses only chaddr
 // as its identity, matching normal AP-mode behaviour where mobile clients
@@ -22,6 +42,7 @@ func doraNoClientID(t *testing.T, sv *Server, chaddr [6]byte, xid uint32) (assig
 	err := cl.BeginRequest(xid, RequestConfig{
 		ClientHardwareAddr: chaddr,
 		// Intentionally no ClientID – forces server to key on chaddr.
+		// Client then sends a default identifier, which hideClientID removes below.
 	})
 	if err != nil {
 		t.Fatalf("BeginRequest: %v", err)
@@ -34,6 +55,7 @@ func doraNoClientID(t *testing.T, sv *Server, chaddr [6]byte, xid uint32) (assig
 	if err != nil || n == 0 {
 		t.Fatalf("discover encapsulate: n=%d err=%v", n, err)
 	}
+	hideClientID(t, buf[:n])
 	if err = sv.Demux(buf[:n], 0); err != nil {
 		t.Fatalf("discover demux: %v", err)
 	}
@@ -54,6 +76,7 @@ func doraNoClientID(t *testing.T, sv *Server, chaddr [6]byte, xid uint32) (assig
 	if err != nil || n == 0 {
 		t.Fatalf("request encapsulate: n=%d err=%v", n, err)
 	}
+	hideClientID(t, buf[:n])
 	if err = sv.Demux(buf[:n], 0); err != nil {
 		t.Fatalf("request demux: %v", err)
 	}
@@ -137,7 +160,7 @@ func TestServerCiaddrFallback(t *testing.T) {
 	var cl Client
 	if err := cl.BeginRequest(xid, RequestConfig{
 		ClientHardwareAddr: chaddr,
-		ClientID:           "device-id",
+		ClientID:           []byte("device-id"),
 	}); err != nil {
 		t.Fatalf("BeginRequest: %v", err)
 	}

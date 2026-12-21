@@ -91,7 +91,6 @@ func (ps *StackPorts) Demux(b []byte, offset int) (err error) {
 }
 
 // Register registers a port StackNode on StackPorts.
-// If dstMAC is set to non-nil, length six buffer then
 func (ps *StackPorts) Register(h lneto.StackNode) error {
 	port := h.LocalPort()
 	proto := h.Protocol()
@@ -115,7 +114,24 @@ func (mfsp *StackPortsMACFiltered) NextFreePort(start, increment, numToCheck uin
 	return mfsp.sp.NextFreePort(start, increment, numToCheck)
 }
 
+// RegisterMACFiltered registers a port StackNode. macAddr only affects egress, see [StackPortsMACFiltered].
 func (mfsp *StackPortsMACFiltered) RegisterMACFiltered(h lneto.StackNode, macAddr []byte) error {
+	return mfsp.register(h, macAddr, false)
+}
+
+// RegisterBroadcast is like RegisterMACFiltered and also permits h to receive IPv4 broadcasts
+// until its registration ends. See [StackIPv4.SetBroadcastPorts4].
+func (mfsp *StackPortsMACFiltered) RegisterBroadcast(h lneto.StackNode, macAddr []byte) error {
+	return mfsp.register(h, macAddr, true)
+}
+
+// acceptsBroadcast returns true if the node registered on port may receive broadcasts.
+func (mfsp *StackPortsMACFiltered) acceptsBroadcast(port uint16) bool {
+	node := mfsp.sp.handlers.nodeByPort(port)
+	return node != nil && node.broadcast
+}
+
+func (mfsp *StackPortsMACFiltered) register(h lneto.StackNode, macAddr []byte, broadcast bool) error {
 	// TODO(soypat): We can likely constrain memory and the slice lifetime if StackPortsMACFiltered owns it
 	// or better yet, if the handlers node slice owns the memory. We need to think carefully of who has write access (the ARP and NDP handlers)
 	// and make sure that they never write after the connection has been terminated. Idea:
@@ -129,7 +145,9 @@ func (mfsp *StackPortsMACFiltered) RegisterMACFiltered(h lneto.StackNode, macAdd
 	} else if macAddr != nil && len(macAddr) != 6 {
 		return lneto.ErrInvalidAddr
 	}
-	return mfsp.sp.handlers.registerByPortProto(nodeFromStackNode(h, port, proto, macAddr))
+	node := nodeFromStackNode(h, port, proto, macAddr)
+	node.broadcast = broadcast
+	return mfsp.sp.handlers.registerByPortProto(node)
 }
 
 func (ps *StackPortsMACFiltered) ResetUDP(maxNodes uint16) {

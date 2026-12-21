@@ -151,7 +151,7 @@ func (exch *Exchange) Acquire(conn conn) bool {
 
 // Release closes the exchange's connection and frees the exchange for a future
 // [Exchange.Acquire]. The connection is left open if the handler took ownership
-// of it with [Exchange.HijackRaw].
+// of it with [Exchange.HijackRaw] or [Exchange.AcceptWebsocket].
 func (exch *Exchange) Release() {
 	if !exch.hijacked {
 		exch.rw.Close()

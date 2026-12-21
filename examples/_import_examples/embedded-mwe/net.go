@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/soypat/lneto"
+	"github.com/soypat/lneto/dhcp/dhcpv4"
 	"github.com/soypat/lneto/x/netdev"
 	"github.com/soypat/lneto/x/xnet"
 )
@@ -70,6 +71,7 @@ func SetupDevice(connParams connectParams) (*xnet.Netstack, *netdev.Runner[Conne
 		return nil, nil, makeErr("dhcp enable", err)
 	}
 	println("assigned", assigned.String(), "gateway", gateway.String(), "subnet", subnetBits)
+	go maintainDHCP(context.Background(), &stack)
 	return &stack, &runner, nil
 }
 
@@ -95,6 +97,50 @@ func runNetdev(ctx context.Context, dev *Netdev, runner *netdev.Runner[ConnectPa
 		}
 		time.Sleep(time.Second) // Retry in a bit.
 	}
+}
+
+const dhcpRetryWait = 4 * time.Second // After failing to obtain a lease.
+
+// maintainDHCP keeps the lease obtained by [xnet.Netstack.EnableDHCP]: renews it from T1, rebinds it from T2
+// and requests a new one once refused or expired. See RFC 2131 section 4.4.5.
+func maintainDHCP(ctx context.Context, stack *xnet.Netstack) {
+	async := stack.StackAsync()
+	var lease xnet.DHCPResults
+	for ctx.Err() == nil {
+		step, wait, err := async.DHCPv4Maintain()
+		if step == dhcpv4.LeaseKeep {
+			println("dhcp: lease does not expire")
+			return
+		} else if step == dhcpv4.LeaseRestart {
+			println("dhcp: lease lost, requesting new one")
+			async.SetAddr4([4]byte{}) // Address no longer ours.
+			_, _, _, err = stack.EnableDHCP(ctx, true, netip.Addr{})
+			if err != nil {
+				wait = dhcpRetryWait
+			}
+		}
+		if err != nil {
+			println("dhcp:", err.Error())
+		}
+		sleep(ctx, wait)
+		if async.DHCPv4Results(&lease) != nil {
+			continue // Refused while sleeping.
+		}
+		err = async.AssimilateDHCPResults(&lease) // Extended lease may carry other parameters.
+		if err != nil {
+			println("dhcp: applying extended lease:", err.Error())
+		}
+	}
+}
+
+// sleep blocks for d or until ctx is done.
+func sleep(ctx context.Context, d time.Duration) {
+	timer := time.NewTimer(d)
+	select {
+	case <-ctx.Done():
+	case <-timer.C:
+	}
+	timer.Stop()
 }
 
 func backoff(consecutiveBackoffs uint) time.Duration {
