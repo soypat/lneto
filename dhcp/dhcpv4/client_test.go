@@ -14,6 +14,7 @@ import (
 const (
 	testDHCPOff = 28 // IPv4+UDP headers precede DHCP in test carriers.
 	testXID     = 0x1000
+	testToS     = ipv4.ToS(0x10)
 )
 
 var (
@@ -38,6 +39,7 @@ type clientTester struct {
 type clientMsg struct {
 	msgType                        MessageType
 	flags                          Flags
+	tos                            ipv4.ToS
 	ciaddr, ipSrc, ipDst           [4]byte
 	reqAddr, serverID              []byte
 	clientID, hostname, paramsList []byte
@@ -47,6 +49,7 @@ type clientMsg struct {
 type serverMsg struct {
 	msgType  MessageType
 	op       Op // Zero is OpReply.
+	tos      ipv4.ToS
 	xid      uint32
 	chaddr   [6]byte
 	yiaddr   [4]byte
@@ -103,7 +106,7 @@ func (ct *clientTester) send() (msg clientMsg) {
 		ct.t.Errorf("bad header: xid=%#x op=%s chaddr=%x", frm.XID(), frm.Op(), *frm.CHAddrAs6())
 	}
 	msg.flags, msg.ciaddr = frm.Flags(), *frm.CIAddr()
-	msg.ipSrc, msg.ipDst = *ifrm.SourceAddr(), *ifrm.DestinationAddr()
+	msg.ipSrc, msg.ipDst, msg.tos = *ifrm.SourceAddr(), *ifrm.DestinationAddr(), ifrm.ToS()
 	err = frm.ForEachOption(func(_ int, opt OptNum, data []byte) error {
 		switch opt {
 		case OptMessageType:
@@ -131,6 +134,8 @@ func (ct *clientTester) send() (msg clientMsg) {
 func (ct *clientTester) receive(msg serverMsg) error {
 	clear(ct.buf[:])
 	ct.buf[0] = 0x45
+	ifrm, _ := ipv4.NewFrame(ct.buf[:])
+	ifrm.SetToS(msg.tos)
 	frm, _ := NewFrame(ct.buf[testDHCPOff:])
 	frm.SetOp(OpReply)
 	if msg.op != 0 {
@@ -330,6 +335,17 @@ func TestClient_Send(t *testing.T) {
 				reqAddr: testLeaseAddr[:], serverID: testServer1[:]},
 		},
 		{
+			name: "request matches server ToS",
+			start: func(ct *clientTester) {
+				toSelecting(ct)
+				offer := offerFrom(testServer1)
+				offer.tos = testToS
+				ct.mustReceive(offer)
+			},
+			want: clientMsg{msgType: MsgRequest, tos: testToS, ipSrc: anyAddr, ipDst: testBroadcast, clientID: defaultID,
+				reqAddr: testLeaseAddr[:], serverID: testServer1[:]},
+		},
+		{
 			name: "renew", start: extended(RequestConfig{}, (*clientTester).renew),
 			want: clientMsg{msgType: MsgRequest, ipSrc: testStackAddr, ipDst: testServer1, ciaddr: testLeaseAddr, clientID: defaultID},
 		},
@@ -354,7 +370,7 @@ func TestClient_Send(t *testing.T) {
 			tc.start(&ct)
 			got := ct.send()
 			if got.msgType != tc.want.msgType || got.flags != tc.want.flags || got.ciaddr != tc.want.ciaddr ||
-				got.ipSrc != tc.want.ipSrc || got.ipDst != tc.want.ipDst {
+				got.ipSrc != tc.want.ipSrc || got.ipDst != tc.want.ipDst || got.tos != tc.want.tos {
 				t.Errorf("header mismatch:\n got %+v\nwant %+v", got, tc.want)
 			}
 			if !bytes.Equal(got.reqAddr, tc.want.reqAddr) || !bytes.Equal(got.serverID, tc.want.serverID) ||
@@ -374,6 +390,7 @@ func TestClient_Lease(t *testing.T) {
 	type lease struct {
 		router             [4]byte
 		gateway            netip.Addr // Relay agent. Invalid if none.
+		subnet             ipv4.Prefix
 		dns, ntp           []netip.Addr
 		renew, rebind, end uint32
 	}
@@ -418,7 +435,12 @@ func TestClient_Lease(t *testing.T) {
 		{name: "many routers", ack: option(OptRouter, append(testServer1[:], testServer2[:]...)...), want: lease{router: testServer1}},
 		{name: "bad address lengths", ack: slices.Concat(option(OptRouter, 1, 2, 3), option(OptDNSServers, 1, 2, 3, 4, 5), option(OptNTPServersAddresses, 1))},
 		{name: "relay agent", giaddr: testRelay, want: lease{gateway: netip.AddrFrom4(testRelay)}},
-		{name: "renewal replaces lease", ack: slices.Concat(full, option(OptNTPServersAddresses, ntp10...)),
+		{name: "subnet mask", ack: option(OptSubnetMask, 255, 255, 254, 0), want: lease{subnet: ipv4.PrefixFrom(testLeaseAddr, 23)}},
+		{name: "host subnet mask", ack: option(OptSubnetMask, 255, 255, 255, 255), want: lease{subnet: ipv4.PrefixFrom(testLeaseAddr, 32)}},
+		{name: "zero subnet mask", ack: option(OptSubnetMask, 0, 0, 0, 0)},
+		{name: "subnet mask with gap", ack: option(OptSubnetMask, 255, 255, 255, 1)},
+		{name: "inverted subnet mask", ack: option(OptSubnetMask, 0, 0, 0, 255)},
+		{name: "renewal replaces lease", ack: slices.Concat(full, option(OptSubnetMask, 255, 255, 255, 0), option(OptNTPServersAddresses, ntp10...)),
 			renew: slices.Concat(option(OptDNSServers, dns10...), seconds(OptIPAddressLeaseTime, 800)),
 			want:  lease{dns: dns10Addrs[:maxDNSServers], end: 800}},
 	}
@@ -436,7 +458,7 @@ func TestClient_Lease(t *testing.T) {
 				ct.send()
 				ct.mustReceive(ackFrom(testServer1, tc.renew...))
 			}
-			got := lease{dns: ct.cl.AppendDNSServers(nil), ntp: ct.cl.AppendNTPServers(nil),
+			got := lease{subnet: ct.cl.SubnetPrefix(), dns: ct.cl.AppendDNSServers(nil), ntp: ct.cl.AppendNTPServers(nil),
 				renew: ct.cl.RenewalSeconds(), rebind: ct.cl.RebindingSeconds(), end: ct.cl.IPLeaseSeconds()}
 			got.router, _ = ct.cl.RouterAddr()
 			if gateway, ok := ct.cl.GatewayAddr(); ok {
@@ -444,6 +466,9 @@ func TestClient_Lease(t *testing.T) {
 			}
 			if got.router != tc.want.router || got.gateway != tc.want.gateway || !slices.Equal(got.dns, tc.want.dns) || !slices.Equal(got.ntp, tc.want.ntp) {
 				t.Errorf("addresses:\n got %+v\nwant %+v", got, tc.want)
+			}
+			if got.subnet != tc.want.subnet {
+				t.Errorf("got subnet %s, want %s", got.subnet.NetipPrefix(), tc.want.subnet.NetipPrefix())
 			}
 			if got.renew != tc.want.renew || got.rebind != tc.want.rebind || got.end != tc.want.end {
 				t.Errorf("times:\n got %+v\nwant %+v", got, tc.want)

@@ -2,6 +2,7 @@ package dhcpv4
 
 import (
 	"math"
+	"slices"
 	"testing"
 
 	"github.com/soypat/lneto/ipv4"
@@ -193,6 +194,136 @@ func TestServer_BroadcastReply(t *testing.T) {
 		want := serverReply{msgType: MsgAck, xid: testXID + 1, yiaddr: got.yiaddr, ipDst: got.yiaddr, ethDst: testMAC}
 		if got != want {
 			t.Errorf("renewal, broadcast=%v:\n got %+v\nwant %+v", broadcast, got, want)
+		}
+	}
+}
+
+// setOption returns a request modifier that overwrites the data of option opt.
+func setOption(opt OptNum, data ...byte) func(Frame) {
+	return func(frm Frame) {
+		frm.ForEachOption(func(_ int, got OptNum, dst []byte) error {
+			if got == opt {
+				copy(dst, data)
+			}
+			return nil
+		})
+	}
+}
+
+func TestServer_Request(t *testing.T) {
+	var (
+		offered  = [4]byte{192, 0, 2, 40}
+		otherMAC = [6]byte{2, 0, 0, 0, 0, 1}
+		// Modifiers of the request.
+		otherAddr       = setOption(OptRequestedIPaddress, 192, 0, 2, 41)
+		otherClientAddr = func(frm Frame) { *frm.CIAddr() = [4]byte{192, 0, 2, 41} }
+		otherServer     = setOption(OptServerIdentification, testServer2[:]...)
+		pastOtherServer = func(frm Frame) { otherServer(frm); frm.SetXID(testXID - 1) }
+	)
+	tests := []struct {
+		name string
+		// The server receives the client request for its offer once per element, which modifies it if not nil.
+		received []func(Frame)
+		wantAck  []bool // For each received.
+		wantFree bool   // Address is offered to the next client that asks for it.
+	}{
+		{name: "accepted", received: []func(Frame){nil}, wantAck: []bool{true}},
+		{name: "retransmitted after lost ack", received: []func(Frame){nil, nil}, wantAck: []bool{true, true}},
+		{name: "declined", received: []func(Frame){otherServer}, wantAck: []bool{false}, wantFree: true},
+		{name: "declined in past exchange", received: []func(Frame){pastOtherServer, nil}, wantAck: []bool{false, true}},
+		{name: "other server after ack", received: []func(Frame){nil, otherServer}, wantAck: []bool{true, false}},
+		{name: "address not offered", received: []func(Frame){otherAddr, nil}, wantAck: []bool{false, true}},
+		{name: "address not leased", received: []func(Frame){nil, otherClientAddr}, wantAck: []bool{true, false}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			st := serverTester{t: t}
+			st.sv.Configure(testServerConfig(testServer1))
+			st.cl.BeginRequest(testXID, RequestConfig{ClientHardwareAddr: testMAC, RequestedAddr: offered})
+			st.exchange(nil)
+			var request [1024]byte
+			n, err := st.cl.Encapsulate(request[:], -1, testDHCPOff)
+			if err != nil || n == 0 {
+				t.Fatalf("no request from client: n=%d err=%v", n, err)
+			}
+			for i, modify := range tc.received {
+				msg := slices.Clone(request[:testDHCPOff+n])
+				if modify != nil {
+					frm, _ := NewFrame(msg[testDHCPOff:])
+					modify(frm)
+				}
+				err = st.sv.Demux(msg, testDHCPOff)
+				got, ok := st.reply()
+				if ok != tc.wantAck[i] {
+					t.Fatalf("request %d: got reply=%v, want %v (demux err=%v)", i, ok, tc.wantAck[i], err)
+				} else if ok && (got.msgType != MsgAck || got.xid != testXID || got.yiaddr != offered) {
+					t.Errorf("request %d: got %+v, want ACK for %v", i, got, offered)
+				}
+			}
+			st.cl.BeginRequest(testXID+1, RequestConfig{ClientHardwareAddr: otherMAC, RequestedAddr: offered})
+			if got := st.exchange(nil); (got.yiaddr == offered) != tc.wantFree {
+				t.Errorf("next client offered %v, want %v free=%v", got.yiaddr, offered, tc.wantFree)
+			}
+		})
+	}
+}
+
+func TestServer_Discover(t *testing.T) {
+	tests := []struct {
+		name      string
+		op        Op
+		cookie    uint32
+		numParams int // Length of parameter request list.
+		wantOffer bool
+	}{
+		{name: "valid", op: OpRequest, cookie: MagicCookie, numParams: 8, wantOffer: true},
+		{name: "many parameters", op: OpRequest, cookie: MagicCookie, numParams: 255, wantOffer: true},
+		{name: "reply of other server", op: OpReply, cookie: MagicCookie, numParams: 8},
+		{name: "not DHCP", op: OpRequest, numParams: 8},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			st := serverTester{t: t}
+			st.sv.Configure(testServerConfig(testServer1))
+			var msg [1024]byte
+			frm, _ := NewFrame(msg[testDHCPOff:])
+			frm.SetOp(tc.op)
+			frm.SetHardware(1, 6, 0)
+			frm.SetXID(testXID)
+			*frm.CHAddrAs6() = testMAC
+			frm.SetMagicCookie(tc.cookie)
+			opts := frm.OptionsPayload()
+			n := writeOption(opts, OptMessageType, byte(MsgDiscover))
+			n += writeOption(opts[n:], OptParameterRequestList, make([]byte, tc.numParams)...)
+			opts[n] = byte(OptEnd)
+			err := st.sv.Demux(msg[:testDHCPOff+OptionsOffset+n+1], testDHCPOff)
+			if (err == nil) != tc.wantOffer {
+				t.Errorf("got err %v, want error=%v", err, !tc.wantOffer)
+			}
+			if got, ok := st.reply(); ok != tc.wantOffer || ok && got.msgType != MsgOffer {
+				t.Errorf("got reply=%v %+v, want offer=%v", ok, got, tc.wantOffer)
+			}
+		})
+	}
+}
+
+// Replies carry the relay agent of the request they answer, not the router, see RFC 2131 table 3.
+func TestServer_RelayAgent(t *testing.T) {
+	for _, relay := range [][4]byte{{}, testRelay} {
+		st := serverTester{t: t}
+		cfg := testServerConfig(testServer1)
+		cfg.Gateway = testServer2
+		st.sv.Configure(cfg)
+		st.cl.BeginRequest(testXID, RequestConfig{ClientHardwareAddr: testMAC})
+		for range 2 {
+			msgType := st.exchange(func(frm Frame) { *frm.GIAddr() = relay }).msgType
+			frm, _ := NewFrame(st.buf[14+testDHCPOff:])
+			if got := *frm.GIAddr(); got != relay {
+				t.Errorf("%s: got relay agent %v, want %v", msgType, got, relay)
+			}
+		}
+		if router, _ := st.cl.RouterAddr(); router != cfg.Gateway {
+			t.Errorf("got router %v, want %v", router, cfg.Gateway)
 		}
 	}
 }

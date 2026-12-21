@@ -17,11 +17,12 @@ var (
 	errUnknownClient   = errors.New("dhcpv4 server: request for non existing client")
 	errUnexpectedXID   = errors.New("dhcpv4 server: unexpected XID for client")
 	errUnexpectedState = errors.New("dhcpv4 server: request in unexpected state")
+	errNotOffered      = errors.New("dhcpv4 server: request for address not offered")
 	errUnhandledMsg    = errors.New("dhcpv4 server: unhandled message type")
 )
 
 // Server leases the IPv4 addresses of a subnet to DHCPv4 clients. Call [Server.Configure] before use.
-// Server keeps no time: addresses are only freed when clients release them.
+// Server keeps no time: addresses are only freed when clients release them or choose the offer of another server.
 // Server is not safe for concurrent use.
 type Server struct {
 	connID       atomic.Uint32
@@ -59,6 +60,7 @@ type serverEntry struct {
 	xid         uint32
 	port        uint16
 	addr        [4]byte
+	giaddr      [4]byte // Relay agent of last message, zero if none.
 	requestlist [10]byte
 	hwaddr      [6]byte
 	clientIdlen uint8
@@ -68,7 +70,7 @@ type serverEntry struct {
 	//  - Selecting: Server sent out offer, request not received.
 	//  - Requesting: Request received, pending Ack sent out.
 	//  - Bound: Ack sent out, no more pending data to be sent.
-	// A request to extend the lease takes Bound back to Requesting.
+	// A request to extend the lease or retransmitted after a lost Ack takes Bound back to Requesting.
 	state ClientState
 	// Client asked for broadcast replies and has no address yet.
 	broadcast bool
@@ -125,6 +127,10 @@ func (sv *Server) Demux(carrierData []byte, frameOffset int) error {
 	dfrm, err := NewFrame(dhcpData)
 	if err != nil {
 		return err
+	} else if dfrm.Op() != OpRequest {
+		return lneto.ErrPacketDrop // Reply of other server.
+	} else if dfrm.MagicCookie() != MagicCookie {
+		return lneto.ErrInvalidField
 	}
 	dfrm.ValidateSize(&sv.vld)
 	if sv.vld.HasError() {
@@ -135,6 +141,7 @@ func (sv *Server) Demux(carrierData []byte, frameOffset int) error {
 	var clientID []byte
 	var reqlist []byte
 	var reqAddr []byte
+	var serverID []byte
 	var hostname []byte
 	err = dfrm.ForEachOption(func(off int, op OptNum, data []byte) error {
 		switch op {
@@ -151,13 +158,14 @@ func (sv *Server) Demux(carrierData []byte, frameOffset int) error {
 				clientID = data
 			}
 		case OptParameterRequestList:
-			if len(data) > 36 {
-				return errors.New("too many request options")
-			}
 			reqlist = data
 		case OptRequestedIPaddress:
 			if len(data) == 4 {
 				reqAddr = data
+			}
+		case OptServerIdentification:
+			if len(data) == 4 {
+				serverID = data
 			}
 		}
 		return nil
@@ -189,6 +197,7 @@ func (sv *Server) Demux(carrierData []byte, frameOffset int) error {
 	}
 
 	client.broadcast = dfrm.Flags()&FlagBroadcast != 0 && ciaddr == [4]byte{}
+	client.giaddr = *dfrm.GIAddr()
 	switch msgType {
 	case MsgDiscover:
 		if clientExists && (client.state == StateInit || client.state == StateRequesting) {
@@ -216,13 +225,23 @@ func (sv *Server) Demux(carrierData []byte, frameOffset int) error {
 		if !clientExists {
 			return errUnknownClient
 		}
+		if len(serverID) != 0 && [4]byte(serverID) != sv.siaddr {
+			// Client chose another server. Declines our offer if there is one, see RFC 2131 section 4.3.2.
+			if dfrm.XID() != client.xid || client.state != StateInit && client.state != StateSelecting {
+				return lneto.ErrPacketDrop
+			}
+			sv.removeClient(clientIDRaw, client)
+			return nil
+		}
 		extendsLease := ciaddr == client.addr && (client.state == StateBound || client.state == StateRequesting)
 		if extendsLease {
 			client.xid = dfrm.XID() // Renewals and rebinds are exchanges of their own.
 		} else if dfrm.XID() != client.xid {
 			return errUnexpectedXID
-		} else if client.state != StateSelecting && client.state != StateRequesting {
-			return errUnexpectedState
+		} else if client.state == StateInit {
+			return errUnexpectedState // Offer not sent yet.
+		} else if len(reqAddr) != 0 && [4]byte(reqAddr) != client.addr || ciaddr != [4]byte{} && ciaddr != client.addr {
+			return errNotOffered
 		}
 		if client.state != StateRequesting {
 			client.state = StateRequesting
@@ -233,10 +252,7 @@ func (sv *Server) Demux(carrierData []byte, frameOffset int) error {
 		if !clientExists {
 			return errUnknownClient
 		}
-		if client.state == StateInit || client.state == StateRequesting {
-			sv.pending--
-		}
-		delete(sv.hosts, clientIDRaw)
+		sv.removeClient(clientIDRaw, client)
 		return nil
 
 	default:
@@ -330,7 +346,7 @@ func (sv *Server) Encapsulate(carrierData []byte, offsetToIP, offsetToFrame int)
 	}
 	*dfrm.YIAddr() = client.addr // Offer here.
 	*dfrm.SIAddr() = sv.siaddr
-	*dfrm.GIAddr() = sv.gwaddr
+	*dfrm.GIAddr() = client.giaddr
 	copy(dfrm.CHAddrAs6()[:], client.hwaddr[:])
 	dfrm.SetMagicCookie(MagicCookie)
 	if carrierIsIP {
@@ -394,6 +410,14 @@ func (sv *Server) isAddrAssigned(addr [4]byte) bool {
 		}
 	}
 	return false
+}
+
+// removeClient frees the address of client and cancels the reply pending for it, if any.
+func (sv *Server) removeClient(clientID [36]byte, client serverEntry) {
+	if client.state == StateInit || client.state == StateRequesting {
+		sv.pending--
+	}
+	delete(sv.hosts, clientID)
 }
 
 func (sv *Server) getClient(clientID [36]byte) (serverEntry, bool) {

@@ -290,6 +290,8 @@ func (s *StackAsync) Reset(cfg StackConfig) (err error) {
 	s.udps.ResetUDP(udpConns)
 
 	internal.SliceReuse(&s.userUDPs, int(cfg.MaxActiveUDPPorts))
+	s.userUDPs = s.userUDPs[:cfg.MaxActiveUDPPorts]
+	clear(s.userUDPs)
 
 	// Enable TCP if connections present.
 	if cfg.MaxActiveTCPPorts > 0 {
@@ -656,19 +658,27 @@ func (s *StackAsync) RegisterUDPBroadcast4(node lneto.StackNode, remotePort uint
 	return s.registerUDP4(node, nil, remotePort, true)
 }
 
-func (s *StackAsync) registerUDP4(node lneto.StackNode, raddr []byte, remotePort uint16, broadcast bool) error {
+func (s *StackAsync) registerUDP4(node lneto.StackNode, raddr []byte, remotePort uint16, broadcast bool) (err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	idx := len(s.userUDPs)
-	if idx >= cap(s.userUDPs) {
+	idx := 0
+	for idx < len(s.userUDPs) && !s.userUDPs[idx].IsClosed() {
+		idx++
+	}
+	if idx == len(s.userUDPs) {
 		return lneto.ErrExhausted
 	}
-	s.userUDPs = s.userUDPs[:idx+1]
-	s.userUDPs[idx].SetStackNode(node, raddr, remotePort)
+	port := &s.userUDPs[idx]
+	port.SetStackNode(node, raddr, remotePort)
 	if broadcast {
-		return s.udps.RegisterBroadcast(&s.userUDPs[idx], nil)
+		err = s.udps.RegisterBroadcast(port, nil)
+	} else {
+		err = s.udps.RegisterMACFiltered(port, nil)
 	}
-	return s.udps.RegisterMACFiltered(&s.userUDPs[idx], nil)
+	if err != nil {
+		*port = internet.StackUDPPort{} // Leave port for others.
+	}
+	return err
 }
 
 func (s *StackAsync) RegisterListenerUDP(conn *udp.Conn) (err error) {

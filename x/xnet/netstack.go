@@ -129,7 +129,7 @@ func (netstack *Netstack) EnableICMP(enabled bool) error {
 }
 
 // EnableDHCP performs a DHCPv4 request, writes the assigned address into the
-// stack, and resolves the gateway hardware address via ARP.
+// stack, and resolves the gateway hardware address via ARP. subnetBits is -1 if the server omitted the subnet mask.
 func (netstack *Netstack) EnableDHCP(ctx context.Context, enabled bool, requestAddr netip.Addr) (assigned netip.Addr, routerGW netip.Addr, subnetBits int, err error) {
 	var addr [4]byte
 	if !enabled {

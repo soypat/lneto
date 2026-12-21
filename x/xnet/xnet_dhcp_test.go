@@ -297,7 +297,6 @@ func TestStackAsyncDHCP(t *testing.T) {
 		Router:        addr(gwAddr),
 		AssignedAddr4: [4]byte{192, 168, 1, 2},
 		ServerAddr:    addr(svAddr),
-		Gateway:       addr(gwAddr),
 		Subnet:        netip.MustParsePrefix("192.168.1.0/24"),
 		TLease:        3600, TRenewal: 1800, TRebind: 3150,
 	}
@@ -322,7 +321,6 @@ func TestStackAsyncDHCP(t *testing.T) {
 				Router:        addr(gwAddr),
 				AssignedAddr4: [4]byte{192, 168, 1, 2},
 				ServerAddr:    addr(svAddr),
-				Gateway:       addr(gwAddr),
 				Subnet:        netip.MustParsePrefix("192.168.1.0/24"),
 				TLease:        7200, TRenewal: 3600, TRebind: 6300,
 			},
@@ -336,7 +334,6 @@ func TestStackAsyncDHCP(t *testing.T) {
 				Router:        addr(gwAddr),
 				AssignedAddr4: [4]byte{192, 168, 1, 2},
 				ServerAddr:    addr(svAddr),
-				Gateway:       addr(gwAddr),
 				Subnet:        netip.MustParsePrefix("192.168.1.0/24"),
 				TLease:        3600, TRenewal: 1800, TRebind: 3150,
 			},
@@ -356,7 +353,6 @@ func TestStackAsyncDHCP(t *testing.T) {
 				Router:        addr(gwAddr),
 				AssignedAddr4: [4]byte{192, 168, 1, 50},
 				ServerAddr:    addr(svAddr),
-				Gateway:       addr(gwAddr),
 				Subnet:        netip.MustParsePrefix("192.168.1.0/24"),
 				TLease:        3600, TRenewal: 1800, TRebind: 3150,
 			},
@@ -369,7 +365,6 @@ func TestStackAsyncDHCP(t *testing.T) {
 				Router:        addr(svAddr2),
 				AssignedAddr4: [4]byte{10, 1, 0, 2},
 				ServerAddr:    addr(svAddr2),
-				Gateway:       addr(svAddr2),
 				Subnet:        netip.MustParsePrefix("10.1.0.0/16"),
 				TLease:        3600, TRenewal: 1800, TRebind: 3150,
 			},
@@ -430,7 +425,6 @@ func TestStackAsyncDHCP(t *testing.T) {
 				Router:        addr(gwAddr),
 				AssignedAddr4: [4]byte{192, 168, 1, 2},
 				ServerAddr:    addr(svAddr),
-				Gateway:       addr(gwAddr),
 				Subnet:        netip.MustParsePrefix("192.168.1.0/24"),
 				TLease:        3600, TRenewal: 1800, TRebind: 3150,
 			},
@@ -448,6 +442,18 @@ func TestStackAsyncDHCP(t *testing.T) {
 			onReply:      editReply(dhcpv4.MsgAck, false, renameOpt(dhcpv4.OptRebindingTimeValue, dhcpv4.OptVendorClassIdentifier)),
 			wantDiscover: discover,
 			want:         lease,
+		},
+		{
+			name:         "subnet-mask-omitted",
+			svcfg:        svcfg,
+			onReply:      editReply(dhcpv4.MsgAck, false, renameOpt(dhcpv4.OptSubnetMask, dhcpv4.OptVendorClassIdentifier)),
+			wantDiscover: discover,
+			want: DHCPResults{
+				Router:        addr(gwAddr),
+				AssignedAddr4: [4]byte{192, 168, 1, 2},
+				ServerAddr:    addr(svAddr),
+				TLease:        3600, TRenewal: 1800, TRebind: 3150,
+			},
 		},
 	}
 	for _, tc := range tests {
@@ -522,6 +528,22 @@ func TestStackAsyncDHCP(t *testing.T) {
 			if got := client.Addr4(); got != tc.want.AssignedAddr4 {
 				t.Errorf("Addr4 after assimilate=%v, want %v", got, tc.want.AssignedAddr4)
 			}
+
+			// Internet hosts are reached through the gateway: no ARP query for them on the local network.
+			var conn udp.Conn
+			err = conn.Configure(udp.ConnConfig{RxBuf: make([]byte, 64), TxBuf: make([]byte, 64), RxQueueSize: 1, TxQueueSize: 1,
+				RWBackoff: backoffYield, MTU: dhcpTestMTU})
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = client.DialUDP4(&conn, 1024, dnsAddr, 53)
+			if err != nil {
+				t.Fatal(err)
+			}
+			n, err := client.EgressEthernet(l.buf[:])
+			if n != 0 || err != nil {
+				t.Errorf("sent frame on dialing %v: %x err=%v", dnsAddr, l.buf[:n], err)
+			}
 		})
 	}
 }
@@ -564,6 +586,8 @@ func TestStackBlockingDHCP(t *testing.T) {
 		{name: "cancelled-mid-exchange", wantErr: context.Canceled,
 			onReply:  onReplyType(dhcpv4.MsgOffer, func(l *dhcpLink) { l.cancel() }),
 			wantSent: []dhcpv4.MessageType{discover}},
+		{name: "cancelled-on-ack", onReply: onReplyType(dhcpv4.MsgAck, func(l *dhcpLink) { l.cancel() }),
+			wantSent: []dhcpv4.MessageType{discover, request}},
 		{name: "ack-during-last-backoff", overslept: true, wantSent: []dhcpv4.MessageType{discover, request}},
 		{name: "nak-during-last-backoff", overslept: true, wantErr: dhcpv4.ErrNAK, onReply: nakAck,
 			wantSent: []dhcpv4.MessageType{discover, request}},
@@ -699,15 +723,16 @@ type udpCounter struct {
 	connID   atomic.Uint32
 	port     uint16
 	received int
+	err      error // Returned on sending and receiving.
 }
 
 func (u *udpCounter) ConnectionID() *atomic.Uint32              { return &u.connID }
 func (u *udpCounter) Protocol() uint64                          { return uint64(lneto.IPProtoUDP) }
 func (u *udpCounter) LocalPort() uint16                         { return u.port }
-func (u *udpCounter) Encapsulate([]byte, int, int) (int, error) { return 0, nil }
+func (u *udpCounter) Encapsulate([]byte, int, int) (int, error) { return 0, u.err }
 func (u *udpCounter) Demux([]byte, int) error {
 	u.received++
-	return nil
+	return u.err
 }
 
 // ip4TestPacket returns a valid IPv4 packet from 192.0.2.200 to dst: a UDP datagram,
@@ -815,6 +840,84 @@ func TestStackAsyncRegisterUDPBroadcast4(t *testing.T) {
 	}
 }
 
+// StackConfig.MaxActiveUDPPorts limits registered nodes: failed and ended registrations take no port.
+func TestStackAsyncRegisterUDP4Reuse(t *testing.T) {
+	ours := [4]byte{192, 0, 2, 1}
+	register := func(stack *StackAsync, node *udpCounter) error { return stack.RegisterUDP4(node, [4]byte{}, 0) }
+	tests := []struct {
+		name string
+		// attempt registers a node while a is registered. a is registered after it.
+		attempt func(stack *StackAsync, a *udpCounter) error
+		wantErr error
+	}{
+		{name: "port taken", wantErr: lneto.ErrAlreadyRegistered, attempt: func(stack *StackAsync, a *udpCounter) error {
+			return register(stack, &udpCounter{port: a.port})
+		}},
+		{name: "registration ended", attempt: func(stack *StackAsync, a *udpCounter) error {
+			a.connID.Add(1)
+			return register(stack, a)
+		}},
+		{name: "closed on sending", attempt: func(stack *StackAsync, a *udpCounter) error {
+			var buf [dhcpTestMTU]byte
+			a.err = net.ErrClosed
+			stack.EgressIP(buf[:])
+			a.err = nil
+			return register(stack, a)
+		}},
+		{name: "closed on receiving", attempt: func(stack *StackAsync, a *udpCounter) error {
+			a.err = net.ErrClosed
+			stack.IngressIP(ip4TestPacket(ours, lneto.IPProtoUDP, a.port))
+			a.err = nil
+			return register(stack, a)
+		}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var stack StackAsync
+			err := stack.Reset(StackConfig{
+				Hostname:          "udp-1",
+				RandSeed:          1,
+				StaticAddress4:    ours,
+				HardwareAddress:   [6]byte{0xbe, 0xef, 0, 0, 0, 1},
+				MTU:               dhcpTestMTU,
+				MaxActiveUDPPorts: 2,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			a, b := udpCounter{port: 1001}, udpCounter{port: 1002}
+			err = register(&stack, &a)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i := range 5 {
+				err = tc.attempt(&stack, &a)
+				if err != tc.wantErr {
+					t.Fatalf("registration %d: got err %v, want %v", i, err, tc.wantErr)
+				}
+			}
+			err = register(&stack, &b)
+			if err != nil {
+				t.Fatal("one of two ports taken:", err)
+			}
+			err = register(&stack, &udpCounter{port: 1003})
+			if err != lneto.ErrExhausted {
+				t.Errorf("both ports taken: got err %v, want %v", err, lneto.ErrExhausted)
+			}
+			a.received = 0
+			for _, node := range []*udpCounter{&a, &b} {
+				err = stack.IngressIP(ip4TestPacket(ours, lneto.IPProtoUDP, node.port))
+				if err != nil {
+					t.Error(err)
+				}
+			}
+			if a.received != 1 || b.received != 1 {
+				t.Errorf("nodes received %d and %d packets, want 1 each", a.received, b.received)
+			}
+		})
+	}
+}
+
 func checkDHCPResults(t *testing.T, got, want *DHCPResults) {
 	t.Helper()
 	if !slices.Equal(got.DNSServers, want.DNSServers) {
@@ -839,7 +942,7 @@ func checkDHCPResults(t *testing.T, got, want *DHCPResults) {
 		t.Errorf("Gateway=%v, want %v", got.Gateway, want.Gateway)
 	}
 	// Subnet is interface-style: assigned address with the network's prefix length.
-	if got.Subnet.Masked() != want.Subnet || got.Subnet.Addr() != netip.AddrFrom4(want.AssignedAddr4) {
+	if got.Subnet.Masked() != want.Subnet || want.Subnet.IsValid() && got.Subnet.Addr() != netip.AddrFrom4(want.AssignedAddr4) {
 		t.Errorf("Subnet=%v, want network %v holding %v", got.Subnet, want.Subnet, want.AssignedAddr4)
 	}
 	if got.TLease != want.TLease || got.TRenewal != want.TRenewal || got.TRebind != want.TRebind {

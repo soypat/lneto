@@ -269,7 +269,7 @@ func (c *Client) Encapsulate(carrierData []byte, offsetToIP, offsetToFrame int) 
 
 	// Options below always fit in 255 bytes.
 	numOpts, _ := EncodeOption(opts, OptMessageType, byte(msgType))
-	n, _ := EncodeOption(opts[numOpts:], OptParameterRequestList, defaultParamReqList...)
+	n, _ := EncodeOption(opts[numOpts:], OptParameterRequestList, defaultParamReqList[:]...)
 	numOpts += n
 	n, _ = EncodeOption16(opts[numOpts:], OptMaximumMessageSize, uint16(min(len(dst), math.MaxUint16)))
 	numOpts += n
@@ -345,7 +345,7 @@ func (c *Client) Demux(carrierData []byte, frameOffset int) error {
 	default:
 		return lneto.ErrPacketDrop
 	}
-	if frameOffset > 28 && c.svIPtos == 0 {
+	if frameOffset >= 28 && c.svIPtos == 0 {
 		ifrm, _ := ipv4.NewFrame(carrierData)
 		c.svIPtos = ifrm.ToS()
 	}
@@ -477,25 +477,30 @@ func (d *Client) DNSServerFirst() netip.Addr {
 	return netip.AddrFrom4(d.lease.dns[0])
 }
 
-// SubnetPrefix returns the assigned address with the prefix length of its subnet. Zero value if there is no [Client.AssignedAddr].
+// SubnetPrefix returns the assigned address with the prefix length of its subnet. Zero value if there is no [Client.AssignedAddr]
+// or if [Client.SubnetCIDRBits] is zero: a valid /0 would hold every host.
 func (d *Client) SubnetPrefix() ipv4.Prefix {
-	if !d.offer.valid {
+	prefixLen := d.SubnetCIDRBits()
+	if !d.offer.valid || prefixLen == 0 {
 		return ipv4.Prefix{}
 	}
-	return ipv4.PrefixFrom(d.offer.addr, d.SubnetCIDRBits())
+	return ipv4.PrefixFrom(d.offer.addr, prefixLen)
 }
 
-// SubnetCIDRBits returns the prefix length of the subnet. Zero if omitted by server.
+// SubnetCIDRBits returns the prefix length of the subnet. Zero if omitted by server or if the bits set in [Client.Subnet] are not contiguous.
 func (d *Client) SubnetCIDRBits() uint8 {
 	if !d.lease.subnet.valid {
 		return 0
 	}
-	v := binary.BigEndian.Uint32(d.lease.subnet.addr[:])
-	return 32 - uint8(bits.TrailingZeros32(v))
+	hostMask := ^binary.BigEndian.Uint32(d.lease.subnet.addr[:])
+	if hostMask&(hostMask+1) != 0 {
+		return 0
+	}
+	return uint8(bits.LeadingZeros32(hostMask))
 }
 
 // defaultParamReqList are the options asked of the server in every message.
-var defaultParamReqList = []byte{
+var defaultParamReqList = [...]byte{
 	byte(OptSubnetMask),
 	byte(OptTimeOffset),
 	byte(OptRouter),

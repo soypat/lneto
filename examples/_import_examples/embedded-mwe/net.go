@@ -117,6 +117,7 @@ const (
 
 // dhcpNext returns the step due elapsed into lease and how long to wait before taking it.
 // After a failed renewal or rebind it waits half the time left to T2 or expiry, see RFC 2131 section 4.4.5.
+// The minimum wait does not go past them: the address must not be used once expired.
 func dhcpNext(lease *xnet.DHCPResults, elapsed time.Duration, failed bool) (step dhcpStep, wait time.Duration) {
 	const infinite = 0xffff_ffff // RFC 2131 section 3.3.
 	if lease.TLease == 0 || lease.TLease == infinite {
@@ -135,7 +136,7 @@ func dhcpNext(lease *xnet.DHCPResults, elapsed time.Duration, failed bool) (step
 		step, next = dhcpRebind, end
 	}
 	if failed {
-		wait = max((next-elapsed)/2, dhcpMinRetryWait)
+		wait = min(max((next-elapsed)/2, dhcpMinRetryWait), next-elapsed)
 	}
 	return step, wait
 }

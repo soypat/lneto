@@ -98,11 +98,9 @@ func (s StackBlocking) doDHCPv4Extend(ctx context.Context, dst *DHCPResults, tim
 func (s StackBlocking) waitDHCPv4(ctx context.Context, xid uint32, deadline int64, dst *DHCPResults) error {
 	var backoffs uint
 	lastState := dhcpv4.StateInit
-	// Exchange is polled once more after the deadline: it may have ended during the last backoff.
+	// Exchange is polled once more after the deadline or ctx is done: it may have ended during the last backoff.
 	for expired := false; ; expired = s.checkDeadline(deadline) != nil {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
+		ctxErr := ctx.Err()
 		state, active := s.async.DHCPv4Peek(xid)
 		if !active {
 			return net.ErrClosed // Aborted or superseded by another request.
@@ -110,6 +108,8 @@ func (s StackBlocking) waitDHCPv4(ctx context.Context, xid uint32, deadline int6
 			return dhcpv4.ErrNAK
 		} else if state == dhcpv4.StateBound {
 			return s.async.DHCPv4Results(dst) // DHCP done succesfully.
+		} else if ctxErr != nil {
+			return ctxErr
 		} else if expired {
 			return errDeadlineExceed
 		} else if state != lastState {
