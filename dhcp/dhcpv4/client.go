@@ -19,12 +19,20 @@ const (
 	maxClientID   = 32 // [bytes]
 	maxDNSServers = 4  // Excess servers in lease are ignored.
 	maxNTPServers = 3
+)
 
-	// minLeaseRetryWait is the wait after a failed renewal or rebind, RFC 2131 section 4.4.5.
-	minLeaseRetryWait = 60 * time.Second
-	// Bounds of the wait for a reply, which doubles while there is none. RFC 2131 section 4.1.
-	minReplyWait = 1 * time.Second
-	maxReplyWait = 64 * time.Second
+// Timing of [LeaseNext] and [RequestNext].
+const (
+	// Shortest wait before repeating a request to extend the lease. RFC 2131 section 4.4.5.
+	minExtendWait = 60 * time.Second
+	// First wait before sending a message again, doubled each time. RFC 2131 section 4.1 suggests 4 seconds:
+	// shorter so that a lost message is recovered from within timeouts of a few seconds.
+	minResendWait = 1 * time.Second
+	maxResendWait = 64 * time.Second // RFC 2131 section 4.1.
+	// How long an exchange may take before giving up on a silent server. RFC 2131 section 3.1 suggests about 60 seconds.
+	maxRequestTime = 64 * time.Second
+	// First wait before checking for an answer to a request to extend the lease, doubled each time. Not in RFC 2131.
+	minAnswerPoll = 1 * time.Second
 )
 
 // Client obtains and extends a single DHCPv4 lease. Exchanges with the server are started
@@ -512,13 +520,13 @@ func LeaseNext(state ClientState, t1, t2, lease uint32, elapsed, sinceRequest ti
 	if requested >= rebind {
 		next = end
 	}
-	due := requested + min(max((next-requested)/2, minLeaseRetryWait), next-requested)
+	due := requested + min(max((next-requested)/2, minExtendWait), next-requested)
 	if requested < renew {
 		due = renew // Requested early.
 	} else if requested >= rebind && state == StateRenewing {
 		due = requested // Should have been a rebind.
 	}
-	return step, min(max(due-elapsed, 0), max(sinceRequest, minReplyWait))
+	return step, min(max(due-elapsed, 0), max(sinceRequest, minAnswerPoll))
 }
 
 // RequestNext is [LeaseNext] for a client without a lease. Returns [LeaseAwait] and how long to wait for a reply, zero if
@@ -532,14 +540,14 @@ func RequestNext(state ClientState, elapsed, sinceSent time.Duration, random uin
 	if state == StateClosed {
 		return LeaseRestart, 0
 	}
-	// Waits before the last message add up to that wait less minReplyWait, give or take 25%.
-	wait = minReplyWait
-	for wait < maxReplyWait && elapsed-sinceSent+minReplyWait > wait*3/2 {
+	// Waits before the last message add up to that wait less minResendWait, give or take 25%.
+	wait = minResendWait
+	for wait < maxResendWait && elapsed-sinceSent+minResendWait > wait*3/2 {
 		wait *= 2
 	}
 	wait += (wait/2)*time.Duration(random>>16)>>16 - wait/4
 	wait = max(wait-sinceSent, 0)
-	if wait == 0 && state == StateRequesting && elapsed >= maxReplyWait {
+	if wait == 0 && state == StateRequesting && elapsed >= maxRequestTime {
 		return LeaseRestart, 0 // Only the server of the chosen offer can answer, see RFC 2131 section 3.1.
 	}
 	return LeaseAwait, wait
