@@ -49,7 +49,7 @@ func (state ClientState) HasIP() bool {
 	return state == StateBound || state == StateRenewing || state == StateRebinding
 }
 
-// LeaseStep is the next action to keep a lease. See [LeaseNext].
+// LeaseStep is the next action to obtain or keep a lease. See [LeaseNext] and [RequestNext].
 type LeaseStep uint8
 
 const (
@@ -61,6 +61,8 @@ const (
 	LeaseRebind // rebind
 	// Lease expired: stop using the address and obtain a new one. See [Client.BeginRequest].
 	LeaseRestart // restart
+	// A new lease is being requested: wait for a reply. See [Client.Retransmit].
+	LeaseAwait // await
 )
 
 func EncodeOptionString(dst []byte, opt OptNum, data string) (int, error) {

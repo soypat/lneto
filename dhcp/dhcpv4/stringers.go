@@ -172,11 +172,12 @@ func _() {
 	_ = x[LeaseRenew-1]
 	_ = x[LeaseRebind-2]
 	_ = x[LeaseRestart-3]
+	_ = x[LeaseAwait-4]
 }
 
-const _LeaseStep_name = "keeprenewrebindrestart"
+const _LeaseStep_name = "keeprenewrebindrestartawait"
 
-var _LeaseStep_index = [...]uint8{0, 4, 9, 15, 22}
+var _LeaseStep_index = [...]uint8{0, 4, 9, 15, 22, 27}
 
 func (i LeaseStep) String() string {
 	idx := int(i) - 0

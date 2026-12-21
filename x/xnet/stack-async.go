@@ -49,6 +49,7 @@ type StackAsync struct {
 	// dhcpReqAt is when the last DHCP exchange began, of mono. dhcpLeaseAt is when the one that obtained the lease
 	// being extended began. See [StackAsync.dhcpv4LeaseStart].
 	dhcpReqAt, dhcpLeaseAt int64
+	dhcpSentAt             int64 // When the last DHCP exchange began or DHCPv4Maintain last sent its message again.
 
 	arpt subnetTable
 
@@ -878,8 +879,14 @@ func (s *StackAsync) DHCPv4Start(cfg DHCPv4Config) (xid uint32, err error) {
 	if err != nil {
 		return 0, err
 	}
+	_, err = s.registerDHCPv4(xid, dhcpBroadcastMAC[:])
+	if err != nil {
+		s.dhcp.Abort() // Would never be sent.
+		return 0, err
+	}
 	s.dhcpReqAt = s.mono.Nanotime()
-	return s.registerDHCPv4(xid, dhcpBroadcastMAC[:])
+	s.dhcpSentAt = s.dhcpReqAt
+	return xid, nil
 }
 
 // DHCPv4Renew starts an exchange to extend the lease with the server that granted it, resolving its
@@ -888,17 +895,17 @@ func (s *StackAsync) DHCPv4Start(cfg DHCPv4Config) (xid uint32, err error) {
 func (s *StackAsync) DHCPv4Renew() (xid uint32, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.dhcpv4Renew()
+	return s.dhcpv4Renew(s.mono.Nanotime())
 }
 
-func (s *StackAsync) dhcpv4Renew() (xid uint32, err error) {
+func (s *StackAsync) dhcpv4Renew(now int64) (xid uint32, err error) {
 	leaseStart := s.dhcpv4LeaseStart()
 	xid = s.prand32()
 	err = s.dhcp.BeginRenew(xid)
 	if err != nil {
 		return 0, err
 	}
-	s.dhcpReqAt, s.dhcpLeaseAt = s.mono.Nanotime(), leaseStart
+	s.dhcpReqAt, s.dhcpSentAt, s.dhcpLeaseAt = now, now, leaseStart
 	server, _ := s.dhcp.ServerAddr()
 	mac, err := s.arpt.hwDynamicResolve(server, &s.arp) // Nil for servers off subnet: sent to gateway.
 	if err != nil {
@@ -912,67 +919,66 @@ func (s *StackAsync) dhcpv4Renew() (xid uint32, err error) {
 func (s *StackAsync) DHCPv4Rebind() (xid uint32, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.dhcpv4Rebind()
+	return s.dhcpv4Rebind(s.mono.Nanotime())
 }
 
-func (s *StackAsync) dhcpv4Rebind() (xid uint32, err error) {
+func (s *StackAsync) dhcpv4Rebind(now int64) (xid uint32, err error) {
 	leaseStart := s.dhcpv4LeaseStart()
 	xid = s.prand32()
 	err = s.dhcp.BeginRebind(xid)
 	if err != nil {
 		return 0, err
 	}
-	s.dhcpReqAt, s.dhcpLeaseAt = s.mono.Nanotime(), leaseStart
+	s.dhcpReqAt, s.dhcpSentAt, s.dhcpLeaseAt = now, now, leaseStart
 	return s.registerDHCPv4(xid, dhcpBroadcastMAC[:])
 }
 
 // DHCPv4Maintain requests to extend the DHCPv4 lease if due: from T1 to the server that granted it, from T2 to any,
-// see [dhcpv4.LeaseNext]. Does not block: call again after wait or sooner. The returned step is one of:
+// see [dhcpv4.LeaseNext]. While a lease is being requested sends unanswered messages again after about 1 second, doubling
+// each time, see [dhcpv4.RequestNext]. Does not block: call again after wait or sooner. The returned step is one of:
 //   - [dhcpv4.LeaseRenew], [dhcpv4.LeaseRebind]: lease is kept. err is set if a request was due and could not be sent.
-//   - [dhcpv4.LeaseKeep]: nothing to do. Lease does not expire or a new one is being requested.
-//   - [dhcpv4.LeaseRestart]: no lease, i.e. expired or refused by server. Stop using its address and request a new one.
+//   - [dhcpv4.LeaseKeep]: lease does not expire. No need to call again.
+//   - [dhcpv4.LeaseAwait]: a new lease is being requested.
+//   - [dhcpv4.LeaseRestart]: no lease, i.e. expired, refused by server or server is gone since its offer.
+//     Stop using its address and request a new one.
 //
 // An extended lease may carry other parameters, see [StackAsync.DHCPv4Results].
 func (s *StackAsync) DHCPv4Maintain() (step dhcpv4.LeaseStep, wait time.Duration, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	state := s.dhcp.State()
-	if state == dhcpv4.StateClosed {
-		return dhcpv4.LeaseRestart, 0, nil
-	} else if !state.HasIP() {
-		return dhcpv4.LeaseKeep, 0, nil
-	}
 	now := s.mono.Nanotime()
-	step, wait = s.dhcpv4LeaseNext(s.dhcpReqAt, dhcpv4.LeaseKeep)
-	if step == dhcpv4.LeaseKeep {
+	step, wait = s.dhcpv4Next(now)
+	if wait > 0 {
+		return step, wait, nil
+	}
+	switch step { // Due.
+	case dhcpv4.LeaseKeep:
 		return step, 0, nil
-	} else if state != dhcpv4.StateBound {
-		_, wait = s.dhcpv4LeaseNext(s.dhcpReqAt, step) // Last request is unanswered.
-	}
-	wait -= time.Duration(now - s.dhcpReqAt)
-	if wait <= 0 {
-		step, _ = s.dhcpv4LeaseNext(now, dhcpv4.LeaseKeep)
-		if step == dhcpv4.LeaseRestart {
+	case dhcpv4.LeaseRestart:
+		if s.dhcp.State() != dhcpv4.StateClosed { // Keep the refused exchange for DHCPv4Peek.
 			s.dhcp.Abort()
-			return step, 0, nil
-		} else if step == dhcpv4.LeaseRenew && state != dhcpv4.StateRebinding {
-			_, err = s.dhcpv4Renew()
-		} else {
-			_, err = s.dhcpv4Rebind()
 		}
-		_, wait = s.dhcpv4LeaseNext(now, step)
+		return step, 0, nil
+	case dhcpv4.LeaseRenew:
+		_, err = s.dhcpv4Renew(now)
+	case dhcpv4.LeaseRebind:
+		_, err = s.dhcpv4Rebind(now)
+	case dhcpv4.LeaseAwait:
+		s.dhcp.Retransmit(s.dhcp.XID())
+		s.dhcpSentAt = now
 	}
-	if s.dhcp.State() != dhcpv4.StateBound {
-		// Next try may be hours away. Have caller look for a NAK 1, 2, 4... seconds after the request.
-		wait = min(wait, max(time.Duration(now-s.dhcpReqAt), time.Second))
-	}
+	step, wait = s.dhcpv4Next(now)
 	return step, wait, err
 }
 
-// dhcpv4LeaseNext is [dhcpv4.LeaseNext] for the lease at time at of mono.
-func (s *StackAsync) dhcpv4LeaseNext(at int64, failed dhcpv4.LeaseStep) (step dhcpv4.LeaseStep, wait time.Duration) {
-	elapsed := time.Duration(at - s.dhcpv4LeaseStart())
-	return dhcpv4.LeaseNext(s.dhcp.RenewalSeconds(), s.dhcp.RebindingSeconds(), s.dhcp.IPLeaseSeconds(), elapsed, failed)
+// dhcpv4Next returns the next step to obtain or keep the lease at time now of mono, due if wait is zero.
+func (s *StackAsync) dhcpv4Next(now int64) (step dhcpv4.LeaseStep, wait time.Duration) {
+	state, sinceSent := s.dhcp.State(), time.Duration(now-s.dhcpSentAt)
+	if !state.HasIP() {
+		return dhcpv4.RequestNext(state, time.Duration(now-s.dhcpReqAt), sinceSent, s.dhcp.XID())
+	}
+	elapsed := time.Duration(now - s.dhcpv4LeaseStart())
+	return dhcpv4.LeaseNext(state, s.dhcp.RenewalSeconds(), s.dhcp.RebindingSeconds(), s.dhcp.IPLeaseSeconds(), elapsed, sinceSent)
 }
 
 // dhcpv4LeaseStart returns when the lease was requested, from which its times count. See RFC 2131 section 4.4.1.

@@ -9,8 +9,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/soypat/lneto"
+	"github.com/soypat/lneto/dhcp/dhcpv4"
 	"github.com/soypat/lneto/ethernet"
 	"github.com/soypat/lneto/ipv4"
+	"github.com/soypat/lneto/tcp"
+	"github.com/soypat/lneto/udp"
 )
 
 func TestARPLocal(t *testing.T) {
@@ -116,4 +120,90 @@ func TestResolveHardwareAddressConcurrentEgress(t *testing.T) {
 	}
 	close(done)
 	wg.Wait()
+}
+
+// TestStackAsyncRetryAfterLostARP checks trying again reaches a host on the subnet whose address was not resolved by the first try.
+func TestStackAsyncRetryAfterLostARP(t *testing.T) {
+	const firstPort = 1000
+	host := netip.AddrPortFrom(netip.AddrFrom4(dhcpServerAddr), 9)
+	backoff := func(uint) time.Duration { return lneto.BackoffFlagNop }
+	tests := []struct {
+		name     string
+		try      func(s *StackAsync, localPort uint16) error
+		wantSent int // IPv4 packets sent after both tries.
+	}{
+		{name: "udp dial", wantSent: 2, try: func(s *StackAsync, localPort uint16) error {
+			conn := new(udp.Conn)
+			err := conn.Configure(udp.ConnConfig{
+				RxBuf: make([]byte, 64), TxBuf: make([]byte, 64), RxQueueSize: 1, TxQueueSize: 1, MTU: dhcpTestMTU, RWBackoff: backoff,
+			})
+			if err == nil {
+				err = s.DialUDP(conn, localPort, host)
+			}
+			if err == nil {
+				_, err = conn.Write([]byte("hello"))
+			}
+			return err
+		}},
+		{name: "tcp dial", wantSent: 2, try: func(s *StackAsync, localPort uint16) error {
+			conn := new(tcp.Conn)
+			err := conn.Configure(tcp.ConnConfig{RxBuf: make([]byte, 64), TxBuf: make([]byte, 64), TxPacketQueueSize: 1, RWBackoff: backoff})
+			if err == nil {
+				err = s.DialTCP(conn, localPort, host)
+			}
+			return err
+		}},
+		{name: "dhcp renewal", wantSent: 1, try: func(s *StackAsync, _ uint16) error {
+			_, err := s.DHCPv4Renew() // Supersedes the previous.
+			return err
+		}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			l := newDHCPLink(t, dhcpv4.ServerConfig{ServerAddr: dhcpServerAddr, Subnet: ipv4.PrefixFrom(dhcpServerAddr, 24)})
+			l.useClock(0)
+			l.obtainLease()
+			egress := func() (frame []byte) {
+				n, err := l.client.EgressEthernet(l.buf[:])
+				if err != nil {
+					t.Fatal(err)
+				}
+				return l.buf[:n]
+			}
+			err := tc.try(l.client, firstPort)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for lost := egress(); len(lost) > 0; lost = egress() {
+				if lost[12] != 0x08 || lost[13] != 0x06 {
+					t.Fatalf("sent frame of type %x before resolving host", lost[12:14])
+				}
+			}
+			err = tc.try(l.client, firstPort+1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sent := 0
+			for range 6 {
+				if frame := egress(); len(frame) > 0 {
+					if isIPv4 := frame[12] == 0x08 && frame[13] == 0x00; isIPv4 {
+						sent++
+						if dst := [6]byte(frame); dst != dhcpServerMAC {
+							t.Errorf("sent to %x, want %x", dst, dhcpServerMAC)
+						}
+					}
+					l.server.IngressEthernet(frame)
+				}
+				n, err := l.server.EgressEthernet(l.buf[:])
+				if err != nil {
+					t.Fatal(err)
+				} else if n > 0 {
+					l.client.IngressEthernet(l.buf[:n])
+				}
+			}
+			if sent != tc.wantSent {
+				t.Errorf("sent %d packets, want %d", sent, tc.wantSent)
+			}
+		})
+	}
 }

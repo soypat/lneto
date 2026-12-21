@@ -22,11 +22,14 @@ const (
 
 	// minLeaseRetryWait is the wait after a failed renewal or rebind, RFC 2131 section 4.4.5.
 	minLeaseRetryWait = 60 * time.Second
+	// Bounds of the wait for a reply, which doubles while there is none. RFC 2131 section 4.1.
+	minReplyWait = 1 * time.Second
+	maxReplyWait = 64 * time.Second
 )
 
 // Client obtains and extends a single DHCPv4 lease. Exchanges with the server are started
 // with the Begin* methods and followed with [Client.Peek]. Client keeps no time: calling
-// BeginRenew and BeginRebind before lease expiry and Retransmit on timeout is up to the user. See [LeaseNext].
+// BeginRenew and BeginRebind before lease expiry and Retransmit on timeout is up to the user. See [LeaseNext] and [RequestNext].
 //
 // ConnectionID changes when an exchange starts and when it ends, so Client must be
 // registered on the stack after every Begin* call and needs no registration while bound.
@@ -435,6 +438,9 @@ func (c *Client) reset(xid uint32) {
 // State returns the state of the current exchange and lease. See [Client.Peek] to follow a given exchange.
 func (d *Client) State() ClientState { return d.state }
 
+// XID returns the identifier of the ongoing or last exchange, zero if there was none or it was aborted. See [Client.Peek].
+func (d *Client) XID() uint32 { return d.currentXID }
+
 // BroadcastAddr returns the broadcast address of the subnet. Returns false if omitted by server.
 func (d *Client) BroadcastAddr() ([4]byte, bool) { return d.lease.broadcast.unpack() }
 
@@ -475,32 +481,68 @@ func LeaseTimes(t1, t2, lease uint32) (renew, rebind uint32) {
 	return t1, t2
 }
 
-// LeaseNext returns the step due once elapsed since the request for the lease and how long to wait before it.
-// Call again after waiting since the step may change. failed is the step just tried without answer, [LeaseKeep] if none:
-// it is tried again after half the time left to T2 or expiry, at least a minute, see RFC 2131 section 4.4.5.
-// Waits never go past T2 nor expiry. t1, t2 and lease are in seconds, as sent by a server or from [LeaseTimes].
-func LeaseNext(t1, t2, lease uint32, elapsed time.Duration, failed LeaseStep) (step LeaseStep, wait time.Duration) {
+// LeaseNext returns the next step to keep the lease of a client in state and how long to wait before it, zero if due.
+// Call again after waiting since the step may change. elapsed counts from the request for the lease and sinceRequest from
+// the last one to extend it, not used if there is none: [StateBound]. t1, t2 and lease are in seconds, as sent by a server
+// or from [LeaseTimes].
+//
+// Unanswered requests are repeated after half the time left to T2 or expiry, at least a minute, see RFC 2131 section 4.4.5.
+// Meanwhile waits are of 1, 2, 4... seconds since the state changes when answered.
+func LeaseNext(state ClientState, t1, t2, lease uint32, elapsed, sinceRequest time.Duration) (step LeaseStep, wait time.Duration) {
 	const infinite = 0xffff_ffff // RFC 2131 section 3.3.
-	if lease == 0 || lease == infinite {
+	if !state.HasIP() {
+		return LeaseRestart, 0
+	} else if lease == 0 || lease == infinite {
 		return LeaseKeep, 0
 	}
 	t1, t2 = LeaseTimes(t1, t2, lease)
 	renew, rebind, end := time.Duration(t1)*time.Second, time.Duration(t2)*time.Second, time.Duration(lease)*time.Second
-	var next time.Duration // Where the step ends.
-	switch {
-	case elapsed >= end:
+	if elapsed >= end {
 		return LeaseRestart, 0
-	case elapsed < renew:
-		return LeaseRenew, renew - elapsed
-	case elapsed < rebind:
-		step, next = LeaseRenew, rebind
-	default:
-		step, next = LeaseRebind, end
 	}
-	if failed == step {
-		wait = min(max((next-elapsed)/2, minLeaseRetryWait), next-elapsed)
+	step = LeaseRenew
+	if elapsed >= rebind || state == StateRebinding {
+		step = LeaseRebind
 	}
-	return step, wait
+	if state == StateBound {
+		return step, max(renew-elapsed, 0)
+	}
+	requested := elapsed - sinceRequest
+	next := rebind // When the step after the one requested is due.
+	if requested >= rebind {
+		next = end
+	}
+	due := requested + min(max((next-requested)/2, minLeaseRetryWait), next-requested)
+	if requested < renew {
+		due = renew // Requested early.
+	} else if requested >= rebind && state == StateRenewing {
+		due = requested // Should have been a rebind.
+	}
+	return step, min(max(due-elapsed, 0), max(sinceRequest, minReplyWait))
+}
+
+// RequestNext is [LeaseNext] for a client without a lease. Returns [LeaseAwait] and how long to wait for a reply, zero if
+// the last message is due to be sent again, see [Client.Retransmit]. Returns [LeaseRestart] if there is no exchange or
+// the server stopped answering after its offer. elapsed counts from the start of the exchange and sinceSent from the last
+// time its message was sent, both the same if sent once.
+//
+// Waits start at 1 second and double up to 64, randomized by up to 25% either way so clients that boot together do not
+// send together. random must not change between messages: the exchange's xid may be used.
+func RequestNext(state ClientState, elapsed, sinceSent time.Duration, random uint32) (step LeaseStep, wait time.Duration) {
+	if state == StateClosed {
+		return LeaseRestart, 0
+	}
+	// Waits before the last message add up to that wait less minReplyWait, give or take 25%.
+	wait = minReplyWait
+	for wait < maxReplyWait && elapsed-sinceSent+minReplyWait > wait*3/2 {
+		wait *= 2
+	}
+	wait += (wait/2)*time.Duration(random>>16)>>16 - wait/4
+	wait = max(wait-sinceSent, 0)
+	if wait == 0 && state == StateRequesting && elapsed >= maxReplyWait {
+		return LeaseRestart, 0 // Only the server of the chosen offer can answer, see RFC 2131 section 3.1.
+	}
+	return LeaseAwait, wait
 }
 
 // AppendDNSServers appends lease DNS servers to dst.

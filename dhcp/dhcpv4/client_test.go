@@ -631,35 +631,90 @@ func TestLeaseNext(t *testing.T) {
 	hour := times{t1: 1800, t2: 3150, lease: 3600}
 	tests := []struct {
 		name     string
+		state    ClientState
 		times    times
 		elapsed  time.Duration
-		failed   LeaseStep // Step which was just not answered.
+		since    time.Duration // Last request to extend the lease.
 		wantStep LeaseStep
 		wantWait time.Duration
 	}{
-		{name: "bound", times: hour, elapsed: 10 * s, wantStep: LeaseRenew, wantWait: 1790 * s},
-		{name: "T1", times: hour, elapsed: 1800 * s, wantStep: LeaseRenew},
-		{name: "renew failed", times: hour, elapsed: 1800 * s, failed: LeaseRenew, wantStep: LeaseRenew, wantWait: 675 * s},
-		{name: "renew failed near T2", times: hour, elapsed: 3100 * s, failed: LeaseRenew, wantStep: LeaseRenew, wantWait: 50 * s},
-		{name: "renew failed on short lease", times: times{t1: 60, t2: 105, lease: 120}, elapsed: 64 * s, failed: LeaseRenew, wantStep: LeaseRenew, wantWait: 41 * s},
-		{name: "T2", times: hour, elapsed: 3150 * s, wantStep: LeaseRebind},
-		{name: "T2 went by while renewing", times: hour, elapsed: 3151 * s, failed: LeaseRenew, wantStep: LeaseRebind},
-		{name: "expired while renewing", times: hour, elapsed: 3601 * s, failed: LeaseRenew, wantStep: LeaseRestart},
-		{name: "rebind failed", times: hour, elapsed: 3150 * s, failed: LeaseRebind, wantStep: LeaseRebind, wantWait: 225 * s},
-		{name: "rebind failed near expiry", times: hour, elapsed: 3590 * s, failed: LeaseRebind, wantStep: LeaseRebind, wantWait: 10 * s},
-		{name: "expired", times: hour, elapsed: 3600 * s, wantStep: LeaseRestart},
-		{name: "expired after failure", times: hour, elapsed: 3600 * s, failed: LeaseRebind, wantStep: LeaseRestart},
-		{name: "T1 and T2 omitted", times: times{lease: 3600}, elapsed: 10 * s, wantStep: LeaseRenew, wantWait: 1790 * s},
-		{name: "T1 past lease", times: times{t1: 7200, t2: 9000, lease: 3600}, elapsed: 3150 * s, wantStep: LeaseRebind},
-		{name: "shortest lease", times: times{lease: 1}, wantStep: LeaseRenew, wantWait: s},
-		{name: "longest lease", times: times{lease: infinite - 1}, wantStep: LeaseRenew, wantWait: (infinite - 1) / 2 * s},
-		{name: "infinite", times: times{lease: infinite}, elapsed: 3600 * s, wantStep: LeaseKeep},
-		{name: "infinite with T1 and T2", times: times{t1: 1800, t2: 3150, lease: infinite}, elapsed: 3600 * s, wantStep: LeaseKeep},
-		{name: "no lease time", times: times{t1: 1800, t2: 3150}, elapsed: 3600 * s, wantStep: LeaseKeep},
+		{name: "bound", state: StateBound, times: hour, elapsed: 10 * s, since: 10 * s, wantStep: LeaseRenew, wantWait: 1790 * s},
+		{name: "T1", state: StateBound, times: hour, elapsed: 1800 * s, since: 1800 * s, wantStep: LeaseRenew},
+		{name: "T2 without renewing", state: StateBound, times: hour, elapsed: 3150 * s, since: 3150 * s, wantStep: LeaseRebind},
+		{name: "expired without renewing", state: StateBound, times: hour, elapsed: 3600 * s, since: 3600 * s, wantStep: LeaseRestart},
+
+		{name: "renewal sent", state: StateRenewing, times: hour, elapsed: 1800 * s, wantStep: LeaseRenew, wantWait: 1 * s},
+		{name: "renewal unanswered", state: StateRenewing, times: hour, elapsed: 1820 * s, since: 20 * s, wantStep: LeaseRenew, wantWait: 20 * s},
+		{name: "renewal about to be repeated", state: StateRenewing, times: hour, elapsed: 2465 * s, since: 665 * s, wantStep: LeaseRenew, wantWait: 10 * s},
+		{name: "renewal repeated halfway to T2", state: StateRenewing, times: hour, elapsed: 2475 * s, since: 675 * s, wantStep: LeaseRenew},
+		{name: "renewal repeated after a minute", state: StateRenewing, times: hour, elapsed: 3110 * s, since: 60 * s, wantStep: LeaseRenew},
+		{name: "renewal within a minute", state: StateRenewing, times: hour, elapsed: 3109 * s, since: 59 * s, wantStep: LeaseRenew, wantWait: 1 * s},
+		{name: "renewal within a minute of T2", state: StateRenewing, times: hour, elapsed: 3140 * s, since: 40 * s, wantStep: LeaseRenew, wantWait: 10 * s},
+		{name: "T2 while renewing", state: StateRenewing, times: hour, elapsed: 3150 * s, since: 10 * s, wantStep: LeaseRebind},
+		{name: "renewed past T2", state: StateRenewing, times: hour, elapsed: 3200 * s, since: 1 * s, wantStep: LeaseRebind},
+		{name: "renewed early", state: StateRenewing, times: hour, elapsed: 1790 * s, since: 100 * s, wantStep: LeaseRenew, wantWait: 10 * s},
+		{name: "expired while renewing", state: StateRenewing, times: hour, elapsed: 3601 * s, since: 900 * s, wantStep: LeaseRestart},
+
+		{name: "rebind sent", state: StateRebinding, times: hour, elapsed: 3150 * s, wantStep: LeaseRebind, wantWait: 1 * s},
+		{name: "rebind repeated halfway to expiry", state: StateRebinding, times: hour, elapsed: 3375 * s, since: 225 * s, wantStep: LeaseRebind},
+		{name: "rebind near expiry", state: StateRebinding, times: hour, elapsed: 3595 * s, since: 15 * s, wantStep: LeaseRebind, wantWait: 5 * s},
+		{name: "rebound early", state: StateRebinding, times: hour, elapsed: 1000 * s, since: 900 * s, wantStep: LeaseRebind, wantWait: 800 * s},
+		{name: "rebound early, T1", state: StateRebinding, times: hour, elapsed: 1800 * s, since: 1700 * s, wantStep: LeaseRebind},
+		{name: "rebound between T1 and T2", state: StateRebinding, times: hour, elapsed: 1820 * s, since: 20 * s, wantStep: LeaseRebind, wantWait: 20 * s},
+		{name: "expired", state: StateRebinding, times: hour, elapsed: 3600 * s, since: 10 * s, wantStep: LeaseRestart},
+
+		{name: "T1 and T2 omitted", state: StateBound, times: times{lease: 3600}, elapsed: 10 * s, since: 10 * s, wantStep: LeaseRenew, wantWait: 1790 * s},
+		{name: "T1 past lease", state: StateBound, times: times{t1: 7200, t2: 9000, lease: 3600}, elapsed: 3150 * s, since: 3150 * s, wantStep: LeaseRebind},
+		{name: "shortest lease", state: StateBound, times: times{lease: 1}, wantStep: LeaseRenew, wantWait: s},
+		{name: "longest lease", state: StateBound, times: times{lease: infinite - 1}, wantStep: LeaseRenew, wantWait: (infinite - 1) / 2 * s},
+		{name: "infinite", state: StateBound, times: times{lease: infinite}, elapsed: 3600 * s, since: 3600 * s, wantStep: LeaseKeep},
+		{name: "infinite with T1 and T2", state: StateBound, times: times{t1: 1800, t2: 3150, lease: infinite}, elapsed: 3600 * s, since: 3600 * s, wantStep: LeaseKeep},
+		{name: "no lease time", state: StateBound, times: times{t1: 1800, t2: 3150}, elapsed: 3600 * s, since: 3600 * s, wantStep: LeaseKeep},
+		{name: "refused", state: StateClosed, wantStep: LeaseRestart},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			step, wait := LeaseNext(tc.times.t1, tc.times.t2, tc.times.lease, tc.elapsed, tc.failed)
+			step, wait := LeaseNext(tc.state, tc.times.t1, tc.times.t2, tc.times.lease, tc.elapsed, tc.since)
+			if step != tc.wantStep || wait != tc.wantWait {
+				t.Errorf("got %s after %s, want %s after %s", step, wait, tc.wantStep, tc.wantWait)
+			}
+		})
+	}
+}
+
+func TestRequestNext(t *testing.T) {
+	const (
+		s                 = time.Second
+		early, mid uint32 = 0, 1 << 31 // Random values for the shortest wait and for the nominal one.
+	)
+	tests := []struct {
+		name     string
+		state    ClientState
+		elapsed  time.Duration
+		since    time.Duration // Message was last sent.
+		random   uint32
+		wantStep LeaseStep
+		wantWait time.Duration
+	}{
+		{name: "started", state: StateInit, random: mid, wantStep: LeaseAwait, wantWait: 1 * s},
+		{name: "started, shortest wait", state: StateInit, random: early, wantStep: LeaseAwait, wantWait: 750 * time.Millisecond},
+		{name: "waiting for offer", state: StateSelecting, elapsed: s / 4, since: s / 4, random: mid, wantStep: LeaseAwait, wantWait: 3 * s / 4},
+		{name: "no offer", state: StateSelecting, elapsed: 1 * s, since: 1 * s, random: mid, wantStep: LeaseAwait},
+		{name: "called late", state: StateSelecting, elapsed: 30 * s, since: 30 * s, random: mid, wantStep: LeaseAwait},
+		{name: "sent again", state: StateSelecting, elapsed: 1 * s, random: mid, wantStep: LeaseAwait, wantWait: 2 * s},
+		{name: "sent a third time", state: StateSelecting, elapsed: 3 * s, random: mid, wantStep: LeaseAwait, wantWait: 4 * s},
+		{name: "second wait, shortest after shortest", state: StateSelecting, elapsed: 750 * time.Millisecond, random: early, wantStep: LeaseAwait, wantWait: 1500 * time.Millisecond},
+		{name: "third wait after longest", state: StateSelecting, elapsed: 3750 * time.Millisecond, random: mid, wantStep: LeaseAwait, wantWait: 4 * s},
+		{name: "longest wait", state: StateSelecting, elapsed: 1000 * s, since: 4 * s, random: mid, wantStep: LeaseAwait, wantWait: 60 * s},
+		{name: "no server", state: StateSelecting, elapsed: 1000 * s, since: 64 * s, random: mid, wantStep: LeaseAwait},
+		{name: "no answer to request", state: StateRequesting, elapsed: 3 * s, since: 2 * s, random: mid, wantStep: LeaseAwait},
+		{name: "last wait for server", state: StateRequesting, elapsed: 100 * s, since: 37 * s, random: mid, wantStep: LeaseAwait, wantWait: 27 * s},
+		{name: "server gone after offer", state: StateRequesting, elapsed: 127 * s, since: 64 * s, random: mid, wantStep: LeaseRestart},
+		{name: "refused", state: StateClosed, random: mid, wantStep: LeaseRestart},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			step, wait := RequestNext(tc.state, tc.elapsed, tc.since, tc.random)
 			if step != tc.wantStep || wait != tc.wantWait {
 				t.Errorf("got %s after %s, want %s after %s", step, wait, tc.wantStep, tc.wantWait)
 			}
