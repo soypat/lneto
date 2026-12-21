@@ -396,6 +396,7 @@ func TestMessage_WriteAnswers(t *testing.T) {
 		host     string
 		response []byte     // Raw wire response, for cases exercising name compression.
 		answers  []Resource // Encoded into a response for host when response is nil.
+		dstLen   int        // Length of dst, 4 when zero.
 		want     []netip.Addr
 	}{
 		{
@@ -435,6 +436,16 @@ func TestMessage_WriteAnswers(t *testing.T) {
 			answers: []Resource{testCNAME(t, "a.com", "B.CoM"), testA("b.com", [4]byte{1, 2, 3, 4})},
 			want:    []netip.Addr{netip.AddrFrom4([4]byte{1, 2, 3, 4})},
 		},
+		{
+			name: "more addresses than fit in dst",
+			host: "a.com",
+			answers: []Resource{
+				testA("a.com", [4]byte{1, 1, 1, 1}), testA("a.com", [4]byte{2, 2, 2, 2}),
+				testA("a.com", [4]byte{3, 3, 3, 3}),
+			},
+			dstLen: 2,
+			want:   []netip.Addr{netip.AddrFrom4([4]byte{1, 1, 1, 1}), netip.AddrFrom4([4]byte{2, 2, 2, 2})},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -444,7 +455,11 @@ func TestMessage_WriteAnswers(t *testing.T) {
 			}
 			msg := decodeTestMessage(t, wire)
 			var addrs [4]netip.Addr
-			n, err := msg.WriteAnswers(addrs[:], MustNewName(tt.host))
+			dst := addrs[:]
+			if tt.dstLen != 0 {
+				dst = addrs[:tt.dstLen]
+			}
+			n, err := msg.WriteAnswers(dst, MustNewName(tt.host))
 			if err != nil {
 				t.Fatal("write answers:", err)
 			}

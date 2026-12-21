@@ -76,7 +76,8 @@ func (m *Message) AppendTo(buf []byte, txid uint16, flags HeaderFlags) (_ []byte
 }
 
 // WriteAnswers writes the addresses answering host into dst, following the
-// CNAME chain rooted at host. It returns the number of addresses written.
+// CNAME chain rooted at host. It returns the number of addresses written,
+// at most len(dst): the addresses that do not fit are left out.
 func (m *Message) WriteAnswers(dst []netip.Addr, host Name) (n uint16, err error) {
 	// Each round resolves one CNAME, which consumes an answer. Bounding the
 	// walk by the answer count is thus enough to reach the addresses, and
@@ -92,7 +93,7 @@ func (m *Message) WriteAnswers(dst []netip.Addr, host Name) (n uint16, err error
 			switch {
 			case ans.header.Type.IsIPAddr():
 				if int(n) >= len(dst) {
-					return n, lneto.ErrExhausted
+					return n, err
 				}
 				addr, ok := netip.AddrFromSlice(ans.RawData())
 				if !ok {
