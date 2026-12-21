@@ -33,7 +33,6 @@ const (
 type StackAsync struct {
 	mu       sync.Mutex
 	hostname string
-	clientID string
 	link     internet.StackEthernet
 	ip4      internet.StackIPv4
 
@@ -45,16 +44,19 @@ type StackAsync struct {
 
 	defaultValidator lneto.Validator
 
-	dhcpUDP     internet.StackUDPPort
-	dhcp        dhcpv4.Client
-	dhcpResults DHCPResults
-	arpt        subnetTable
+	dhcpUDP internet.StackUDPPort
+	dhcp    dhcpv4.Client
+	// dhcpReqAt is when the last DHCP exchange began or last sent its DISCOVER again, of mono. dhcpLeaseAt is when the lease
+	// being extended was requested or, without one, when the last exchange began. See [StackAsync.dhcpv4StateStart].
+	dhcpReqAt, dhcpLeaseAt int64
+	dhcpSentAt             int64 // When the last DHCP exchange began or last sent its message again.
+
+	arpt subnetTable
 
 	dnsUDP  internet.StackUDPPort
 	dns     dns.Client
 	ednsopt dns.Resource
 	dnssv   netip.Addr
-	dnsCtr  uint64 // Input to keyed hash for unpredictable DNS txids and ports, see [StackAsync.dnsRand16].
 
 	// ephPort drives sequential ephemeral-port allocation (see
 	// [StackAsync.ephemeralPort]); zero means not yet seeded.
@@ -70,6 +72,8 @@ type StackAsync struct {
 	mono internal.Monotonic
 	prng uint32
 	key  [16]byte // See [tcp.ISN].
+	// kprng is the input to keyed hash for unpredictable numbers, see [StackAsync.sprand32]. Not reset so as not to repeat them.
+	kprng uint64
 
 	addrBuf [6]byte // Temporary buffer for As4()/HardwareAddr6() results to avoid heap escapes.
 
@@ -94,6 +98,7 @@ type StackConfig struct {
 	RandSeed int64
 	// Entropy reads from a source of true randomness to dst. Must return data read n=len(dst) or an error indicating why buffer was not filled.
 	// "Good" entropy is required for compliance with RFC 6528 ISN generation.
+	// If not set RandSeed is used in its stead: attackers that guess it may then spoof TCP, DNS and DHCP.
 	Entropy func(dst []byte) (n int, _ error)
 	// Hostname is used for DHCP hostname and ICMP ID.
 	Hostname string
@@ -120,7 +125,8 @@ type StackConfig struct {
 	MaxDNSLookups uint16
 	// Accept multicast ethernet and IP packets. Needed for MDNS.
 	AcceptMulticast bool
-	// Accept broadcast IPv4 packets. Needed for managing access points and DHCPv4 servers.
+	// Accept broadcast IPv4 packets. Needed for managing access points.
+	// DHCPv4 servers need only [StackAsync.RegisterUDPBroadcast4].
 	AcceptIPv4Broadcast bool
 	// Nanotime provides a monotonic time source to StackAsync. Since Nanotime is required for secure TCP operation
 	// if not provided will use [time.Since] in its stead.
@@ -223,7 +229,7 @@ func (s *StackAsync) Reset(cfg StackConfig) (err error) {
 	mac := cfg.HardwareAddress
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.prng = uint32(cfg.RandSeed)
+	s.prng = max(uint32(cfg.RandSeed), 1) // Zero would yield zeros only.
 	s.hostname = cfg.Hostname
 	s.log = cfg.Logger
 	// Treat last character of hostname as number.
@@ -280,6 +286,7 @@ func (s *StackAsync) Reset(cfg StackConfig) (err error) {
 	s.ip4.SetAddr4(cfg.StaticAddress4)
 	s.setAcceptMulticast4(cfg.AcceptMulticast)
 	s.ip4.SetAcceptBroadcast4(cfg.AcceptIPv4Broadcast)
+	s.ip4.SetBroadcastPorts4(&s.udps) // DHCP client and RegisterUDPBroadcast4 nodes.
 	s.arpt.passivePeers = uint8(cfg.PassivePeers)
 	s.arpt.subnet4 = ipv4.Prefix{} // Not in resetARP: SetHardwareAddr keeps the subnet.
 	err = s.resetARP()
@@ -288,8 +295,11 @@ func (s *StackAsync) Reset(cfg StackConfig) (err error) {
 	}
 	udpConns := 3 + cfg.MaxActiveUDPPorts // DHCP, DNS, NTP + user-registered.
 	s.udps.ResetUDP(udpConns)
+	s.dhcp.Abort() // Not registered anymore and lease times do not hold for the new clock.
 
 	internal.SliceReuse(&s.userUDPs, int(cfg.MaxActiveUDPPorts))
+	s.userUDPs = s.userUDPs[:cfg.MaxActiveUDPPorts]
+	clear(s.userUDPs)
 
 	// Enable TCP if connections present.
 	if cfg.MaxActiveTCPPorts > 0 {
@@ -324,9 +334,6 @@ func (s *StackAsync) Reset(cfg StackConfig) (err error) {
 	}
 	var timebuf [4]int64
 	s.sysprec = ntp.CalculateSystemPrecision(nil, timebuf[:])
-	if s.clientID == "" {
-		s.clientID = "lneto-" + s.hostname
-	}
 	s.stats = Statistics{}
 	if cfg.DNSServer.IsValid() {
 		s.dnssv = cfg.DNSServer
@@ -373,12 +380,13 @@ func (s *StackAsync) resetARP() error {
 	return nil
 }
 
-func (s *StackAsync) prandRead(buf []byte) {
+// krandRead fills buf with keyed hash "randomness" with [StackAsync.krand32].
+func (s *StackAsync) krandRead(buf []byte) {
 	i := 0
 	for ; i+3 < len(buf); i += 4 {
-		binary.LittleEndian.PutUint32(buf[i:], s.prand32())
+		binary.LittleEndian.PutUint32(buf[i:], s.krand32())
 	}
-	v := s.prand32()
+	v := s.krand32()
 	for i < len(buf) {
 		buf[i] = byte(v >> (8 * (i % 4)))
 		i++
@@ -402,7 +410,7 @@ func (s *StackAsync) Prand32() (randval uint32) {
 func (s *StackAsync) ephemeralPort() uint16 {
 	s.mu.Lock()
 	if s.ephPort == 0 {
-		s.ephPort = s.prand32()%16384 | 1
+		s.ephPort = s.krand32()%16384 | 1
 	}
 	port := 49152 + s.ephPort%16384
 	s.ephPort++
@@ -410,11 +418,21 @@ func (s *StackAsync) ephemeralPort() uint16 {
 	return uint16(port)
 }
 
+// prand32 is cheap and predictable: any output discloses the ones that follow and RandSeed. Use [StackAsync.sprand32] for numbers sent over the network.
 func (s *StackAsync) prand32() uint32 {
 	/* Algorithm "xor" from p. 4 of Marsaglia, "Xorshift RNGs" */
 	seed := internal.Prand32(s.prng)
 	s.prng = seed
 	return seed
+}
+
+// krand32 returns non-zero keyed hash of a counter. Output does not disclose the key nor the counter.
+// Use for numbers others must not guess. Not used for key material, instead use entropy source.
+func (s *StackAsync) krand32() uint32 {
+	var buf [8]byte
+	binary.LittleEndian.PutUint64(buf[:], s.kprng)
+	s.kprng++
+	return max(uint32(internal.SipHash24(&s.key, buf[:])), 1)
 }
 
 func (s *StackAsync) SetAddr4(addr [4]byte) error {
@@ -644,21 +662,42 @@ func (s *StackAsync) RegisterListenerTCP(listener *tcp.Listener) (err error) {
 
 // RegisterUDP4 registers a StackNode on a UDP port with the given remote address and port.
 // The StackUDPPort wrapping is handled internally. The number of user-registered UDP ports
-// is limited by [StackConfig.MaxUDPConns].
+// is limited by [StackConfig.MaxActiveUDPPorts].
 func (s *StackAsync) RegisterUDP4(node lneto.StackNode, remoteAddr [4]byte, remotePort uint16) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	idx := len(s.userUDPs)
-	if idx >= cap(s.userUDPs) {
-		return lneto.ErrExhausted
-	}
 	raddr := remoteAddr[:]
 	if remoteAddr == [4]byte{} {
 		raddr = nil
 	}
-	s.userUDPs = s.userUDPs[:idx+1]
-	s.userUDPs[idx].SetStackNode(node, raddr, remotePort)
-	return s.udps.RegisterMACFiltered(&s.userUDPs[idx], nil)
+	return s.registerUDP4(node, raddr, remotePort, false)
+}
+
+// RegisterUDPBroadcast4 is [StackAsync.RegisterUDP4] for any remote address that also has node receive
+// IPv4 broadcasts until its registration ends, i.e. its ConnectionID changes. Used by DHCP servers.
+func (s *StackAsync) RegisterUDPBroadcast4(node lneto.StackNode, remotePort uint16) error {
+	return s.registerUDP4(node, nil, remotePort, true)
+}
+
+func (s *StackAsync) registerUDP4(node lneto.StackNode, raddr []byte, remotePort uint16, broadcast bool) (err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	idx := 0
+	for idx < len(s.userUDPs) && !s.userUDPs[idx].IsClosed() {
+		idx++
+	}
+	if idx == len(s.userUDPs) {
+		return lneto.ErrExhausted
+	}
+	port := &s.userUDPs[idx]
+	port.SetStackNode(node, raddr, remotePort)
+	if broadcast {
+		err = s.udps.RegisterBroadcast(port, nil)
+	} else {
+		err = s.udps.RegisterMACFiltered(port, nil)
+	}
+	if err != nil {
+		*port = internet.StackUDPPort{} // Leave port for others.
+	}
+	return err
 }
 
 func (s *StackAsync) RegisterListenerUDP(conn *udp.Conn) (err error) {
@@ -696,12 +735,7 @@ func (s *StackAsync) newDNSTxid() uint16 {
 }
 
 // dnsRand16 returns secure keyed hash to prevent spoofing attacks via DNS port/txid.
-func (s *StackAsync) dnsRand16() uint16 {
-	var buf [8]byte
-	binary.LittleEndian.PutUint64(buf[:], s.dnsCtr)
-	s.dnsCtr++
-	return uint16(internal.SipHash24(&s.key, buf[:]))
-}
+func (s *StackAsync) dnsRand16() uint16 { return uint16(s.krand32()) }
 
 // LookupIPStart starts host resolution for type dns.TypeA/dns.TypeAAAA returning the lookup key for [StackAsync.LookupIPResult].
 // nAns limits answer records decoded from response; CNAME records precede addresses so leave headroom for them.
@@ -816,27 +850,235 @@ func (s *StackAsync) LookupIPResult(txid uint16, dst []netip.Addr) (n int, state
 	return n, state, err
 }
 
-func (s *StackAsync) StartDHCPv4Request(request [4]byte) error {
+// DHCPv4Config configures a request for a new lease. See [StackAsync.DHCPv4Start].
+type DHCPv4Config struct {
+	// RequestedAddr is suggested to the server. Zero omits it.
+	RequestedAddr [4]byte
+	// Hostname sent to the server. Empty uses [StackConfig.Hostname].
+	Hostname string
+	// ClientID identifies the client throughout the lease. Empty uses the hardware address, see [dhcpv4.RequestConfig].
+	ClientID []byte
+}
+
+var (
+	errDHCPNoLease = errors.New("no DHCP lease")
+	// dhcpBroadcastMAC is the read-only destination of DHCP messages not sent to a known server.
+	dhcpBroadcastMAC = ethernet.BroadcastAddr()
+)
+
+// DHCPv4Start starts an exchange to obtain a new lease and returns the xid that identifies it.
+// Drops the current lease and any ongoing exchange. Replies are broadcast if the stack has an IPv4 address.
+// See [StackAsync.DHCPv4Peek] and [StackAsync.DHCPv4Results].
+func (s *StackAsync) DHCPv4Start(cfg DHCPv4Config) (xid uint32, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.dhcp.Reset()
-	xid := s.prand32()
-	err := s.dhcp.BeginRequest(xid, dhcpv4.RequestConfig{
-		RequestedAddr:      request,
+	hostname := cfg.Hostname
+	if hostname == "" {
+		hostname = s.hostname
+	}
+	xid = s.krand32()
+	err = s.dhcp.BeginRequest(xid, dhcpv4.RequestConfig{
+		RequestedAddr:      cfg.RequestedAddr,
 		ClientHardwareAddr: s.link.HardwareAddr6(),
-		Hostname:           s.hostname,
-		ClientID:           s.clientID,
+		Hostname:           hostname,
+		ClientID:           cfg.ClientID,
+		Broadcast:          s.ip4.Addr4() != [4]byte{}, // Stack drops unicast to the offered address.
 	})
 	if err != nil {
-		return err
+		return 0, err
 	}
-
-	s.dhcpUDP.SetStackNode(&s.dhcp, nil, dhcpv4.DefaultServerPort)
-	err = s.udps.RegisterMACFiltered(&s.dhcpUDP, nil)
+	_, err = s.registerDHCPv4(xid, dhcpBroadcastMAC[:])
 	if err != nil {
-		return err
+		s.dhcp.Abort() // Would never be sent.
+		return 0, err
 	}
-	return err
+	now := s.mono.Nanotime()
+	s.dhcpReqAt, s.dhcpSentAt, s.dhcpLeaseAt = now, now, now
+	return xid, nil
+}
+
+// DHCPv4Renew starts an exchange to extend the lease with the server that granted it, resolving its
+// hardware address over ARP. Returns [lneto.ErrBadState] without a lease or while rebinding, and
+// [lneto.ErrAlreadyRegistered] if another node took the DHCP client port.
+func (s *StackAsync) DHCPv4Renew() (xid uint32, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.dhcpv4Renew(s.mono.Nanotime())
+}
+
+func (s *StackAsync) dhcpv4Renew(now int64) (xid uint32, err error) {
+	leaseStart := s.dhcpv4StateStart()
+	xid = s.krand32()
+	err = s.dhcp.BeginRenew(xid)
+	if err != nil {
+		return 0, err
+	}
+	s.dhcpReqAt, s.dhcpSentAt, s.dhcpLeaseAt = now, now, leaseStart
+	server, _ := s.dhcp.ServerAddr()
+	mac, err := s.arpt.hwDynamicResolve(server, &s.arp) // Nil for servers off subnet: sent to gateway.
+	if err != nil {
+		return 0, err
+	}
+	return s.registerDHCPv4(xid, mac)
+}
+
+// DHCPv4Rebind starts an exchange to extend the lease with any server. Returns [lneto.ErrBadState]
+// without a lease and [lneto.ErrAlreadyRegistered] if another node took the DHCP client port.
+func (s *StackAsync) DHCPv4Rebind() (xid uint32, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.dhcpv4Rebind(s.mono.Nanotime())
+}
+
+func (s *StackAsync) dhcpv4Rebind(now int64) (xid uint32, err error) {
+	leaseStart := s.dhcpv4StateStart()
+	xid = s.krand32()
+	err = s.dhcp.BeginRebind(xid)
+	if err != nil {
+		return 0, err
+	}
+	s.dhcpReqAt, s.dhcpSentAt, s.dhcpLeaseAt = now, now, leaseStart
+	return s.registerDHCPv4(xid, dhcpBroadcastMAC[:])
+}
+
+// DHCPv4Maintain requests to extend the DHCPv4 lease if due: from T1 to the server that granted it, from T2 to any,
+// see [dhcpv4.LeaseNext]. While a lease is being requested sends unanswered messages again after about 1 second, doubling
+// each time, see [dhcpv4.RequestNext]. Does not block: call again after wait or sooner. The returned step is one of:
+//   - [dhcpv4.LeaseRenew], [dhcpv4.LeaseRebind]: lease is kept. err is set if a request was due and could not be sent.
+//   - [dhcpv4.LeaseKeep]: lease does not expire. No need to call again.
+//   - [dhcpv4.LeaseAwait]: a new lease is being requested.
+//   - [dhcpv4.LeaseRestart]: no lease, i.e. expired, refused by server or server is gone since its offer.
+//     Stop using its address and request a new one.
+//
+// An extended lease may carry other parameters, see [StackAsync.DHCPv4Results].
+func (s *StackAsync) DHCPv4Maintain() (step dhcpv4.LeaseStep, wait time.Duration, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.mono.Nanotime()
+	step, wait = s.dhcpv4Next(now)
+	if wait > 0 {
+		return step, wait, nil
+	}
+	switch step { // Due.
+	case dhcpv4.LeaseKeep:
+		return step, 0, nil
+	case dhcpv4.LeaseRestart:
+		if s.dhcp.State() != dhcpv4.StateClosed { // Keep the refused exchange for DHCPv4Peek.
+			s.dhcp.Abort()
+		}
+		return step, 0, nil
+	case dhcpv4.LeaseRenew:
+		_, err = s.dhcpv4Renew(now)
+	case dhcpv4.LeaseRebind:
+		_, err = s.dhcpv4Rebind(now)
+	case dhcpv4.LeaseAwait:
+		s.dhcpv4Retransmit(s.dhcp.XID(), now)
+	}
+	step, wait = s.dhcpv4Next(now)
+	return step, wait, err
+}
+
+// dhcpv4Next returns the next step to obtain or keep the lease at time now of mono, due if wait is zero.
+func (s *StackAsync) dhcpv4Next(now int64) (step dhcpv4.LeaseStep, wait time.Duration) {
+	state := s.dhcp.State()
+	elapsed, sinceSent := time.Duration(now-s.dhcpv4StateStart()), time.Duration(now-s.dhcpSentAt)
+	if !state.HasIP() {
+		return dhcpv4.RequestNext(state, elapsed, sinceSent, s.dhcp.XID())
+	}
+	return dhcpv4.LeaseNext(state, s.dhcp.RenewalSeconds(), s.dhcp.RebindingSeconds(), s.dhcp.IPLeaseSeconds(), elapsed, sinceSent)
+}
+
+// dhcpv4StateStart returns when the lease was requested, from which its times count. See RFC 2131 section 4.4.1.
+// Without a lease returns when the message of the current state was first sent.
+func (s *StackAsync) dhcpv4StateStart() int64 {
+	switch s.dhcp.State() {
+	case dhcpv4.StateRequesting, dhcpv4.StateBound:
+		return s.dhcpReqAt // Requested, obtained or extended by the last exchange.
+	}
+	return s.dhcpLeaseAt
+}
+
+// registerDHCPv4 registers the DHCP client for exchange xid, which sends to mac and may receive broadcasts.
+// The registration ends with the exchange.
+func (s *StackAsync) registerDHCPv4(xid uint32, mac []byte) (uint32, error) {
+	s.dhcpUDP.SetStackNode(&s.dhcp, nil, dhcpv4.DefaultServerPort)
+	err := s.udps.RegisterBroadcast(&s.dhcpUDP, mac)
+	if err != nil {
+		return 0, err
+	}
+	return xid, nil
+}
+
+// DHCPv4Peek returns the state of exchange xid: [dhcpv4.StateBound] on success and [dhcpv4.StateClosed]
+// if refused by server. ok is false if aborted or superseded by another exchange.
+func (s *StackAsync) DHCPv4Peek(xid uint32) (state dhcpv4.ClientState, ok bool) {
+	s.mu.Lock()
+	state, ok = s.dhcp.Peek(xid)
+	s.mu.Unlock()
+	return state, ok
+}
+
+// DHCPv4Retransmit sends the unanswered message of exchange xid again, for use after a timeout. No effect if there is none
+// or while renewing or rebinding. ok is false if aborted or superseded by another exchange.
+func (s *StackAsync) DHCPv4Retransmit(xid uint32) (ok bool) {
+	s.mu.Lock()
+	ok = s.dhcpv4Retransmit(xid, s.mono.Nanotime())
+	s.mu.Unlock()
+	return ok
+}
+
+func (s *StackAsync) dhcpv4Retransmit(xid uint32, now int64) (ok bool) {
+	ok = s.dhcp.Retransmit(xid)
+	state := s.dhcp.State()
+	if ok && !state.HasIP() {
+		s.dhcpSentAt = now
+		if state != dhcpv4.StateRequesting {
+			s.dhcpReqAt = now // The REQUEST is yet to be sent.
+		}
+	}
+	return ok
+}
+
+// DHCPv4Results writes the lease to dst, reusing the capacity of its slices. Errors without a lease.
+func (s *StackAsync) DHCPv4Results(dst *DHCPResults) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.dhcp.State().HasIP() {
+		return errDHCPNoLease
+	}
+	assigned4, _ := s.dhcp.AssignedAddr()
+	renew, rebind := dhcpv4.LeaseTimes(s.dhcp.RenewalSeconds(), s.dhcp.RebindingSeconds(), s.dhcp.IPLeaseSeconds())
+	*dst = DHCPResults{
+		DNSServers:    s.dhcp.AppendDNSServers(dst.DNSServers[:0]), // reuse field capacity.
+		NTPServers:    s.dhcp.AppendNTPServers(dst.NTPServers[:0]),
+		Router:        addr4(s.dhcp.RouterAddr()),
+		Subnet:        s.dhcp.SubnetPrefix().NetipPrefix(),
+		AssignedAddr4: assigned4,
+		ServerAddr:    addr4(s.dhcp.ServerAddr()),
+		BroadcastAddr: addr4(s.dhcp.BroadcastAddr()),
+		Gateway:       addr4(s.dhcp.GatewayAddr()),
+		TRebind:       rebind,
+		TRenewal:      renew,
+		TLease:        s.dhcp.IPLeaseSeconds(),
+	}
+	return nil
+}
+
+// DHCPv4Abort ends any ongoing exchange and drops the lease without notifying the server.
+// The stack keeps its address.
+func (s *StackAsync) DHCPv4Abort() {
+	s.mu.Lock()
+	s.dhcp.Abort()
+	s.mu.Unlock()
+}
+
+// dhcpv4AbortExchange aborts exchange xid unless it was superseded.
+func (s *StackAsync) dhcpv4AbortExchange(xid uint32) {
+	s.mu.Lock()
+	if _, ok := s.dhcp.Peek(xid); ok {
+		s.dhcp.Abort()
+	}
+	s.mu.Unlock()
 }
 
 func (s *StackAsync) StartNTP(addr netip.Addr) error {
@@ -909,8 +1151,11 @@ func (s *StackAsync) setAcceptMulticast4(enabled bool) {
 	s.ip4.SetAcceptMulticast4(enabled)
 }
 
+// DHCPResults is a DHCPv4 lease. Addresses not offered by the server are invalid, i.e. Router.
+// See [dhcpv4.LeaseNext] for when to extend it and [StackAsync.DHCPv4Maintain] to do so.
 type DHCPResults struct {
 	DNSServers    []netip.Addr
+	NTPServers    []netip.Addr
 	Router        netip.Addr
 	AssignedAddr4 [4]byte
 	ServerAddr    netip.Addr
@@ -920,14 +1165,6 @@ type DHCPResults struct {
 	TRebind       uint32 // [seconds]
 	TRenewal      uint32
 	TLease        uint32 // IP lease time [seconds].
-}
-
-func (s *StackAsync) ResultDHCP() (*DHCPResults, error) {
-	err := s.populateDHCPResults()
-	if err != nil {
-		return nil, err
-	}
-	return &s.dhcpResults, nil
 }
 
 type Statistics struct {
@@ -965,36 +1202,6 @@ func (stack *StackAsync) AssimilateDHCPResults(results *DHCPResults) error {
 		}
 		stack.dnssv = results.DNSServers[0]
 	}
-	return nil
-}
-
-func (s *StackAsync) populateDHCPResults() error {
-	if !s.dhcp.State().HasIP() {
-		return errors.New("DHCP not completed")
-	}
-	router4, ok := s.dhcp.RouterAddr()
-	if !ok {
-		return errors.New("no DHCP router address")
-	}
-	assigned4, ok := s.dhcp.AssignedAddr()
-	if !ok {
-		return errors.New("no DHCP assigned address")
-	}
-	router := netip.AddrFrom4(router4)
-	subnet := s.dhcp.SubnetPrefix()
-	s.dhcpResults = DHCPResults{
-		Router:        router,
-		Subnet:        subnet.NetipPrefix(),
-		AssignedAddr4: assigned4,
-		ServerAddr:    addr4(s.dhcp.ServerAddr()),
-		BroadcastAddr: addr4(s.dhcp.BroadcastAddr()),
-		Gateway:       addr4(s.dhcp.GatewayAddr()),
-		TRebind:       s.dhcp.RebindingSeconds(),
-		TRenewal:      s.dhcp.RenewalSeconds(),
-		TLease:        s.dhcp.IPLeaseSeconds(),
-		DNSServers:    s.dhcpResults.DNSServers[:0], // reuse field capacity.
-	}
-	s.dhcpResults.DNSServers = s.dhcp.AppendDNSServers(s.dhcpResults.DNSServers)
 	return nil
 }
 

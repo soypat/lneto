@@ -244,7 +244,8 @@ func run() (err error) {
 		dhcpRetries = 2
 	)
 	timeDHCP := timer("DHCP request completed")
-	results, err := rstack.DoDHCPv4(reqAddr, dhcpTimeout, dhcpRetries)
+	var results xnet.DHCPResults
+	err = rstack.DoDHCPv4(context.Background(), &results, xnet.DHCPv4Config{RequestedAddr: reqAddr}, dhcpTimeout, dhcpRetries)
 	if err != nil {
 		return fmt.Errorf("DHCP failed: %w", err)
 	}
@@ -253,7 +254,7 @@ func run() (err error) {
 		return fmt.Errorf("DHCP assigned %s, not requested %s", netip.AddrFrom4(results.AssignedAddr4), netip.AddrFrom4(reqAddr))
 	}
 
-	err = stack.AssimilateDHCPResults(results)
+	err = stack.AssimilateDHCPResults(&results)
 	if err != nil {
 		return fmt.Errorf("assimilating DHCP results: %w", err)
 	}
@@ -266,13 +267,17 @@ func run() (err error) {
 		internetTimeout = 3 * time.Second
 		internetRetries = 2
 	)
-	timeResolveRouterHW := timer("Router ARP resolution")
-	routerHw, err := rstack.DoResolveHardwareAddress6(results.Router, arpTimeout, arpRetries)
-	if err != nil {
-		return fmt.Errorf("ARP resolution of router failed: %w", err)
+	if results.Router.IsValid() {
+		timeResolveRouterHW := timer("Router ARP resolution")
+		routerHw, err := rstack.DoResolveHardwareAddress6(results.Router, arpTimeout, arpRetries)
+		if err != nil {
+			return fmt.Errorf("ARP resolution of router failed: %w", err)
+		}
+		timeResolveRouterHW()
+		stack.SetGatewayHardwareAddr(routerHw)
+	} else {
+		slog.Warn("dhcp-no-router: only local subnet reachable")
 	}
-	timeResolveRouterHW()
-	stack.SetGatewayHardwareAddr(routerHw)
 	if flagDoNTP {
 		timeLookupNTP := timer("NTP IP lookup")
 		const ntpHost = "pool.ntp.org"

@@ -126,6 +126,7 @@ func (a *subnetTable) startQuery(mac, ip []byte, h *arp.Handler) error {
 }
 
 // onResolve is the arp.Handler resolve callback; called when an ARP response arrives.
+// Several entries wait on the same IP if previous queries for it were not answered.
 func (a *subnetTable) onResolve(mac, ip []byte) {
 	if len(ip) != 4 {
 		return
@@ -138,7 +139,6 @@ func (a *subnetTable) onResolve(mac, ip []byte) {
 			v.mac = nil
 			v.ip = [4]byte{}
 			v.age = 0
-			return
 		}
 	}
 }

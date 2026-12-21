@@ -1,8 +1,12 @@
 package dhcpv4
 
 import (
+	"errors"
+	"fmt"
+	"io"
 	"testing"
 
+	"github.com/soypat/lneto"
 	"github.com/soypat/lneto/internal"
 	"github.com/soypat/lneto/ipv4"
 )
@@ -260,6 +264,16 @@ func TestForEachOptionBoundsCheck(t *testing.T) {
 			options: []byte{byte(OptHostName), 8, 'a', 'b', 'c'}, // claims 8 bytes but only 3 available
 			wantErr: true,
 		},
+		{
+			name:    "pads before options",
+			options: wire(pads(2), opt(OptHostName, 't', 'e', 's', 't'), pads(1), opt(OptMessageType, byte(MsgDiscover)), []byte{byte(OptEnd)}),
+			wantErr: false,
+		},
+		{
+			name:    "missing length byte",
+			options: wire(opt(OptMessageType, byte(MsgDiscover)), []byte{byte(OptHostName)}),
+			wantErr: true,
+		},
 	}
 
 	for _, tc := range testCases {
@@ -279,11 +293,14 @@ func TestForEachOptionBoundsCheck(t *testing.T) {
 						panicked = true
 					}
 				}()
-				gotErr = testFrm.ForEachOption(func(_ int, opt OptNum, data []byte) error {
+				gotErr = testFrm.ForEachOption(func(off int, opt OptNum, data []byte) error {
 					// Access the data to trigger potential panic
 					_ = len(data)
 					if len(data) > 0 {
 						_ = data[0]
+					}
+					if OptNum(testBuf[off]) != opt || int(testBuf[off+1]) != len(data) {
+						return fmt.Errorf("off=%d does not point at option %v", off, opt)
 					}
 					return nil
 				})
@@ -530,5 +547,130 @@ func TestRequestedIPNotSentWhenInvalid(t *testing.T) {
 		if !internal.BytesEqual(ipValue[:], []byte{0, 0, 0, 0}) {
 			t.Errorf("unexpected requested IP value: %v", ipValue)
 		}
+	}
+}
+
+type wireOpt struct {
+	num  OptNum
+	data []byte
+}
+
+// opt encodes a TLV option. Use with wire to build an options payload.
+func opt(num OptNum, data ...byte) []byte {
+	return append([]byte{byte(num), byte(len(data))}, data...)
+}
+
+func wire(parts ...[]byte) (b []byte) {
+	for _, p := range parts {
+		b = append(b, p...)
+	}
+	return b
+}
+
+func pads(n int) []byte { return make([]byte, n) } // OptWordAligned is 0.
+
+func TestNextOption(t *testing.T) {
+	end := []byte{byte(OptEnd)}
+	host := wireOpt{OptHostName, []byte("test")}
+	msg := wireOpt{OptMessageType, []byte{byte(MsgDiscover)}}
+	tests := []struct {
+		name    string
+		data    []byte
+		want    []wireOpt
+		wantErr error
+		wantEnd int // Offset past the options on io.EOF. 0 means len(data).
+	}{
+		{name: "empty", data: nil, wantErr: io.EOF},
+		{name: "end only", data: end, wantErr: io.EOF},
+		{name: "pads only", data: pads(3), wantErr: io.EOF},
+		{name: "pads then end", data: wire(pads(2), end), wantErr: io.EOF},
+		{
+			name:    "two options",
+			data:    wire(opt(host.num, host.data...), opt(msg.num, msg.data...), end),
+			want:    []wireOpt{host, msg},
+			wantErr: io.EOF,
+		},
+		{
+			name:    "pads between options",
+			data:    wire(pads(1), opt(host.num, host.data...), pads(3), opt(msg.num, msg.data...), pads(2), end),
+			want:    []wireOpt{host, msg},
+			wantErr: io.EOF,
+		},
+		{
+			name:    "no end",
+			data:    opt(msg.num, msg.data...),
+			want:    []wireOpt{msg},
+			wantErr: io.EOF,
+		},
+		{
+			name:    "zero length option",
+			data:    wire(opt(OptHostName), end),
+			want:    []wireOpt{{OptHostName, nil}},
+			wantErr: io.EOF,
+		},
+		{
+			name:    "data after end ignored",
+			data:    wire(opt(msg.num, msg.data...), end, []byte{byte(OptHostName), 200}),
+			want:    []wireOpt{msg},
+			wantErr: io.EOF,
+			wantEnd: len(opt(msg.num, msg.data...)) + len(end),
+		},
+		{
+			name:    "missing length byte",
+			data:    wire(opt(msg.num, msg.data...), []byte{byte(OptHostName)}),
+			want:    []wireOpt{msg},
+			wantErr: lneto.ErrTruncatedFrame,
+		},
+		{
+			name:    "length past data",
+			data:    wire(opt(msg.num, msg.data...), []byte{byte(OptHostName), 5, 'a', 'b'}),
+			want:    []wireOpt{msg},
+			wantErr: lneto.ErrInvalidLengthField,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, end, err := collectOptions(tc.data)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("err=%v want %v", err, tc.wantErr)
+			}
+			wantEnd := tc.wantEnd
+			if wantEnd == 0 {
+				wantEnd = len(tc.data)
+			}
+			if err == io.EOF && end != wantEnd {
+				t.Errorf("options end at %d, want %d", end, wantEnd)
+			}
+			if len(got) != len(tc.want) {
+				t.Fatalf("got %d options %v, want %d %v", len(got), got, len(tc.want), tc.want)
+			}
+			for i := range got {
+				if got[i].num != tc.want[i].num || !internal.BytesEqual(got[i].data, tc.want[i].data) {
+					t.Errorf("option %d: got %v % x, want %v % x", i, got[i].num, got[i].data, tc.want[i].num, tc.want[i].data)
+				}
+			}
+		})
+	}
+}
+
+// collectOptions walks data with NextOption until an error, which it returns, along with
+// the offset past the options on io.EOF. It appends to each option's data to check the
+// append does not clobber the option after it.
+func collectOptions(data []byte) (opts []wireOpt, end int, err error) {
+	for off, iter := 0, 0; ; iter++ {
+		if iter > len(data) {
+			return opts, off, errors.New("NextOption does not terminate")
+		}
+		n, num, optData, err := NextOption(data[off:])
+		if err == io.EOF && n >= 0 && off+n <= len(data) {
+			return opts, off + n, err
+		} else if err != nil {
+			return opts, off, err
+		} else if n <= 0 || off+n > len(data) {
+			return opts, off, fmt.Errorf("bad n=%d at offset %d of %d", n, off, len(data))
+		}
+		opts = append(opts, wireOpt{num, append([]byte{}, optData...)})
+		_ = append(optData, 0xAA)
+		off += n
 	}
 }

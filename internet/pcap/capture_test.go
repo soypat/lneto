@@ -430,7 +430,7 @@ func ExampleFormatter_dhcp() {
 		RequestedAddr:      [4]byte{192, 168, 1, 100},
 		ClientHardwareAddr: [6]byte{0xde, 0xad, 0xbe, 0xef, 0xca, 0xfe},
 		Hostname:           "myhost",
-		ClientID:           "lneto-test",
+		ClientID:           []byte("lneto-test"),
 	})
 	if err != nil {
 		fmt.Println("begin request error:", err)

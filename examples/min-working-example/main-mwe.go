@@ -85,19 +85,22 @@ func run(ctx context.Context, stack *xnet.StackAsync) error {
 	// and more stateful code.
 	go stackLoop(ctx, stack)
 	rstack := stack.StackRetrying(stackBackoff)
-	results, err := rstack.DoDHCPv4([4]byte{}, protoTimeout, protoRetries)
+	var results xnet.DHCPResults
+	err = rstack.DoDHCPv4(ctx, &results, xnet.DHCPv4Config{}, protoTimeout, protoRetries)
 	if err != nil {
 		return makeMsgErr("doing DHCP", err)
 	}
-	err = stack.AssimilateDHCPResults(results)
+	err = stack.AssimilateDHCPResults(&results)
 	if err != nil {
 		return makeMsgErr("assimilating DHCP", err)
 	}
-	gateway, err := rstack.DoResolveHardwareAddress6(results.Router, protoTimeout, protoRetries)
-	if err != nil {
-		return makeMsgErr("resolving Router MAC", err)
+	if results.Router.IsValid() { // Without router only the local subnet is reachable.
+		gateway, err := rstack.DoResolveHardwareAddress6(results.Router, protoTimeout, protoRetries)
+		if err != nil {
+			return makeMsgErr("resolving Router MAC", err)
+		}
+		stack.SetGatewayHardwareAddr(gateway)
 	}
-	stack.SetGatewayHardwareAddr(gateway)
 	if !OnlyTCP { // Can exclude DNS and NTP from binary with onlytcp flag.
 		var addrs [1]netip.Addr
 		_, err := rstack.DoLookupIP(addrs[:], dns.MustNewName("pool.ntp.org"), time.Second, 2)
