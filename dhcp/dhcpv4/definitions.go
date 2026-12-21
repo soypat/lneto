@@ -158,3 +158,7 @@ const (
 )
 
 type Flags uint16
+
+// FlagBroadcast asks the server to broadcast its replies, for a client that
+// cannot receive unicast IP before it has an address. RFC 2131 section 4.1.
+const FlagBroadcast Flags = 1 << 15

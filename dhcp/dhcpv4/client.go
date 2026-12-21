@@ -37,6 +37,7 @@ type Client struct {
 	subnet     addr4
 	broadcast  addr4
 	gateway    addr4
+	resend     bool
 
 	auxbuf [64]byte
 }
@@ -100,6 +101,14 @@ func (c *Client) BeginRequest(xid uint32, cfg RequestConfig) error {
 	return nil
 }
 
+// Retransmit makes the next Encapsulate send the last DISCOVER or REQUEST
+// again with the same transaction ID, for when no reply came. RFC 2131 section 4.1.
+func (c *Client) Retransmit() {
+	if c.state == StateSelecting || c.state == StateRequesting {
+		c.resend = true
+	}
+}
+
 func (c *Client) Protocol() uint64             { return uint64(lneto.IPProtoUDP) }
 func (c *Client) LocalPort() uint16            { return DefaultClientPort }
 func (c *Client) ConnectionID() *atomic.Uint32 { return &c.connID }
@@ -125,13 +134,19 @@ func (c *Client) setIP(carrierFrame []byte, offsetToIP int) {
 }
 
 func (c *Client) Encapsulate(carrierData []byte, offsetToIP, offsetToFrame int) (int, error) {
+	send := c.state
+	if c.resend && c.state == StateSelecting && !c.offer.valid {
+		send = StateInit
+	} else if c.resend && c.state == StateRequesting {
+		send = StateSelecting
+	}
 	if c.isClosed() {
 		return 0, net.ErrClosed
-	} else if c.state == StateSelecting && !c.offer.valid {
+	} else if send == StateSelecting && !c.offer.valid {
 		return 0, nil // No offer received yet.
-	} else if c.state == StateBound {
+	} else if send == StateBound {
 		return 0, nil // Done!
-	} else if c.state == StateRequesting {
+	} else if send == StateRequesting {
 		return 0, nil // Currently awaiting ACK.
 	}
 	dst := carrierData[offsetToFrame:]
@@ -146,7 +161,7 @@ func (c *Client) Encapsulate(carrierData []byte, offsetToIP, offsetToFrame int) 
 
 	var nextState ClientState
 	var numOpts int
-	switch c.state {
+	switch send {
 	case StateInit:
 		// Send out discover.
 		n, _ := EncodeOption(opts[numOpts:], OptMessageType, byte(MsgDiscover))
@@ -194,6 +209,7 @@ func (c *Client) Encapsulate(carrierData []byte, offsetToIP, offsetToFrame int) 
 	c.setHeader(frm)
 	c.setIP(carrierData, offsetToIP)
 	c.state = nextState
+	c.resend = false
 	return OptionsOffset + numOpts, nil
 }
 
@@ -313,6 +329,10 @@ func (c *Client) setHeader(frm Frame) {
 	frm.SetSecs(1)
 	if c.state.HasIP() {
 		*frm.CIAddr() = c.offer.addr
+	} else {
+		// The stack answers ARP only for its own address, so a server that
+		// resolves the offered address before a unicast reply gets no answer.
+		frm.SetFlags(FlagBroadcast)
 	}
 	copy(frm.CHAddrAs6()[:], c.clientMAC[:])
 	frm.SetMagicCookie(MagicCookie)

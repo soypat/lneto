@@ -839,6 +839,14 @@ func (s *StackAsync) StartDHCPv4Request(request [4]byte) error {
 	return err
 }
 
+// RetransmitDHCPv4 sends the last DISCOVER or REQUEST of the current DHCP
+// request again, for when no reply came.
+func (s *StackAsync) RetransmitDHCPv4() {
+	s.mu.Lock()
+	s.dhcp.Retransmit()
+	s.mu.Unlock()
+}
+
 func (s *StackAsync) StartNTP(addr netip.Addr) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

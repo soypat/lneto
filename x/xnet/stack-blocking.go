@@ -55,11 +55,20 @@ func (s StackBlocking) DoDHCPv4(reqAddr [4]byte, timeout time.Duration) (*DHCPRe
 	deadline := s.deadlineTO(timeout)
 	requested := false
 	var lastState dhcpv4.ClientState
+	// Retransmission intervals of RFC 2131 section 4.1, starting at 2s like lwIP.
+	const minRetransmit, maxRetransmit = int64(2 * time.Second), int64(64 * time.Second)
+	retransmitIn := minRetransmit
+	retransmitAt := s.nanotime() + retransmitIn
 	for ok := true; ok; ok = s.checkDeadline(deadline) == nil {
 		s.async.mu.Lock()
 		state := s.async.dhcp.State()
 		s.async.mu.Unlock()
 		if state == lastState {
+			if now := s.nanotime(); now > retransmitAt {
+				s.async.RetransmitDHCPv4()
+				retransmitIn = min(2*retransmitIn, maxRetransmit)
+				retransmitAt = now + retransmitIn
+			}
 			s.backoff(backoffs)
 			backoffs++
 			continue
@@ -67,6 +76,8 @@ func (s StackBlocking) DoDHCPv4(reqAddr [4]byte, timeout time.Duration) (*DHCPRe
 		// State change indicates something happened.
 		backoffs = 0
 		lastState = state
+		retransmitIn = minRetransmit
+		retransmitAt = s.nanotime() + retransmitIn
 		requested = requested || state > dhcpv4.StateInit
 		if requested && state == dhcpv4.StateInit {
 			return nil, errors.New("DHCP NACK")

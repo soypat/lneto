@@ -388,3 +388,41 @@ func resolveMAC(t *testing.T, querier, target *StackAsync, addr [4]byte) [6]byte
 	}
 	return hw
 }
+
+func TestStackAsyncDHCPRetransmit(t *testing.T) {
+	svAddr := [4]byte{192, 168, 1, 1}
+	server, _ := newDHCPServerStack(t, dhcpv4.ServerConfig{ServerAddr: svAddr, Subnet: ipv4.PrefixFrom(svAddr, 24)})
+	client := newDHCPClientStack(t)
+	err := client.StartDHCPv4Request([4]byte{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, dhcpTestMTU+ethernet.MaxOverheadSize)
+	drop := func(state dhcpv4.ClientState) {
+		t.Helper()
+		n, err := client.EgressEthernet(buf)
+		if err != nil || n == 0 {
+			t.Fatalf("egress: n=%d, err=%v", n, err)
+		}
+		if got := client.dhcp.State(); got != state {
+			t.Fatalf("state = %s, want %s", got, state)
+		}
+	}
+	drop(dhcpv4.StateSelecting) // Lost DISCOVER.
+	shuttle(t, client, server, 2, nil)
+	if client.dhcp.State() != dhcpv4.StateSelecting {
+		t.Fatalf("progress without retransmit, state %s", client.dhcp.State())
+	}
+	client.RetransmitDHCPv4()
+	shuttle(t, client, server, 1, nil) // DISCOVER and OFFER.
+	drop(dhcpv4.StateRequesting)       // Lost REQUEST.
+	shuttle(t, client, server, 2, nil)
+	if client.dhcp.State() != dhcpv4.StateRequesting {
+		t.Fatalf("progress without retransmit, state %s", client.dhcp.State())
+	}
+	client.RetransmitDHCPv4()
+	shuttle(t, client, server, 8, func() bool { return client.dhcp.State().HasIP() })
+	if !client.dhcp.State().HasIP() {
+		t.Fatalf("DHCP did not complete, client state %s", client.dhcp.State())
+	}
+}
