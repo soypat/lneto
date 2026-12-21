@@ -132,7 +132,7 @@ func (tcb *ControlBlock) SetRecvWindow(wnd Size) {
 
 // SetLogger sets the logger to be used by the ControlBlock.
 func (tcb *ControlBlock) SetLogger(log *slog.Logger) {
-	tcb.logger = logger{log: log}
+	tcb.logger = logger{log: internal.MakeLogger(log)}
 }
 
 // IncomingIsKeepalive checks if an incoming segment is a keepalive segment.

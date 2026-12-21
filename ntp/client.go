@@ -53,7 +53,7 @@ func (c *Client) Reset(sysprec int8, now func() time.Time) {
 
 // SetLogger configures a structured logger for debug output.
 // Pass nil to disable logging (the default).
-func (c *Client) SetLogger(l *slog.Logger) { c.logger.log = l }
+func (c *Client) SetLogger(l *slog.Logger) { c.logger.log = internal.MakeLogger(l) }
 
 func (c *Client) Protocol() uint64  { return 0 }
 func (c *Client) LocalPort() uint16 { return ClientPort }
@@ -212,9 +212,9 @@ func (c *Client) RoundTripDelay() time.Duration {
 
 // logger provides non-allocating structured logging using [internal.LogAttrs].
 type logger struct {
-	log *slog.Logger
+	log internal.Logger
 }
 
 func (l logger) debug(msg string, attrs ...slog.Attr) {
-	internal.LogAttrs(l.log, slog.LevelDebug, msg, attrs...)
+	internal.LogAttrs(l.log.Slog(), slog.LevelDebug, msg, attrs...)
 }

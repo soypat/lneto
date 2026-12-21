@@ -93,7 +93,7 @@ func (conn *Conn) Configure(config ConnConfig) (err error) {
 		return err
 	}
 	conn._backoff = config.RWBackoff
-	conn.logger.log = config.Logger
+	conn.logger.log = internal.MakeLogger(config.Logger)
 	conn.h.SetPolicy(config.Policy)
 	return nil
 }

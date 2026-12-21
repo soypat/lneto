@@ -78,7 +78,7 @@ type StackAsync struct {
 	ipv6enabled bool
 	stack6      Stack6
 
-	log *slog.Logger
+	log internal.Logger
 }
 
 type StackConfig struct {
@@ -225,7 +225,7 @@ func (s *StackAsync) Reset(cfg StackConfig) (err error) {
 	defer s.mu.Unlock()
 	s.prng = uint32(cfg.RandSeed)
 	s.hostname = cfg.Hostname
-	s.log = cfg.Logger
+	s.log = internal.MakeLogger(cfg.Logger)
 	// Treat last character of hostname as number.
 	id := cfg.id()
 	linkNodes := 2 // ARP and IPv4 nodes
@@ -1012,10 +1012,10 @@ func addr4(addr [4]byte, ok bool) netip.Addr {
 // gate must come first or the allocation happens even when nothing is logged.
 func (s *StackAsync) Debug(msg string) {
 	internal.LogAllocs(msg)
-	if !internal.LogEnabled(s.log, slog.LevelDebug) {
+	if !internal.LogEnabled(s.log.Slog(), slog.LevelDebug) {
 		return
 	}
-	internal.LogAttrsAndAllocs(msg, s.log, slog.LevelDebug, "stackasync",
+	internal.LogAttrsAndAllocs(msg, s.log.Slog(), slog.LevelDebug, "stackasync",
 		slog.String("umsg", msg),
 		slog.Uint64("sent", s.stats.TotalSent),
 		slog.Uint64("recv", s.stats.TotalReceived),
@@ -1025,10 +1025,10 @@ func (s *StackAsync) Debug(msg string) {
 // DebugErr prints debugging and heap information with [slog.LevelError] level. See [StackAsync.Debug] on gating.
 func (s *StackAsync) DebugErr(msg, err string) {
 	internal.LogAllocs(msg)
-	if !internal.LogEnabled(s.log, slog.LevelError) {
+	if !internal.LogEnabled(s.log.Slog(), slog.LevelError) {
 		return
 	}
-	internal.LogAttrsAndAllocs(msg, s.log, slog.LevelError, "stackasync",
+	internal.LogAttrsAndAllocs(msg, s.log.Slog(), slog.LevelError, "stackasync",
 		slog.String("umsg", msg),
 		slog.String("err", err),
 		slog.Uint64("sent", s.stats.TotalSent),

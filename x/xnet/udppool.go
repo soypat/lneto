@@ -1,7 +1,6 @@
 package xnet
 
 import (
-	"context"
 	"log/slog"
 	"net/netip"
 	"sync"
@@ -23,7 +22,7 @@ type UDPPool struct {
 	mono      internal.Monotonic
 	// closingTimeout bounds how long a closed conn may hold unsent datagrams, i.e: peer MAC never resolved.
 	closingTimeout time.Duration
-	logger         *slog.Logger
+	logger         internal.Logger
 }
 
 var _ udp.Pool = (*UDPPool)(nil)
@@ -76,7 +75,7 @@ func newUDPPool(cfg *UDPPoolConfig) (*UDPPool, error) {
 		slots:          make([]slotState, n),
 		closingAt:      make([]int64, n),
 		closingTimeout: cfg.ClosingTimeout,
-		logger:         cfg.Logger,
+		logger:         internal.MakeLogger(cfg.Logger),
 	}
 	pool.mono.Config(cfg.nanotime)
 	allocPerConn := cfg.TxBufSize + cfg.RxBufSize
@@ -222,7 +221,5 @@ func (p *UDPPool) since(t int64) time.Duration { return time.Duration(p.now() - 
 func (p *UDPPool) now() int64 { return p.mono.Nanotime() }
 
 func (p *UDPPool) debug(msg string, attrs ...slog.Attr) {
-	if p.logger != nil {
-		p.logger.LogAttrs(context.Background(), slog.LevelDebug, msg, attrs...)
-	}
+	internal.LogAttrs(p.logger.Slog(), slog.LevelDebug, msg, attrs...)
 }

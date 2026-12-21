@@ -9,26 +9,26 @@ import (
 // logger provides methods that can be easily attached by struct embedding
 // to types in this package.
 type logger struct {
-	log *slog.Logger
+	log internal.Logger
 }
 
 func (l logger) logerr(msg string, attrs ...slog.Attr) {
-	internal.LogAttrs(l.log, slog.LevelError, msg, attrs...)
+	internal.LogAttrs(l.log.Slog(), slog.LevelError, msg, attrs...)
 }
 func (l logger) info(msg string, attrs ...slog.Attr) {
-	internal.LogAttrs(l.log, slog.LevelInfo, msg, attrs...)
+	internal.LogAttrs(l.log.Slog(), slog.LevelInfo, msg, attrs...)
 }
 func (l logger) warn(msg string, attrs ...slog.Attr) {
-	internal.LogAttrs(l.log, slog.LevelWarn, msg, attrs...)
+	internal.LogAttrs(l.log.Slog(), slog.LevelWarn, msg, attrs...)
 }
 func (l logger) debug(msg string, attrs ...slog.Attr) {
-	internal.LogAttrs(l.log, slog.LevelDebug, msg, attrs...)
+	internal.LogAttrs(l.log.Slog(), slog.LevelDebug, msg, attrs...)
 }
 func (l logger) trace(msg string, attrs ...slog.Attr) {
-	internal.LogAttrs(l.log, internal.LevelTrace, msg, attrs...)
+	internal.LogAttrs(l.log.Slog(), internal.LevelTrace, msg, attrs...)
 }
 func (l logger) logenabled(lvl slog.Level) bool {
-	return internal.LogEnabled(l.log, lvl)
+	return internal.LogEnabled(l.log.Slog(), lvl)
 }
 
 func (tcb *ControlBlock) traceSnd(msg string) {
