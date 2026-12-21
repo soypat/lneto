@@ -66,13 +66,12 @@ func SetupDevice(connParams connectParams) (*xnet.Netstack, *netdev.Runner[Conne
 	go runNetdev(context.Background(), &dev, &runner, &iface, &stack)
 
 	// Application: request address and report runner state.
-	start := time.Now() // Lease times count from the request.
 	assigned, gateway, subnetBits, err := stack.EnableDHCP(context.Background(), true, netip.Addr{})
 	if err != nil {
 		return nil, nil, makeErr("dhcp enable", err)
 	}
 	println("assigned", assigned.String(), "gateway", gateway.String(), "subnet", subnetBits)
-	go maintainDHCP(context.Background(), &stack, start)
+	go maintainDHCP(context.Background(), &stack)
 	return &stack, &runner, nil
 }
 
@@ -100,76 +99,38 @@ func runNetdev(ctx context.Context, dev *Netdev, runner *netdev.Runner[ConnectPa
 	}
 }
 
-const dhcpTimeout = 4 * time.Second // Per exchange.
+const dhcpRetryWait = 4 * time.Second // After failing to obtain a lease.
 
-// maintainDHCP keeps the lease requested at start: renews it from T1, rebinds it from T2
+// maintainDHCP keeps the lease obtained by [xnet.Netstack.EnableDHCP]: renews it from T1, rebinds it from T2
 // and requests a new one once refused or expired. See RFC 2131 section 4.4.5.
-func maintainDHCP(ctx context.Context, stack *xnet.Netstack, start time.Time) {
+func maintainDHCP(ctx context.Context, stack *xnet.Netstack) {
 	async := stack.StackAsync()
-	blk := async.StackBlocking(backoff)
 	var lease xnet.DHCPResults
-	err := async.DHCPv4Results(&lease)
-	if err != nil {
-		println("dhcp: no lease to keep:", err.Error())
-		return
-	}
-	failed := dhcpv4.LeaseKeep // Step just tried without answer.
 	for ctx.Err() == nil {
-		step, wait := dhcpv4.LeaseNext(lease.TRenewal, lease.TRebind, lease.TLease, time.Since(start), failed)
+		step, wait, err := async.DHCPv4Maintain()
 		if step == dhcpv4.LeaseKeep {
 			println("dhcp: lease does not expire")
 			return
-		} else if wait > 0 {
-			sleep(ctx, wait)
-			failed = dhcpv4.LeaseKeep
-			continue
-		}
-		reqStart := time.Now()
-		switch step {
-		case dhcpv4.LeaseRenew:
-			err = blk.DoDHCPv4Renew(ctx, &lease, dhcpTimeout)
-		case dhcpv4.LeaseRebind:
-			err = blk.DoDHCPv4Rebind(ctx, &lease, dhcpTimeout)
-		}
-		if step == dhcpv4.LeaseRestart || errors.Is(err, dhcpv4.ErrNAK) {
+		} else if step == dhcpv4.LeaseRestart {
 			println("dhcp: lease lost, requesting new one")
-			start = restartDHCP(ctx, stack, &lease)
-			continue
+			async.SetAddr4([4]byte{}) // Address no longer ours.
+			_, _, _, err = stack.EnableDHCP(ctx, true, netip.Addr{})
+			if err != nil {
+				wait = dhcpRetryWait
+			}
 		}
 		if err != nil {
-			failed = step
-			println("dhcp: extending lease failed:", err.Error())
-			continue
+			println("dhcp:", err.Error())
 		}
-		start = reqStart // Lease times count from the request.
-		err = async.AssimilateDHCPResults(&lease)
+		sleep(ctx, wait)
+		if async.DHCPv4Results(&lease) != nil {
+			continue // Refused while sleeping.
+		}
+		err = async.AssimilateDHCPResults(&lease) // Extended lease may carry other parameters.
 		if err != nil {
 			println("dhcp: applying extended lease:", err.Error())
 		}
 	}
-}
-
-// restartDHCP gives up the stack address and blocks until a new lease is written to lease.
-// Returns when the lease was requested, from which its times count.
-func restartDHCP(ctx context.Context, stack *xnet.Netstack, lease *xnet.DHCPResults) (start time.Time) {
-	async := stack.StackAsync()
-	err := async.SetAddr4([4]byte{}) // Address no longer ours.
-	if err != nil {
-		println("dhcp: clearing address:", err.Error())
-	}
-	for ctx.Err() == nil {
-		start = time.Now()
-		_, _, _, err = stack.EnableDHCP(ctx, true, netip.Addr{})
-		if err == nil {
-			err = async.DHCPv4Results(lease)
-		}
-		if err == nil {
-			return start
-		}
-		println("dhcp: requesting lease failed:", err.Error())
-		sleep(ctx, dhcpTimeout)
-	}
-	return start
 }
 
 // sleep blocks for d or until ctx is done.

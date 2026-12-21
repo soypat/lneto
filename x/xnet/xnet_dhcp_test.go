@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"slices"
@@ -110,6 +111,7 @@ type dhcpLink struct {
 	// onReply may modify frames sent by the server before the client receives them.
 	onReply func(l *dhcpLink, frame []byte)
 	cancel  context.CancelFunc // For use by onReply.
+	now     time.Duration      // Clock of client after useClock.
 	buf     [dhcpTestMTU + ethernet.MaxOverheadSize]byte
 }
 
@@ -117,6 +119,41 @@ func newDHCPLink(t *testing.T, svcfg dhcpv4.ServerConfig) *dhcpLink {
 	t.Helper()
 	server, _ := newDHCPServerStack(t, svcfg)
 	return &dhcpLink{t: t, client: newDHCPClientStack(t), server: server, cancel: func() {}}
+}
+
+// useClock resets the client to be timed by l.now, set to now.
+func (l *dhcpLink) useClock(now time.Duration) {
+	l.t.Helper()
+	l.now = now
+	err := l.client.Reset(StackConfig{
+		Hostname:          "dhcpcl-2",
+		RandSeed:          2,
+		HardwareAddress:   dhcpClientMAC,
+		MTU:               dhcpTestMTU,
+		MaxActiveUDPPorts: 1,
+		Nanotime:          func() int64 { return int64(l.now) },
+	})
+	if err != nil {
+		l.t.Fatal(err)
+	}
+}
+
+// obtainLease has the client obtain a lease and apply it.
+func (l *dhcpLink) obtainLease() {
+	l.t.Helper()
+	xid, err := l.client.DHCPv4Start(DHCPv4Config{})
+	if err != nil {
+		l.t.Fatal(err)
+	}
+	l.run(func() bool {
+		state, _ := l.client.DHCPv4Peek(xid)
+		return state == dhcpv4.StateBound
+	})
+	var res DHCPResults
+	err = errors.Join(l.client.DHCPv4Results(&res), l.client.AssimilateDHCPResults(&res))
+	if err != nil {
+		l.t.Fatal(err)
+	}
 }
 
 // pump passes one frame each way. As a backoff strategy it drives blocking calls on the client.
@@ -880,6 +917,204 @@ func TestStackBlockingDHCPExtend(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestStackAsyncDHCPv4Maintain(t *testing.T) {
+	const (
+		start    = time.Hour // Of client clock, when the lease is requested.
+		infinite = 0xffff_ffff
+	)
+	// request to extend the lease, sent this many seconds after requesting it.
+	type request struct {
+		at     int
+		ethDst [6]byte
+	}
+	var (
+		server    = dhcpServerMAC
+		all       = ethernet.BroadcastAddr()
+		nakAck    = editReply(dhcpv4.MsgAck, false, setMsgType(dhcpv4.MsgNack))
+		dropAck   = editReply(dhcpv4.MsgAck, false, setMsgType(dhcpv4.MsgOffer))
+		rebindNow = func(l *dhcpLink) error { _, err := l.client.DHCPv4Rebind(); return err }
+	)
+	// Leases of 480 seconds have T1=240 and T2=420.
+	tests := []struct {
+		name  string
+		lease uint32
+		// setup runs setupAt seconds after requesting the lease.
+		setup   func(l *dhcpLink) error
+		setupAt int
+		latency time.Duration // Of ACKs.
+		// onReply may modify replies to requests that extend the lease, at seconds after requesting it.
+		onReply      func(l *dhcpLink, frame []byte, at int)
+		until        int // Seconds to maintain the lease for.
+		wantRequests []request
+		wantStep     dhcpv4.LeaseStep // Last returned.
+		wantEnd      int              // When it was returned, zero for until.
+	}{
+		{name: "answered", lease: 480, until: 800, wantStep: dhcpv4.LeaseRenew,
+			wantRequests: []request{{240, server}, {480, server}, {720, server}}},
+		{name: "counts from request", lease: 480, latency: 10 * time.Second, until: 500, wantStep: dhcpv4.LeaseRenew,
+			wantRequests: []request{{240, server}, {480, server}}},
+		{name: "renewals lost", lease: 480, until: 700, wantStep: dhcpv4.LeaseRenew,
+			onReply: func(l *dhcpLink, frame []byte, at int) {
+				if at < 420 {
+					dropAck(l, frame)
+				}
+			},
+			wantRequests: []request{{240, server}, {330, server}, {390, server}, {420, all}, {660, server}}},
+		{name: "expires", lease: 480, until: 700, wantStep: dhcpv4.LeaseRestart, wantEnd: 480,
+			onReply:      func(l *dhcpLink, frame []byte, _ int) { dropAck(l, frame) },
+			wantRequests: []request{{240, server}, {330, server}, {390, server}, {420, all}}},
+		{name: "refused", lease: 480, until: 700, wantStep: dhcpv4.LeaseRestart, wantEnd: 241,
+			onReply:      func(l *dhcpLink, frame []byte, _ int) { nakAck(l, frame) },
+			wantRequests: []request{{240, server}}},
+		{name: "rebound early", lease: 480, setup: rebindNow, setupAt: 100, until: 700, wantStep: dhcpv4.LeaseRestart, wantEnd: 480,
+			onReply:      func(l *dhcpLink, frame []byte, _ int) { dropAck(l, frame) },
+			wantRequests: []request{{100, all}, {240, all}, {330, all}, {390, all}, {420, all}}},
+		{name: "called late", lease: 480, setup: func(*dhcpLink) error { return nil }, setupAt: 450, until: 700, wantStep: dhcpv4.LeaseRenew,
+			wantRequests: []request{{450, all}, {690, server}}},
+		{name: "infinite", lease: infinite, until: 700, wantStep: dhcpv4.LeaseKeep},
+	}
+	for _, tc := range tests {
+		for _, everySecond := range []bool{false, true} { // Instead of when told to.
+			t.Run(fmt.Sprintf("%s/everySecond=%v", tc.name, everySecond), func(t *testing.T) {
+				l := newDHCPLink(t, dhcpv4.ServerConfig{ServerAddr: dhcpServerAddr, Subnet: ipv4.PrefixFrom(dhcpServerAddr, 24), LeaseSeconds: tc.lease})
+				l.useClock(start)
+				at := func() int { return int((l.now - start) / time.Second) }
+				bound := false
+				l.onReply = func(l *dhcpLink, frame []byte) {
+					if msg, _ := parseDHCPMsg(frame); msg.typ == dhcpv4.MsgAck {
+						l.now += tc.latency
+					}
+					if bound && tc.onReply != nil {
+						tc.onReply(l, frame, at())
+					}
+				}
+				l.obtainLease()
+				bound = true
+				leased := l.client.Addr4()
+				if tc.setup != nil {
+					l.now = start + time.Duration(tc.setupAt)*time.Second
+					if err := tc.setup(l); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				var requests []request
+				var step dhcpv4.LeaseStep
+				end := tc.until
+				for at() < tc.until {
+					var wait time.Duration
+					var err error
+					calledAt, nsent := at(), len(l.sent)
+					step, wait, err = l.client.DHCPv4Maintain()
+					if err != nil {
+						t.Fatal(err)
+					}
+					l.run(func() bool { return false })
+					for _, msg := range l.sent[nsent:] {
+						requests = append(requests, request{calledAt, msg.ethDst})
+						if msg.typ != dhcpv4.MsgRequest || msg.ciaddr != leased {
+							t.Errorf("sent %+v, want request to extend lease of %v", msg, leased)
+						}
+					}
+					if step == dhcpv4.LeaseRestart {
+						end = calledAt
+						break
+					} else if step == dhcpv4.LeaseKeep {
+						break
+					} else if wait <= 0 {
+						t.Fatalf("got %s after %s at %ds, want positive wait", step, wait, calledAt)
+					}
+					if everySecond {
+						wait = time.Second
+					}
+					l.now += wait
+				}
+				if !slices.Equal(requests, tc.wantRequests) {
+					t.Errorf("sent requests\n got %v\nwant %v", requests, tc.wantRequests)
+				}
+				if tc.wantEnd == 0 {
+					tc.wantEnd = tc.until
+				}
+				if step != tc.wantStep || end != tc.wantEnd {
+					t.Errorf("got %s at %ds, want %s at %ds", step, end, tc.wantStep, tc.wantEnd)
+				}
+				var res DHCPResults
+				err := l.client.DHCPv4Results(&res)
+				if hasLease := tc.wantStep != dhcpv4.LeaseRestart; (err == nil) != hasLease {
+					t.Errorf("got lease err %v, want lease=%v", err, hasLease)
+				}
+				if got := l.client.Addr4(); got != leased {
+					t.Errorf("stack address changed from %v to %v", leased, got)
+				}
+			})
+		}
+	}
+}
+
+// TestStackAsyncDHCPv4MaintainPortTaken checks a request which cannot be sent is reported once and tried again.
+func TestStackAsyncDHCPv4MaintainPortTaken(t *testing.T) {
+	const t1, retry = 240 * time.Second, 330 * time.Second
+	l := newDHCPLink(t, dhcpv4.ServerConfig{ServerAddr: dhcpServerAddr, Subnet: ipv4.PrefixFrom(dhcpServerAddr, 24), LeaseSeconds: 480})
+	l.useClock(0)
+	l.obtainLease()
+	other := &udpCounter{port: dhcpv4.DefaultClientPort}
+	if err := l.client.RegisterUDP4(other, dhcpServerAddr, dhcpv4.DefaultServerPort); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		at       time.Duration
+		free     bool // Port is freed before.
+		wantErr  error
+		wantSent int
+	}{
+		{at: t1 - time.Second},
+		{at: t1, wantErr: lneto.ErrAlreadyRegistered},
+		{at: t1 + time.Second},
+		{at: retry - time.Second, free: true},
+		{at: retry, wantSent: 1},
+	} {
+		if tc.free {
+			other.connID.Add(1)
+		}
+		l.now, l.sent = tc.at, nil
+		step, wait, err := l.client.DHCPv4Maintain()
+		l.run(func() bool { return false })
+		if step != dhcpv4.LeaseRenew || wait <= 0 || err != tc.wantErr || len(l.sent) != tc.wantSent {
+			t.Errorf("at %s: got %s after %s, err=%v and %d requests, want err=%v and %d requests",
+				tc.at, step, wait, err, len(l.sent), tc.wantErr, tc.wantSent)
+		}
+	}
+}
+
+func TestStackAsyncDHCPv4MaintainNoLease(t *testing.T) {
+	l := newDHCPLink(t, dhcpv4.ServerConfig{ServerAddr: dhcpServerAddr, Subnet: ipv4.PrefixFrom(dhcpServerAddr, 24)})
+	expect := func(when string, wantStep dhcpv4.LeaseStep, wantLease bool) {
+		t.Helper()
+		step, _, err := l.client.DHCPv4Maintain()
+		if step != wantStep || err != nil {
+			t.Errorf("%s: got %s err=%v, want %s", when, step, err, wantStep)
+		}
+		var res DHCPResults
+		if err = l.client.DHCPv4Results(&res); (err == nil) != wantLease {
+			t.Errorf("%s: got lease err %v, want lease=%v", when, err, wantLease)
+		}
+	}
+	expect("before request", dhcpv4.LeaseRestart, false)
+	if _, err := l.client.DHCPv4Start(DHCPv4Config{}); err != nil {
+		t.Fatal(err)
+	}
+	expect("during request", dhcpv4.LeaseKeep, false)
+	l.pump(0)
+	expect("after offer", dhcpv4.LeaseKeep, false)
+	l.obtainLease()
+	expect("bound", dhcpv4.LeaseRenew, true)
+	l.client.DHCPv4Abort()
+	expect("aborted", dhcpv4.LeaseRestart, false)
+	l.obtainLease()
+	l.useClock(0) // Lease times do not hold for other clocks.
+	expect("stack reset", dhcpv4.LeaseRestart, false)
 }
 
 // udpCounter counts UDP payloads received and never sends.
