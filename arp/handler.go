@@ -114,12 +114,16 @@ func (h *Handler) CacheRemove(protoAddr []byte) error {
 
 // StartQuery queues a query to perform over ARP for the protocol address `proto`.
 // Use [Handler.SetOnResolveCallback] to asynchronously set an ARP request result.
+// An unanswered query for proto is sent again and keeps its callback.
 func (h *Handler) StartQuery(proto []byte, triggerCallback bool) error {
 	if len(proto) != len(h.ourProtoAddr) {
 		return lneto.ErrMismatchLen
 	}
-	e := h.cache.acquireNext()
-	e.use([6]byte{}, proto, eflagIncomplete|eflagIncompletePendingQuery|eflagPriority)
+	e := h.cache.Lookup(proto)
+	if e == nil || !e.flags.hasAny(eflagIncomplete) {
+		e = h.cache.acquireNext()
+	}
+	e.use([6]byte{}, proto, eflagIncomplete|eflagIncompletePendingQuery|eflagPriority|e.flags&eflagResolveTriggersCallback)
 	if triggerCallback {
 		e.flags |= eflagResolveTriggersCallback
 	}

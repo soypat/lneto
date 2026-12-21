@@ -127,24 +127,25 @@ func TestStackAsyncRetryAfterLostARP(t *testing.T) {
 	const firstPort = 1000
 	host := netip.AddrPortFrom(netip.AddrFrom4(dhcpServerAddr), 9)
 	backoff := func(uint) time.Duration { return lneto.BackoffFlagNop }
+	dialUDP := func(s *StackAsync, localPort uint16) error {
+		conn := new(udp.Conn)
+		err := conn.Configure(udp.ConnConfig{
+			RxBuf: make([]byte, 64), TxBuf: make([]byte, 64), RxQueueSize: 1, TxQueueSize: 1, MTU: dhcpTestMTU, RWBackoff: backoff,
+		})
+		if err == nil {
+			err = s.DialUDP(conn, localPort, host)
+		}
+		if err == nil {
+			_, err = conn.Write([]byte("hello"))
+		}
+		return err
+	}
 	tests := []struct {
 		name     string
 		try      func(s *StackAsync, localPort uint16) error
 		wantSent int // IPv4 packets sent after both tries.
 	}{
-		{name: "udp dial", wantSent: 2, try: func(s *StackAsync, localPort uint16) error {
-			conn := new(udp.Conn)
-			err := conn.Configure(udp.ConnConfig{
-				RxBuf: make([]byte, 64), TxBuf: make([]byte, 64), RxQueueSize: 1, TxQueueSize: 1, MTU: dhcpTestMTU, RWBackoff: backoff,
-			})
-			if err == nil {
-				err = s.DialUDP(conn, localPort, host)
-			}
-			if err == nil {
-				_, err = conn.Write([]byte("hello"))
-			}
-			return err
-		}},
+		{name: "udp dial", wantSent: 2, try: dialUDP},
 		{name: "tcp dial", wantSent: 2, try: func(s *StackAsync, localPort uint16) error {
 			conn := new(tcp.Conn)
 			err := conn.Configure(tcp.ConnConfig{RxBuf: make([]byte, 64), TxBuf: make([]byte, 64), TxPacketQueueSize: 1, RWBackoff: backoff})
@@ -152,6 +153,12 @@ func TestStackAsyncRetryAfterLostARP(t *testing.T) {
 				err = s.DialTCP(conn, localPort, host)
 			}
 			return err
+		}},
+		{name: "resolve then udp dial", wantSent: 1, try: func(s *StackAsync, localPort uint16) error {
+			if localPort == firstPort {
+				return s.StartResolveHardwareAddress6(host.Addr())
+			}
+			return dialUDP(s, localPort)
 		}},
 		{name: "dhcp renewal", wantSent: 1, try: func(s *StackAsync, _ uint16) error {
 			_, err := s.DHCPv4Renew() // Supersedes the previous.

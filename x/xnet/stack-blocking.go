@@ -138,7 +138,7 @@ func (s StackBlocking) DoPing(hostAddr netip.Addr, timeout time.Duration) (round
 	}
 	var buf [16]byte
 	s.async.mu.Lock()
-	s.async.prandRead(buf[:])
+	s.async.krandRead(buf[:])
 	key, err := s.async.icmp.PingStart(hostAddr.As4(), buf[:], 56) // size=56 so ICMP size is 64, like linux.
 	s.async.mu.Unlock()
 	if err != nil {

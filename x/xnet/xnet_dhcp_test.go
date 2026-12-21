@@ -16,6 +16,7 @@ import (
 	"github.com/soypat/lneto"
 	"github.com/soypat/lneto/dhcp/dhcpv4"
 	"github.com/soypat/lneto/ethernet"
+	"github.com/soypat/lneto/internal"
 	"github.com/soypat/lneto/ipv4"
 	"github.com/soypat/lneto/tcp"
 	"github.com/soypat/lneto/udp"
@@ -855,6 +856,64 @@ func TestStackAsyncDHCPv4Retransmit(t *testing.T) {
 	if ok, n := l.client.DHCPv4Retransmit(xid), discovers(); !ok || n != 1 {
 		t.Errorf("ongoing exchange: got ok=%v and %d DISCOVER, want 1", ok, n)
 	}
+
+	// The lease counts from the last DISCOVER.
+	const outage, t1 = 2 * time.Hour, 30 * time.Minute
+	l.useClock(0)
+	xid = start()
+	l.now = outage
+	l.client.DHCPv4Retransmit(xid)
+	l.run(func() bool { return false })
+	for _, age := range []time.Duration{0, time.Minute} {
+		l.now = outage + age
+		l.client.DHCPv4Retransmit(xid) // No effect once answered.
+		if step, wait, err := l.client.DHCPv4Maintain(); step != dhcpv4.LeaseRenew || wait != t1-age || err != nil {
+			t.Errorf("lease of age %s: got %s after %s err=%v, want %s after %s", age, step, wait, err, dhcpv4.LeaseRenew, t1-age)
+		}
+	}
+}
+
+// TestStackAsyncDHCPv4XID checks the xid of an exchange, heard by the whole network, discloses neither the next one nor
+// [StackConfig.RandSeed], from which the key that protects TCP and DNS derives without [StackConfig.Entropy].
+func TestStackAsyncDHCPv4XID(t *testing.T) {
+	entropy := func(dst []byte) (int, error) { return copy(dst, "0123456789abcdef"), nil }
+	tests := []struct {
+		name    string
+		seed    int64
+		entropy func(dst []byte) (int, error)
+	}{
+		{name: "seed", seed: 1234},
+		{name: "seed and entropy", seed: 1234, entropy: entropy},
+		{name: "seed of high bits", seed: 1 << 32},
+		{name: "seed of high bits and entropy", seed: 1 << 32, entropy: entropy},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			l := newDHCPLink(t, dhcpv4.ServerConfig{ServerAddr: dhcpServerAddr, Subnet: ipv4.PrefixFrom(dhcpServerAddr, 24)})
+			err := l.client.Reset(StackConfig{
+				Hostname: "dhcpcl-2", RandSeed: tc.seed, Entropy: tc.entropy, HardwareAddress: dhcpClientMAC, MTU: dhcpTestMTU,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if l.client.Prand32() == 0 {
+				t.Error("random numbers are all zero")
+			}
+			start := func() (uint32, error) { return l.client.DHCPv4Start(DHCPv4Config{}) }
+			renew, rebind := l.client.DHCPv4Renew, l.client.DHCPv4Rebind
+			known := uint32(tc.seed)
+			for i, begin := range []func() (uint32, error){start, start, renew, renew, rebind, rebind} {
+				xid, err := begin()
+				if err != nil {
+					t.Fatalf("exchange %d: %v", i, err)
+				} else if xid == internal.Prand32(known) {
+					t.Errorf("exchange %d: xid %#x follows from %#x", i, xid, known)
+				}
+				known = xid
+				l.run(func() bool { return false })
+			}
+		})
+	}
 }
 
 func TestStackBlockingDHCPExtend(t *testing.T) {
@@ -1172,6 +1231,8 @@ func TestStackAsyncDHCPv4MaintainRequest(t *testing.T) {
 		firstGap = time.Second
 		maxGap   = 64 * time.Second
 		poll     = 100 * time.Millisecond
+		t1       = 30 * time.Minute // Of lease.
+		outage   = 120              // DISCOVERs sent in about two hours.
 	)
 	type types = []dhcpv4.MessageType
 	type lost = map[dhcpv4.MessageType]int
@@ -1190,6 +1251,10 @@ func TestStackAsyncDHCPv4MaintainRequest(t *testing.T) {
 			wantSent: types{discover, discover, discover, request, request, request}, wantStep: dhcpv4.LeaseRenew},
 		{name: "no server", lost: lost{discover: always}, wantSent: slices.Repeat(types{discover}, 12), wantStep: dhcpv4.LeaseAwait},
 		{name: "server gone after offer", lost: lost{request: always}, wantSent: types{discover, request}, wantStep: dhcpv4.LeaseRestart},
+		{name: "server back after hours", lost: lost{discover: outage},
+			wantSent: append(slices.Repeat(types{discover}, outage+1), request), wantStep: dhcpv4.LeaseRenew},
+		{name: "request lost after hours", lost: lost{discover: outage, request: 1},
+			wantSent: append(slices.Repeat(types{discover}, outage+1), request, request), wantStep: dhcpv4.LeaseRenew},
 	}
 	for _, tc := range tests {
 		for _, polled := range []bool{false, true} { // Instead of called when told to.
@@ -1203,9 +1268,10 @@ func TestStackAsyncDHCPv4MaintainRequest(t *testing.T) {
 				}
 				var step dhcpv4.LeaseStep
 				sentAt := l.now // When the last message was sent.
+				discoverAt := l.now
 				wantGap := firstGap
 				l.run(func() bool { return false })
-				for l.now < start+time.Hour {
+				for l.now < start+4*time.Hour {
 					var wait time.Duration
 					nsent := len(l.sent)
 					step, wait, err = l.client.DHCPv4Maintain()
@@ -1218,6 +1284,15 @@ func TestStackAsyncDHCPv4MaintainRequest(t *testing.T) {
 							t.Errorf("sent at %s, %s after the previous, want %s within 25%%", l.now, got, wantGap)
 						}
 						sentAt, wantGap = l.now, min(2*wantGap, maxGap)
+						if l.sent[nsent].typ == discover {
+							discoverAt = l.now
+						}
+						if slices.Index(l.sentTypes(), request) >= nsent {
+							wantGap = firstGap // Server answered.
+						}
+					}
+					if want := discoverAt + t1 - l.now; step == dhcpv4.LeaseRenew && wait != want {
+						t.Errorf("got renewal after %s, want after %s: T1 counts from last DISCOVER", wait, want)
 					}
 					if step != dhcpv4.LeaseAwait || tc.wantStep == step && len(l.sent) == len(tc.wantSent) {
 						break

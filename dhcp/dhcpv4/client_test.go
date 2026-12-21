@@ -236,6 +236,10 @@ func TestClient_Receive(t *testing.T) {
 			msg: serverMsg{msgType: MsgOffer, yiaddr: testLeaseAddr}},
 		{name: "selecting/offer no address", start: toSelecting, wantErr: drop, wantState: StateSelecting,
 			msg: serverMsg{msgType: MsgOffer, serverID: testServer1[:]}},
+		{name: "selecting/offer loopback address", start: toSelecting, wantErr: drop, wantState: StateSelecting,
+			msg: with(offerFrom(testServer1), func(m *serverMsg) { m.yiaddr = [4]byte{127, 0, 0, 1} })},
+		{name: "selecting/offer server address", start: toSelecting, wantErr: drop, wantState: StateSelecting,
+			msg: with(offerFrom(testServer1), func(m *serverMsg) { m.yiaddr = testServer1 })},
 		{name: "selecting/second offer", start: toOffered, msg: offerFrom(testServer2), wantErr: drop, wantState: StateSelecting, wantServer: testServer1},
 
 		{name: "requesting/ack", start: toRequesting, msg: ackFrom(testServer1), wantState: StateBound, wantServer: testServer1},
@@ -243,6 +247,14 @@ func TestClient_Receive(t *testing.T) {
 			msg: serverMsg{msgType: MsgAck, yiaddr: testLeaseAddr}},
 		{name: "requesting/ack no address", start: toRequesting, wantErr: drop, wantState: StateRequesting, wantServer: testServer1,
 			msg: serverMsg{msgType: MsgAck, serverID: testServer1[:]}},
+		{name: "requesting/ack broadcast address", start: toRequesting, wantErr: drop, wantState: StateRequesting, wantServer: testServer1,
+			msg: with(ackFrom(testServer1), func(m *serverMsg) { m.yiaddr = testBroadcast })},
+		{name: "requesting/ack multicast address", start: toRequesting, wantErr: drop, wantState: StateRequesting, wantServer: testServer1,
+			msg: with(ackFrom(testServer1), func(m *serverMsg) { m.yiaddr = [4]byte{224, 0, 0, 1} })},
+		{name: "requesting/ack this network address", start: toRequesting, wantErr: drop, wantState: StateRequesting, wantServer: testServer1,
+			msg: with(ackFrom(testServer1), func(m *serverMsg) { m.yiaddr = [4]byte{0, 0, 0, 5} })},
+		{name: "requesting/ack server address", start: toRequesting, wantErr: drop, wantState: StateRequesting, wantServer: testServer1,
+			msg: serverMsg{msgType: MsgAck, yiaddr: testServer1}},
 		{name: "requesting/ack other server", start: toRequesting, msg: ackFrom(testServer2), wantErr: drop, wantState: StateRequesting, wantServer: testServer1},
 		{name: "requesting/nak", start: toRequesting, msg: nakFrom(testServer1), wantState: StateClosed},
 		{name: "requesting/nak other server", start: toRequesting, msg: nakFrom(testServer2), wantErr: drop, wantState: StateRequesting, wantServer: testServer1},
@@ -260,6 +272,8 @@ func TestClient_Receive(t *testing.T) {
 
 		{name: "rebinding/ack", start: toRebinding, msg: ackFrom(testServer1), wantState: StateBound, wantServer: testServer1},
 		{name: "rebinding/ack other server", start: toRebinding, msg: ackFrom(testServer2), wantState: StateBound, wantServer: testServer2},
+		{name: "rebinding/ack other server address", start: toRebinding, wantErr: drop, wantState: StateRebinding, wantServer: testServer1,
+			msg: with(ackFrom(testServer2), func(m *serverMsg) { m.yiaddr = testServer2 })},
 		{name: "rebinding/nak other server", start: toRebinding, msg: nakFrom(testServer2), wantState: StateClosed},
 
 		{name: "other client", start: toRequesting, wantErr: drop, wantState: StateRequesting, wantServer: testServer1,
@@ -694,7 +708,7 @@ func TestRequestNext(t *testing.T) {
 		since    time.Duration // Message was last sent.
 		random   uint32
 		wantStep LeaseStep
-		wantWait time.Duration
+		wantWait time.Duration // Until due, over successive calls.
 	}{
 		{name: "started", state: StateInit, random: mid, wantStep: LeaseAwait, wantWait: 1 * s},
 		{name: "started, shortest wait", state: StateInit, random: early, wantStep: LeaseAwait, wantWait: 750 * time.Millisecond},
@@ -715,8 +729,16 @@ func TestRequestNext(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			step, wait := RequestNext(tc.state, tc.elapsed, tc.since, tc.random)
-			if step != tc.wantStep || wait != tc.wantWait {
-				t.Errorf("got %s after %s, want %s after %s", step, wait, tc.wantStep, tc.wantWait)
+			var waited time.Duration
+			for wait > 0 {
+				if longest := max(tc.since+waited, s); wait > longest {
+					t.Errorf("answer noticed after up to %s, want %s", wait, longest)
+				}
+				waited += wait
+				_, wait = RequestNext(tc.state, tc.elapsed+waited, tc.since+waited, tc.random)
+			}
+			if step != tc.wantStep || waited != tc.wantWait {
+				t.Errorf("got %s after %s, want %s after %s", step, waited, tc.wantStep, tc.wantWait)
 			}
 		})
 	}

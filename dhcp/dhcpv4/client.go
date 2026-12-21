@@ -31,7 +31,7 @@ const (
 	maxResendWait = 64 * time.Second // RFC 2131 section 4.1.
 	// How long an exchange may take before giving up on a silent server. RFC 2131 section 3.1 suggests about 60 seconds.
 	maxRequestTime = 64 * time.Second
-	// First wait before checking for an answer to a request to extend the lease, doubled each time. Not in RFC 2131.
+	// First wait before checking for an answer, doubled each time. Not in RFC 2131.
 	minAnswerPoll = 1 * time.Second
 )
 
@@ -359,7 +359,9 @@ func (c *Client) Demux(carrierData []byte, frameOffset int) error {
 	server := c.rx.svip
 	fromServer := server == c.svip
 	awaitingServer := c.state == StateRequesting || c.state == StateRenewing
-	hasAddr := *frm.YIAddr() != [4]byte{}
+	yiaddr := *frm.YIAddr()
+	// Of a host other than the server: not of this network, loopback, multicast, reserved or broadcast. RFC 1122 section 3.2.1.3.
+	hasAddr := yiaddr[0] != 0 && yiaddr[0] != 127 && yiaddr[0] < 224 && yiaddr != server.addr && yiaddr != c.svip.addr
 	switch {
 	case msgType == MsgOffer && c.state == StateSelecting && !c.offer.valid && server.valid && hasAddr:
 		// Lock in on this offer.
@@ -531,11 +533,12 @@ func LeaseNext(state ClientState, t1, t2, lease uint32, elapsed, sinceRequest ti
 
 // RequestNext is [LeaseNext] for a client without a lease. Returns [LeaseAwait] and how long to wait for a reply, zero if
 // the last message is due to be sent again, see [Client.Retransmit]. Returns [LeaseRestart] if there is no exchange or
-// the server stopped answering after its offer. elapsed counts from the start of the exchange and sinceSent from the last
-// time its message was sent, both the same if sent once.
+// the server stopped answering after its offer. elapsed counts from the first time the message of state was sent and
+// sinceSent from the last, both the same if sent once.
 //
-// Waits start at 1 second and double up to 64, randomized by up to 25% either way so clients that boot together do not
-// send together. random must not change between messages: the exchange's xid may be used.
+// Messages are due 1 second after the last and double up to 64, randomized by up to 25% either way so clients that boot
+// together do not send together. random must not change between messages: the exchange's xid may be used.
+// Meanwhile waits are as those of LeaseNext since the state changes when answered.
 func RequestNext(state ClientState, elapsed, sinceSent time.Duration, random uint32) (step LeaseStep, wait time.Duration) {
 	if state == StateClosed {
 		return LeaseRestart, 0
@@ -550,7 +553,7 @@ func RequestNext(state ClientState, elapsed, sinceSent time.Duration, random uin
 	if wait == 0 && state == StateRequesting && elapsed >= maxRequestTime {
 		return LeaseRestart, 0 // Only the server of the chosen offer can answer, see RFC 2131 section 3.1.
 	}
-	return LeaseAwait, wait
+	return LeaseAwait, min(wait, max(sinceSent, minAnswerPoll))
 }
 
 // AppendDNSServers appends lease DNS servers to dst.
