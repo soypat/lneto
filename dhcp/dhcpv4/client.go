@@ -104,9 +104,41 @@ func (c *Client) BeginRequest(xid uint32, cfg RequestConfig) error {
 // Retransmit makes the next Encapsulate send the last DISCOVER or REQUEST
 // again with the same transaction ID, for when no reply came. RFC 2131 section 4.1.
 func (c *Client) Retransmit() {
-	if c.state == StateSelecting || c.state == StateRequesting {
+	switch c.state {
+	case StateSelecting, StateRequesting, StateRenewing, StateRebinding:
 		c.resend = true
 	}
+}
+
+// BeginRenew starts extending the lease of a bound client with a REQUEST
+// unicast to the server that granted it. RFC 2131 section 4.4.5.
+func (c *Client) BeginRenew(xid uint32) error {
+	if c.state != StateBound || xid == 0 {
+		return lneto.ErrInvalidConfig
+	}
+	c.currentXID = xid
+	c.state = StateRenewing
+	c.resend = true
+	return nil
+}
+
+// BeginRebind starts extending the lease with a broadcast REQUEST to any
+// server, after renewing got no reply. RFC 2131 section 4.4.5.
+func (c *Client) BeginRebind(xid uint32) error {
+	if (c.state != StateBound && c.state != StateRenewing) || xid == 0 {
+		return lneto.ErrInvalidConfig
+	}
+	c.currentXID = xid
+	c.state = StateRebinding
+	c.resend = true
+	return nil
+}
+
+// Expire drops the lease and closes the client, for when the lease ran out or
+// the server refused to extend it.
+func (c *Client) Expire() {
+	c.reset(0)
+	c.state = StateInit
 }
 
 func (c *Client) Protocol() uint64             { return uint64(lneto.IPProtoUDP) }
@@ -123,13 +155,13 @@ func (c *Client) setIP(carrierFrame []byte, offsetToIP int) {
 		// Match server ToS since some routers drop DHCP requests if no ToS set apparently?
 		ifrm.SetToS(c.svIPtos)
 	}
-	src := ifrm.SourceAddr()
-	for i := range src {
-		src[i] = 0
-	}
-	dst := ifrm.DestinationAddr()[:]
-	for i := range dst {
-		dst[i] = 255
+	src, dst := ifrm.SourceAddr(), ifrm.DestinationAddr()
+	*src, *dst = [4]byte{}, [4]byte{255, 255, 255, 255}
+	switch c.state {
+	case StateRenewing:
+		*src, *dst = c.offer.addr, c.svip.addr
+	case StateRebinding:
+		*src = c.offer.addr
 	}
 }
 
@@ -139,6 +171,11 @@ func (c *Client) Encapsulate(carrierData []byte, offsetToIP, offsetToFrame int) 
 		send = StateInit
 	} else if c.resend && c.state == StateRequesting {
 		send = StateSelecting
+	}
+	if c.state == StateRenewing || c.state == StateRebinding {
+		if !c.resend {
+			return 0, nil // Awaiting ACK.
+		}
 	}
 	if c.isClosed() {
 		return 0, net.ErrClosed
@@ -190,6 +227,15 @@ func (c *Client) Encapsulate(carrierData []byte, offsetToIP, offsetToFrame int) 
 		numOpts += n
 		nextState = StateRequesting
 
+	case StateRenewing, StateRebinding:
+		// The address goes in ciaddr, without the requested address and
+		// server identifier options. RFC 2131 section 4.3.2.
+		n, _ := EncodeOption(opts[numOpts:], OptMessageType, byte(MsgRequest))
+		numOpts += n
+		n, _ = EncodeOption(opts[numOpts:], OptParameterRequestList, defaultParamReqList...)
+		numOpts += n
+		nextState = send
+
 	default:
 		internal.LogAttrs(nil, slog.LevelError, "dhcpv4:unhandled-state", slog.String("state", c.state.String()))
 		return 0, lneto.ErrBug
@@ -228,6 +274,10 @@ func (c *Client) Demux(carrierData []byte, frameOffset int) error {
 	}
 	msgType := c.getMessageType(frm)
 	if msgType == MsgNack {
+		if c.state == StateRenewing || c.state == StateRebinding {
+			c.Expire()
+			return nil
+		}
 		return lneto.ErrPacketDrop
 	}
 
@@ -249,7 +299,7 @@ func (c *Client) Demux(carrierData []byte, frameOffset int) error {
 			c.offer.set4(*frm.YIAddr())
 		}
 
-	case StateRequesting:
+	case StateRequesting, StateRenewing, StateRebinding:
 		if msgType == MsgAck {
 			c.state = StateBound
 		}

@@ -205,6 +205,16 @@ func (sv *Server) Demux(carrierData []byte, frameOffset int) error {
 	case MsgRequest:
 		if !clientExists {
 			return errUnknownClient
+		} else if client.state == StateBound {
+			// A bound client renewing or rebinding names its address in
+			// ciaddr and starts a new transaction. RFC 2131 section 4.3.2.
+			if *dfrm.CIAddr() != client.addr {
+				return errUnexpectedState
+			}
+			client.xid = dfrm.XID()
+			client.state = StateRequesting
+			sv.pending++
+			break
 		} else if dfrm.XID() != client.xid {
 			return errUnexpectedXID
 		} else if client.state != StateSelecting && client.state != StateRequesting {
