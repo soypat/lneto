@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"sync/atomic"
+	"time"
 
 	"github.com/soypat/lneto"
 	"github.com/soypat/lneto/internal"
@@ -18,11 +19,14 @@ const (
 	maxClientID   = 32 // [bytes]
 	maxDNSServers = 4  // Excess servers in lease are ignored.
 	maxNTPServers = 3
+
+	// minLeaseRetryWait is the wait after a failed renewal or rebind, RFC 2131 section 4.4.5.
+	minLeaseRetryWait = 60 * time.Second
 )
 
 // Client obtains and extends a single DHCPv4 lease. Exchanges with the server are started
 // with the Begin* methods and followed with [Client.Peek]. Client keeps no time: calling
-// BeginRenew and BeginRebind before lease expiry and Retransmit on timeout is up to the user.
+// BeginRenew and BeginRebind before lease expiry and Retransmit on timeout is up to the user. See [LeaseNext].
 //
 // ConnectionID changes when an exchange starts and when it ends, so Client must be
 // registered on the stack after every Begin* call and needs no registration while bound.
@@ -466,9 +470,37 @@ func LeaseTimes(t1, t2, lease uint32) (renew, rebind uint32) {
 		t2 = lease - lease/8 // lease*7 may overflow.
 	}
 	if t1 == 0 || t1 > t2 {
-		t1 = min(lease/2, t2)
+		t1 = min(max(lease/2, 1), t2) // Zero would have a 1 second lease renewed without pause.
 	}
 	return t1, t2
+}
+
+// LeaseNext returns the step due once elapsed since the request for the lease and how long to wait before it.
+// Call again after waiting since the step may change. failed is the step just tried without answer, [LeaseKeep] if none:
+// it is tried again after half the time left to T2 or expiry, at least a minute, see RFC 2131 section 4.4.5.
+// Waits never go past T2 nor expiry. t1, t2 and lease are in seconds, as sent by a server or from [LeaseTimes].
+func LeaseNext(t1, t2, lease uint32, elapsed time.Duration, failed LeaseStep) (step LeaseStep, wait time.Duration) {
+	const infinite = 0xffff_ffff // RFC 2131 section 3.3.
+	if lease == 0 || lease == infinite {
+		return LeaseKeep, 0
+	}
+	t1, t2 = LeaseTimes(t1, t2, lease)
+	renew, rebind, end := time.Duration(t1)*time.Second, time.Duration(t2)*time.Second, time.Duration(lease)*time.Second
+	var next time.Duration // Where the step ends.
+	switch {
+	case elapsed >= end:
+		return LeaseRestart, 0
+	case elapsed < renew:
+		return LeaseRenew, renew - elapsed
+	case elapsed < rebind:
+		step, next = LeaseRenew, rebind
+	default:
+		step, next = LeaseRebind, end
+	}
+	if failed == step {
+		wait = min(max((next-elapsed)/2, minLeaseRetryWait), next-elapsed)
+	}
+	return step, wait
 }
 
 // AppendDNSServers appends lease DNS servers to dst.

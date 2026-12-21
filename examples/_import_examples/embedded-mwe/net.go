@@ -100,46 +100,7 @@ func runNetdev(ctx context.Context, dev *Netdev, runner *netdev.Runner[ConnectPa
 	}
 }
 
-// dhcpStep is the next action keeping a DHCP lease. See [dhcpNext].
-type dhcpStep uint8
-
-const (
-	dhcpKeep    dhcpStep = iota // Lease does not expire: nothing to do.
-	dhcpRenew                   // Extend lease with the server that granted it.
-	dhcpRebind                  // Extend lease with any server.
-	dhcpRestart                 // Lease expired: obtain a new one.
-)
-
-const (
-	dhcpTimeout      = 4 * time.Second  // Per exchange.
-	dhcpMinRetryWait = 60 * time.Second // After failed renewal or rebind, RFC 2131 section 4.4.5.
-)
-
-// dhcpNext returns the step due elapsed into lease and how long to wait before taking it.
-// After a failed renewal or rebind it waits half the time left to T2 or expiry, see RFC 2131 section 4.4.5.
-// The minimum wait does not go past them: the address must not be used once expired.
-func dhcpNext(lease *xnet.DHCPResults, elapsed time.Duration, failed bool) (step dhcpStep, wait time.Duration) {
-	const infinite = 0xffff_ffff // RFC 2131 section 3.3.
-	if lease.TLease == 0 || lease.TLease == infinite {
-		return dhcpKeep, 0
-	}
-	t1, t2, end := seconds(lease.TRenewal), seconds(lease.TRebind), seconds(lease.TLease)
-	var next time.Duration // Where the step ends.
-	switch {
-	case elapsed >= end:
-		return dhcpRestart, 0
-	case elapsed < t1:
-		return dhcpRenew, t1 - elapsed
-	case elapsed < t2:
-		step, next = dhcpRenew, t2
-	default:
-		step, next = dhcpRebind, end
-	}
-	if failed {
-		wait = min(max((next-elapsed)/2, dhcpMinRetryWait), next-elapsed)
-	}
-	return step, wait
-}
+const dhcpTimeout = 4 * time.Second // Per exchange.
 
 // maintainDHCP keeps the lease requested at start: renews it from T1, rebinds it from T2
 // and requests a new one once refused or expired. See RFC 2131 section 4.4.5.
@@ -152,31 +113,31 @@ func maintainDHCP(ctx context.Context, stack *xnet.Netstack, start time.Time) {
 		println("dhcp: no lease to keep:", err.Error())
 		return
 	}
-	failed := false
+	failed := dhcpv4.LeaseKeep // Step just tried without answer.
 	for ctx.Err() == nil {
-		step, wait := dhcpNext(&lease, time.Since(start), failed)
-		if step == dhcpKeep {
+		step, wait := dhcpv4.LeaseNext(lease.TRenewal, lease.TRebind, lease.TLease, time.Since(start), failed)
+		if step == dhcpv4.LeaseKeep {
 			println("dhcp: lease does not expire")
 			return
 		} else if wait > 0 {
 			sleep(ctx, wait)
-			failed = false
+			failed = dhcpv4.LeaseKeep
 			continue
 		}
 		reqStart := time.Now()
 		switch step {
-		case dhcpRenew:
+		case dhcpv4.LeaseRenew:
 			err = blk.DoDHCPv4Renew(ctx, &lease, dhcpTimeout)
-		case dhcpRebind:
+		case dhcpv4.LeaseRebind:
 			err = blk.DoDHCPv4Rebind(ctx, &lease, dhcpTimeout)
 		}
-		if step == dhcpRestart || errors.Is(err, dhcpv4.ErrNAK) {
+		if step == dhcpv4.LeaseRestart || errors.Is(err, dhcpv4.ErrNAK) {
 			println("dhcp: lease lost, requesting new one")
 			start = restartDHCP(ctx, stack, &lease)
 			continue
 		}
-		failed = err != nil
-		if failed {
+		if err != nil {
+			failed = step
 			println("dhcp: extending lease failed:", err.Error())
 			continue
 		}
@@ -220,8 +181,6 @@ func sleep(ctx context.Context, d time.Duration) {
 	}
 	timer.Stop()
 }
-
-func seconds(s uint32) time.Duration { return time.Duration(s) * time.Second }
 
 func backoff(consecutiveBackoffs uint) time.Duration {
 	return 5 * time.Millisecond

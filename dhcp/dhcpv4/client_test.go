@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/soypat/lneto"
 	"github.com/soypat/lneto/ipv4"
@@ -612,12 +613,55 @@ func TestLeaseTimes(t *testing.T) {
 		{name: "both past lease", t1: 7200, t2: 9000, lease: 3600, wantRenew: 1800, wantRebind: 3150},
 		{name: "infinite", lease: infinite, wantRenew: 0x7fff_ffff, wantRebind: 0xe000_0000},
 		{name: "no lease time", t1: 300, t2: 600},
+		{name: "shortest lease", lease: 1, wantRenew: 1, wantRebind: 1},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			renew, rebind := LeaseTimes(tc.t1, tc.t2, tc.lease)
 			if renew != tc.wantRenew || rebind != tc.wantRebind {
 				t.Errorf("got renew=%d rebind=%d, want renew=%d rebind=%d", renew, rebind, tc.wantRenew, tc.wantRebind)
+			}
+		})
+	}
+}
+
+func TestLeaseNext(t *testing.T) {
+	const s, infinite = time.Second, 0xffff_ffff
+	type times struct{ t1, t2, lease uint32 }
+	hour := times{t1: 1800, t2: 3150, lease: 3600}
+	tests := []struct {
+		name     string
+		times    times
+		elapsed  time.Duration
+		failed   LeaseStep // Step which was just not answered.
+		wantStep LeaseStep
+		wantWait time.Duration
+	}{
+		{name: "bound", times: hour, elapsed: 10 * s, wantStep: LeaseRenew, wantWait: 1790 * s},
+		{name: "T1", times: hour, elapsed: 1800 * s, wantStep: LeaseRenew},
+		{name: "renew failed", times: hour, elapsed: 1800 * s, failed: LeaseRenew, wantStep: LeaseRenew, wantWait: 675 * s},
+		{name: "renew failed near T2", times: hour, elapsed: 3100 * s, failed: LeaseRenew, wantStep: LeaseRenew, wantWait: 50 * s},
+		{name: "renew failed on short lease", times: times{t1: 60, t2: 105, lease: 120}, elapsed: 64 * s, failed: LeaseRenew, wantStep: LeaseRenew, wantWait: 41 * s},
+		{name: "T2", times: hour, elapsed: 3150 * s, wantStep: LeaseRebind},
+		{name: "T2 went by while renewing", times: hour, elapsed: 3151 * s, failed: LeaseRenew, wantStep: LeaseRebind},
+		{name: "expired while renewing", times: hour, elapsed: 3601 * s, failed: LeaseRenew, wantStep: LeaseRestart},
+		{name: "rebind failed", times: hour, elapsed: 3150 * s, failed: LeaseRebind, wantStep: LeaseRebind, wantWait: 225 * s},
+		{name: "rebind failed near expiry", times: hour, elapsed: 3590 * s, failed: LeaseRebind, wantStep: LeaseRebind, wantWait: 10 * s},
+		{name: "expired", times: hour, elapsed: 3600 * s, wantStep: LeaseRestart},
+		{name: "expired after failure", times: hour, elapsed: 3600 * s, failed: LeaseRebind, wantStep: LeaseRestart},
+		{name: "T1 and T2 omitted", times: times{lease: 3600}, elapsed: 10 * s, wantStep: LeaseRenew, wantWait: 1790 * s},
+		{name: "T1 past lease", times: times{t1: 7200, t2: 9000, lease: 3600}, elapsed: 3150 * s, wantStep: LeaseRebind},
+		{name: "shortest lease", times: times{lease: 1}, wantStep: LeaseRenew, wantWait: s},
+		{name: "longest lease", times: times{lease: infinite - 1}, wantStep: LeaseRenew, wantWait: (infinite - 1) / 2 * s},
+		{name: "infinite", times: times{lease: infinite}, elapsed: 3600 * s, wantStep: LeaseKeep},
+		{name: "infinite with T1 and T2", times: times{t1: 1800, t2: 3150, lease: infinite}, elapsed: 3600 * s, wantStep: LeaseKeep},
+		{name: "no lease time", times: times{t1: 1800, t2: 3150}, elapsed: 3600 * s, wantStep: LeaseKeep},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			step, wait := LeaseNext(tc.times.t1, tc.times.t2, tc.times.lease, tc.elapsed, tc.failed)
+			if step != tc.wantStep || wait != tc.wantWait {
+				t.Errorf("got %s after %s, want %s after %s", step, wait, tc.wantStep, tc.wantWait)
 			}
 		})
 	}

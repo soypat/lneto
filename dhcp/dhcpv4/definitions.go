@@ -7,7 +7,7 @@ import (
 	"github.com/soypat/lneto"
 )
 
-//go:generate stringer -type=OptNum,Op,MessageType,ClientState -linecomment -output stringers.go
+//go:generate stringer -type=OptNum,Op,MessageType,ClientState,LeaseStep -linecomment -output stringers.go
 
 // ErrNAK signals the server refused or revoked the lease. A new lease must be requested.
 // Not returned by [Client], which enters [StateClosed] instead. For use by callers of [Client.Peek].
@@ -48,6 +48,20 @@ const (
 func (state ClientState) HasIP() bool {
 	return state == StateBound || state == StateRenewing || state == StateRebinding
 }
+
+// LeaseStep is the next action to keep a lease. See [LeaseNext].
+type LeaseStep uint8
+
+const (
+	// Lease does not expire: nothing to do.
+	LeaseKeep LeaseStep = iota // keep
+	// Extend lease with the server that granted it. See [Client.BeginRenew].
+	LeaseRenew // renew
+	// Extend lease with any server. See [Client.BeginRebind].
+	LeaseRebind // rebind
+	// Lease expired: stop using the address and obtain a new one. See [Client.BeginRequest].
+	LeaseRestart // restart
+)
 
 func EncodeOptionString(dst []byte, opt OptNum, data string) (int, error) {
 	bdata := unsafe.Slice(unsafe.StringData(data), len(data))

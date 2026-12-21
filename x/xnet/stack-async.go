@@ -1050,6 +1050,7 @@ func (s *StackAsync) setAcceptMulticast4(enabled bool) {
 }
 
 // DHCPResults is a DHCPv4 lease. Addresses not offered by the server are invalid, i.e. Router.
+// See [dhcpv4.LeaseNext] for when to extend it.
 type DHCPResults struct {
 	DNSServers    []netip.Addr
 	NTPServers    []netip.Addr
