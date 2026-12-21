@@ -1,6 +1,7 @@
 package dhcpv4
 
 import (
+	"math"
 	"testing"
 
 	"github.com/soypat/lneto/ipv4"
@@ -192,6 +193,92 @@ func TestServer_BroadcastReply(t *testing.T) {
 		want := serverReply{msgType: MsgAck, xid: testXID + 1, yiaddr: got.yiaddr, ipDst: got.yiaddr, ethDst: testMAC}
 		if got != want {
 			t.Errorf("renewal, broadcast=%v:\n got %+v\nwant %+v", broadcast, got, want)
+		}
+	}
+}
+
+func TestServer_Release(t *testing.T) {
+	addr := testServer1
+	addr[3] += 40
+	otherMAC := testMAC
+	otherMAC[5]++
+	tests := []struct {
+		name      string
+		exchanges int     // Messages of the client answered before release.
+		queued    bool    // Client has one more message which is not yet answered.
+		next      [6]byte // Client asking for the address after release.
+		wantErr   bool
+	}{
+		{name: "unknown client", next: testMAC, wantErr: true},
+		{name: "offer pending", queued: true, next: otherMAC},
+		{name: "offered", exchanges: 1, next: otherMAC},
+		{name: "ack pending", exchanges: 1, queued: true, next: otherMAC},
+		{name: "bound", exchanges: 2, next: otherMAC},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			st := serverTester{t: t}
+			st.sv.Configure(testServerConfig(testServer1))
+			cfg := RequestConfig{ClientHardwareAddr: testMAC, RequestedAddr: addr}
+			st.cl.BeginRequest(testXID, cfg)
+			for range tc.exchanges {
+				st.exchange(nil)
+			}
+			if tc.queued {
+				if err := st.request(nil); err != nil {
+					t.Fatal("server demux:", err)
+				}
+			}
+
+			st.cl.BeginRequest(testXID+1, cfg)
+			err := st.request(func(frm Frame) { // Client does not send releases.
+				*frm.CIAddr() = addr
+				frm.ForEachOption(func(_ int, opt OptNum, data []byte) error {
+					if opt == OptMessageType {
+						data[0] = byte(MsgRelease)
+					}
+					return nil
+				})
+			})
+			if (err != nil) != tc.wantErr {
+				t.Errorf("got err %v, want error=%v", err, tc.wantErr)
+			}
+			if got, ok := st.reply(); ok {
+				t.Errorf("reply after release: %+v", got)
+			}
+
+			cfg.ClientHardwareAddr = tc.next
+			st.cl.BeginRequest(testXID+2, cfg)
+			if got := st.exchange(nil); got.msgType != MsgOffer || got.yiaddr != addr {
+				t.Errorf("after release got %s of %v, want offer of %v", got.msgType, got.yiaddr, addr)
+			}
+		})
+	}
+}
+
+func TestServer_LeaseTimes(t *testing.T) {
+	const infinite = math.MaxUint32
+	tests := []struct {
+		lease                          uint32
+		wantRenew, wantRebind, wantEnd uint32
+	}{
+		{lease: 0, wantRenew: 1800, wantRebind: 3150, wantEnd: 3600},
+		{lease: 7200, wantRenew: 3600, wantRebind: 6300, wantEnd: 7200},
+		{lease: 800_000_000, wantRenew: 400_000_000, wantRebind: 700_000_000, wantEnd: 800_000_000},
+		{lease: infinite, wantRenew: infinite / 2, wantRebind: 0xe000_0000, wantEnd: infinite},
+	}
+	for _, tc := range tests {
+		st := serverTester{t: t}
+		cfg := testServerConfig(testServer1)
+		cfg.LeaseSeconds = tc.lease
+		st.sv.Configure(cfg)
+		st.cl.BeginRequest(testXID, RequestConfig{ClientHardwareAddr: testMAC})
+		st.exchange(nil)
+		st.exchange(nil)
+		renew, rebind, end := st.cl.RenewalSeconds(), st.cl.RebindingSeconds(), st.cl.IPLeaseSeconds()
+		if renew != tc.wantRenew || rebind != tc.wantRebind || end != tc.wantEnd {
+			t.Errorf("lease %d: got T1=%d T2=%d end=%d, want T1=%d T2=%d end=%d",
+				tc.lease, renew, rebind, end, tc.wantRenew, tc.wantRebind, tc.wantEnd)
 		}
 	}
 }

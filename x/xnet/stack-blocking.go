@@ -46,38 +46,80 @@ func (s StackBlocking) deadlineTO(timeout time.Duration) int64 {
 	return int64(timeout) + s.nanotime()
 }
 
-// DoDHCPv4 obtains a new lease. reqAddr is the address suggested to the server, zero for none.
+// DoDHCPv4 obtains a new lease into dst, see [StackAsync.DHCPv4Start].
 // Returns [dhcpv4.ErrNAK] if refused by server and [net.ErrClosed] if aborted or superseded by another request.
+// Other failures, ctx's included, abort the exchange. A done ctx returns before dropping the current lease.
 // The lease is not applied to the stack, see [StackAsync.AssimilateDHCPResults].
-func (s StackBlocking) DoDHCPv4(reqAddr [4]byte, timeout time.Duration) (*DHCPResults, error) {
-	xid, err := s.async.startDHCPv4(reqAddr)
-	if err != nil {
-		return nil, err
+func (s StackBlocking) DoDHCPv4(ctx context.Context, dst *DHCPResults, cfg DHCPv4Config, timeout time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	var backoffs uint
 	deadline := s.deadlineTO(timeout)
-	lastState := dhcpv4.StateInit
-	for ok := true; ok; ok = s.checkDeadline(deadline) == nil {
-		s.async.mu.Lock()
-		state, active := s.async.dhcp.Peek(xid)
-		s.async.mu.Unlock()
-		if !active {
-			return nil, net.ErrClosed // Aborted or superseded by another request.
-		} else if state == lastState {
-			s.backoff(backoffs)
-			backoffs++
-			continue
-		}
-		// State change indicates something happened.
-		backoffs = 0
-		lastState = state
-		if state == dhcpv4.StateClosed {
-			return nil, dhcpv4.ErrNAK
-		} else if state == dhcpv4.StateBound {
-			return s.async.ResultDHCP() // DHCP done succesfully.
-		}
+	xid, err := s.async.DHCPv4Start(cfg)
+	if err != nil {
+		return err
 	}
-	return nil, errDeadlineExceed
+	err = s.waitDHCPv4(ctx, xid, deadline, dst)
+	if err != nil {
+		s.async.dhcpv4AbortExchange(xid)
+	}
+	return err
+}
+
+// DoDHCPv4Renew extends the lease with the server that granted it and writes it to dst, see [StackAsync.DHCPv4Renew].
+// Errors as [StackBlocking.DoDHCPv4] but the lease is only dropped by [dhcpv4.ErrNAK]: retry on other failures.
+func (s StackBlocking) DoDHCPv4Renew(ctx context.Context, dst *DHCPResults, timeout time.Duration) error {
+	return s.doDHCPv4Extend(ctx, dst, timeout, false)
+}
+
+// DoDHCPv4Rebind is [StackBlocking.DoDHCPv4Renew] with any server, see [StackAsync.DHCPv4Rebind].
+func (s StackBlocking) DoDHCPv4Rebind(ctx context.Context, dst *DHCPResults, timeout time.Duration) error {
+	return s.doDHCPv4Extend(ctx, dst, timeout, true)
+}
+
+func (s StackBlocking) doDHCPv4Extend(ctx context.Context, dst *DHCPResults, timeout time.Duration, rebind bool) (err error) {
+	if err = ctx.Err(); err != nil {
+		return err
+	}
+	deadline := s.deadlineTO(timeout)
+	var xid uint32
+	if rebind {
+		xid, err = s.async.DHCPv4Rebind()
+	} else {
+		xid, err = s.async.DHCPv4Renew()
+	}
+	if err != nil {
+		return err
+	}
+	return s.waitDHCPv4(ctx, xid, deadline, dst)
+}
+
+// waitDHCPv4 polls exchange xid until it ends, writing the lease to dst on success, or until ctx is done or the deadline passes.
+func (s StackBlocking) waitDHCPv4(ctx context.Context, xid uint32, deadline int64, dst *DHCPResults) error {
+	var backoffs uint
+	lastState := dhcpv4.StateInit
+	// Exchange is polled once more after the deadline: it may have ended during the last backoff.
+	for expired := false; ; expired = s.checkDeadline(deadline) != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		state, active := s.async.DHCPv4Peek(xid)
+		if !active {
+			return net.ErrClosed // Aborted or superseded by another request.
+		} else if state == dhcpv4.StateClosed {
+			return dhcpv4.ErrNAK
+		} else if state == dhcpv4.StateBound {
+			return s.async.DHCPv4Results(dst) // DHCP done succesfully.
+		} else if expired {
+			return errDeadlineExceed
+		} else if state != lastState {
+			// State change indicates something happened.
+			backoffs = 0
+			lastState = state
+		}
+		s.backoff(backoffs)
+		backoffs++
+	}
 }
 
 func (s StackBlocking) DoPing(hostAddr netip.Addr, timeout time.Duration) (roundtrip time.Duration, err error) {
@@ -147,7 +189,7 @@ func (s StackBlocking) DoResolveHardwareAddress6(addr netip.Addr, timeout time.D
 	if err != nil {
 		err = errDeadlineExceed // Loop only ends on the deadline; err is stale.
 	}
-	s.async.DiscardResolveHardwareAddress6(addr)
+	s.async.DiscardResolveHardwareAddress6(addr) // Locks the stack.
 	return hw, err
 }
 

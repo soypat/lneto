@@ -2,7 +2,9 @@ package xnet
 
 import (
 	"bytes"
+	"context"
 	"net/netip"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -51,6 +53,38 @@ func TestARPLocal(t *testing.T) {
 	} else if !bytes.Equal(hwaddr[:], hw2[:]) {
 		t.Errorf("expected hardware address %x, got %x", hw2, hwaddr)
 	}
+}
+
+// TestDoResolveHardwareAddress6Concurrent checks the blocking ARP resolution does not touch
+// stack state without its lock while another goroutine drives the stack. Fails under -race.
+func TestDoResolveHardwareAddress6Concurrent(t *testing.T) {
+	const mtu = 1500
+	s1, s2 := newICMPStacks(t, 42, mtu)
+	ctx, cancel := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		buf := make([]byte, mtu+ethernet.MaxOverheadSize)
+		for ctx.Err() == nil {
+			exchangeEthernetOnce(t, s1, s2, buf)
+			exchangeEthernetOnce(t, s2, s1, buf)
+			runtime.Gosched()
+		}
+	}()
+	blk := s1.StackBlocking(backoffYield)
+	addr2 := netip.AddrFrom4(s2.Addr4())
+	for range 8 {
+		hw, err := blk.DoResolveHardwareAddress6(addr2, time.Second)
+		if err != nil {
+			t.Error(err)
+			break
+		} else if hw != s2.HardwareAddr() {
+			t.Errorf("resolved %x, want %x", hw, s2.HardwareAddr())
+		}
+	}
+	cancel()
+	wg.Wait()
 }
 
 // DoResolveHardwareAddress6 drops its ARP query while the stack keeps

@@ -1,11 +1,13 @@
 package xnet
 
 import (
+	"context"
+	"encoding/binary"
 	"errors"
 	"net"
 	"net/netip"
 	"slices"
-	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -13,23 +15,31 @@ import (
 	"github.com/soypat/lneto/dhcp/dhcpv4"
 	"github.com/soypat/lneto/ethernet"
 	"github.com/soypat/lneto/ipv4"
+	"github.com/soypat/lneto/tcp"
 	"github.com/soypat/lneto/udp"
 )
 
 const dhcpTestMTU = 1500
+
+var (
+	dhcpServerAddr = [4]byte{192, 168, 1, 1}
+	dhcpServerMAC  = [6]byte{0xde, 0xad, 0, 0, 0, 1}
+	dhcpClientMAC  = [6]byte{0xbe, 0xef, 0, 0, 0, 2}
+	// dhcpClientID is sent by default: hardware type and address, see RFC 2132.
+	dhcpClientID = string([]byte{1, 0xbe, 0xef, 0, 0, 0, 2})
+)
 
 // newDHCPServerStack returns a stack hosting a dhcpv4.Server registered as a user UDP node.
 func newDHCPServerStack(t *testing.T, svcfg dhcpv4.ServerConfig) (*StackAsync, *dhcpv4.Server) {
 	t.Helper()
 	var stack StackAsync
 	err := stack.Reset(StackConfig{
-		Hostname:            "dhcpsv-1",
-		RandSeed:            1,
-		StaticAddress4:      svcfg.ServerAddr,
-		HardwareAddress:     [6]byte{0xde, 0xad, 0, 0, 0, 1},
-		MTU:                 dhcpTestMTU,
-		MaxActiveUDPPorts:   1,
-		AcceptIPv4Broadcast: true, // DISCOVER and REQUEST are broadcast.
+		Hostname:          "dhcpsv-1",
+		RandSeed:          1,
+		StaticAddress4:    svcfg.ServerAddr,
+		HardwareAddress:   dhcpServerMAC,
+		MTU:               dhcpTestMTU,
+		MaxActiveUDPPorts: 1,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -39,7 +49,7 @@ func newDHCPServerStack(t *testing.T, svcfg dhcpv4.ServerConfig) (*StackAsync, *
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = stack.RegisterUDP4(sv, [4]byte{}, dhcpv4.DefaultClientPort)
+	err = stack.RegisterUDPBroadcast4(sv, dhcpv4.DefaultClientPort) // DISCOVER and REQUEST are broadcast.
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -53,7 +63,7 @@ func newDHCPClientStack(t *testing.T) *StackAsync {
 	err := stack.Reset(StackConfig{
 		Hostname:        "dhcpcl-2",
 		RandSeed:        2,
-		HardwareAddress: [6]byte{0xbe, 0xef, 0, 0, 0, 2},
+		HardwareAddress: dhcpClientMAC,
 		MTU:             dhcpTestMTU,
 	})
 	if err != nil {
@@ -92,26 +102,221 @@ func shuttle(t *testing.T, a, b *StackAsync, rounds int, done func() bool) {
 	}
 }
 
+// dhcpLink connects a DHCP client stack to a server stack and records the DHCP messages the client sends.
+type dhcpLink struct {
+	t              *testing.T
+	client, server *StackAsync
+	sent           []dhcpMsg
+	// onReply may modify frames sent by the server before the client receives them.
+	onReply func(l *dhcpLink, frame []byte)
+	cancel  context.CancelFunc // For use by onReply.
+	buf     [dhcpTestMTU + ethernet.MaxOverheadSize]byte
+}
+
+func newDHCPLink(t *testing.T, svcfg dhcpv4.ServerConfig) *dhcpLink {
+	t.Helper()
+	server, _ := newDHCPServerStack(t, svcfg)
+	return &dhcpLink{t: t, client: newDHCPClientStack(t), server: server, cancel: func() {}}
+}
+
+// pump passes one frame each way. As a backoff strategy it drives blocking calls on the client.
+func (l *dhcpLink) pump(uint) time.Duration {
+	n, err := l.client.EgressEthernet(l.buf[:])
+	if err != nil {
+		l.t.Error("client egress:", err)
+	} else if n > 0 {
+		if msg, ok := parseDHCPMsg(l.buf[:n]); ok {
+			l.sent = append(l.sent, msg)
+		}
+		l.server.IngressEthernet(l.buf[:n])
+	}
+	m, err := l.server.EgressEthernet(l.buf[:])
+	if err != nil {
+		l.t.Error("server egress:", err)
+	} else if m > 0 {
+		if l.onReply != nil {
+			l.onReply(l, l.buf[:m])
+		}
+		l.client.IngressEthernet(l.buf[:m])
+	}
+	if n+m == 0 {
+		return time.Millisecond
+	}
+	return lneto.BackoffFlagNop
+}
+
+// run pumps until done returns true or no frames move.
+func (l *dhcpLink) run(done func() bool) {
+	for range 16 {
+		if done() || l.pump(0) != lneto.BackoffFlagNop {
+			return
+		}
+	}
+}
+
+// sentTypes returns the types of the DHCP messages sent by the client.
+func (l *dhcpLink) sentTypes() (types []dhcpv4.MessageType) {
+	for _, msg := range l.sent {
+		types = append(types, msg.typ)
+	}
+	return types
+}
+
+// dhcpMsg is a DHCP message as seen on the wire.
+type dhcpMsg struct {
+	ethDst   [6]byte
+	ipDst    [4]byte
+	typ      dhcpv4.MessageType
+	flags    dhcpv4.Flags
+	ciaddr   [4]byte
+	hostname string
+	clientID string
+}
+
+// discoverMsg returns a DISCOVER as sent by the client.
+func discoverMsg(hostname, clientID string, flags dhcpv4.Flags) dhcpMsg {
+	return dhcpMsg{ethDst: ethernet.BroadcastAddr(), ipDst: ipv4.BroadcastAddr(), typ: dhcpv4.MsgDiscover,
+		flags: flags, hostname: hostname, clientID: clientID}
+}
+
+// dhcpFrames returns the layers of an Ethernet frame carrying a DHCP message. ok is false for other frames.
+func dhcpFrames(frame []byte) (ifrm ipv4.Frame, ufrm udp.Frame, dfrm dhcpv4.Frame, ok bool) {
+	if len(frame) < 14 || binary.BigEndian.Uint16(frame[12:]) != uint16(ethernet.TypeIPv4) {
+		return ifrm, ufrm, dfrm, false
+	}
+	ifrm, err := ipv4.NewFrame(frame[14:])
+	if err != nil || ifrm.Protocol() != lneto.IPProtoUDP {
+		return ifrm, ufrm, dfrm, false
+	}
+	ufrm, err = udp.NewFrame(ifrm.Payload())
+	if err != nil {
+		return ifrm, ufrm, dfrm, false
+	} else if port := ufrm.DestinationPort(); port != dhcpv4.DefaultServerPort && port != dhcpv4.DefaultClientPort {
+		return ifrm, ufrm, dfrm, false
+	}
+	dfrm, err = dhcpv4.NewFrame(ufrm.Payload())
+	return ifrm, ufrm, dfrm, err == nil
+}
+
+// parseDHCPMsg parses the DHCP message in an Ethernet frame. ok is false for other frames.
+func parseDHCPMsg(frame []byte) (msg dhcpMsg, ok bool) {
+	ifrm, _, dfrm, ok := dhcpFrames(frame)
+	if !ok {
+		return msg, false
+	}
+	msg = dhcpMsg{ethDst: [6]byte(frame), ipDst: *ifrm.DestinationAddr(), flags: dfrm.Flags(), ciaddr: *dfrm.CIAddr()}
+	err := dfrm.ForEachOption(func(_ int, opt dhcpv4.OptNum, data []byte) error {
+		switch opt {
+		case dhcpv4.OptMessageType:
+			if len(data) == 1 {
+				msg.typ = dhcpv4.MessageType(data[0])
+			}
+		case dhcpv4.OptHostName:
+			msg.hostname = string(data)
+		case dhcpv4.OptClientIdentifier:
+			msg.clientID = string(data)
+		}
+		return nil
+	})
+	return msg, err == nil
+}
+
+// editReply returns an onReply that applies edit to each raw option of server replies of type typ
+// and sends them to the IPv4 and Ethernet broadcast addresses if broadcast.
+func editReply(typ dhcpv4.MessageType, broadcast bool, edit func(opt []byte)) func(*dhcpLink, []byte) {
+	return func(_ *dhcpLink, frame []byte) {
+		msg, _ := parseDHCPMsg(frame)
+		ifrm, ufrm, dfrm, ok := dhcpFrames(frame)
+		if !ok || msg.typ != typ {
+			return
+		}
+		buf := dfrm.RawData()
+		dfrm.ForEachOption(func(off int, _ dhcpv4.OptNum, data []byte) error {
+			edit(buf[off : off+2+len(data)])
+			return nil
+		})
+		ufrm.SetCRC(0) // Not checked.
+		if broadcast {
+			*(*[6]byte)(frame) = ethernet.BroadcastAddr()
+			*ifrm.DestinationAddr() = ipv4.BroadcastAddr()
+			ifrm.SetCRC(0)
+			ifrm.SetCRC(ifrm.CalculateHeaderCRC())
+		}
+	}
+}
+
+// setMsgType is an [editReply] edit that sets the message type to typ.
+func setMsgType(typ dhcpv4.MessageType) func(opt []byte) {
+	return func(opt []byte) {
+		if dhcpv4.OptNum(opt[0]) == dhcpv4.OptMessageType {
+			opt[2] = byte(typ)
+		}
+	}
+}
+
+// renameOpt is an [editReply] edit that changes option number from to to.
+func renameOpt(from, to dhcpv4.OptNum) func(opt []byte) {
+	return func(opt []byte) {
+		if dhcpv4.OptNum(opt[0]) == from {
+			opt[0] = byte(to)
+		}
+	}
+}
+
+// setSeconds is an [editReply] edit that sets the value of time option num to v.
+func setSeconds(num dhcpv4.OptNum, v uint32) func(opt []byte) {
+	return func(opt []byte) {
+		if dhcpv4.OptNum(opt[0]) == num {
+			binary.BigEndian.PutUint32(opt[2:], v)
+		}
+	}
+}
+
+// onReplyType returns an onReply that calls fn on server replies of type typ.
+func onReplyType(typ dhcpv4.MessageType, fn func(l *dhcpLink)) func(*dhcpLink, []byte) {
+	return func(l *dhcpLink, frame []byte) {
+		if msg, _ := parseDHCPMsg(frame); msg.typ == typ {
+			fn(l)
+		}
+	}
+}
+
 func TestStackAsyncDHCP(t *testing.T) {
 	var (
-		svAddr  = [4]byte{192, 168, 1, 1}
-		gwAddr  = [4]byte{192, 168, 1, 254}
-		dnsAddr = [4]byte{8, 8, 8, 8}
-		subnet  = ipv4.PrefixFrom(svAddr, 24)
-		svAddr2 = [4]byte{10, 1, 0, 1}
+		svAddr   = dhcpServerAddr
+		gwAddr   = [4]byte{192, 168, 1, 254}
+		dnsAddr  = [4]byte{8, 8, 8, 8}
+		subnet   = ipv4.PrefixFrom(svAddr, 24)
+		svAddr2  = [4]byte{10, 1, 0, 1}
+		discover = discoverMsg("dhcpcl-2", dhcpClientID, 0)
 	)
 	addr := netip.AddrFrom4
+	// lease is granted by svcfg.
+	svcfg := dhcpv4.ServerConfig{ServerAddr: svAddr, Gateway: gwAddr, Subnet: subnet}
+	lease := DHCPResults{
+		Router:        addr(gwAddr),
+		AssignedAddr4: [4]byte{192, 168, 1, 2},
+		ServerAddr:    addr(svAddr),
+		Gateway:       addr(gwAddr),
+		Subnet:        netip.MustParsePrefix("192.168.1.0/24"),
+		TLease:        3600, TRenewal: 1800, TRebind: 3150,
+	}
 	tests := []struct {
-		name    string
-		svcfg   dhcpv4.ServerConfig
-		request [4]byte
-		preMAC  [6]byte
-		wantErr string
-		want    DHCPResults
+		name       string
+		svcfg      dhcpv4.ServerConfig
+		cfg        DHCPv4Config
+		preMAC     [6]byte
+		clientAddr [4]byte // Client stack address before starting.
+		gwMAC      [6]byte // Client stack gateway hardware address before starting.
+		// onReply may modify the replies before they reach the client.
+		onReply      func(l *dhcpLink, frame []byte)
+		wantDiscover dhcpMsg
+		want         DHCPResults
 	}{
 		{
-			name:  "full-options",
-			svcfg: dhcpv4.ServerConfig{ServerAddr: svAddr, Gateway: gwAddr, DNS: dnsAddr, Subnet: subnet, LeaseSeconds: 7200},
+			name:         "full-options",
+			svcfg:        dhcpv4.ServerConfig{ServerAddr: svAddr, Gateway: gwAddr, DNS: dnsAddr, Subnet: subnet, LeaseSeconds: 7200},
+			wantDiscover: discover,
 			want: DHCPResults{
 				DNSServers:    []netip.Addr{addr(dnsAddr)},
 				Router:        addr(gwAddr),
@@ -123,8 +328,9 @@ func TestStackAsyncDHCP(t *testing.T) {
 			},
 		},
 		{
-			name:  "default-lease",
-			svcfg: dhcpv4.ServerConfig{ServerAddr: svAddr, Gateway: gwAddr, DNS: dnsAddr, Subnet: subnet},
+			name:         "default-lease",
+			svcfg:        dhcpv4.ServerConfig{ServerAddr: svAddr, Gateway: gwAddr, DNS: dnsAddr, Subnet: subnet},
+			wantDiscover: discover,
 			want: DHCPResults{
 				DNSServers:    []netip.Addr{addr(dnsAddr)},
 				Router:        addr(gwAddr),
@@ -136,21 +342,16 @@ func TestStackAsyncDHCP(t *testing.T) {
 			},
 		},
 		{
-			name:  "no-dns",
-			svcfg: dhcpv4.ServerConfig{ServerAddr: svAddr, Gateway: gwAddr, Subnet: subnet},
-			want: DHCPResults{
-				Router:        addr(gwAddr),
-				AssignedAddr4: [4]byte{192, 168, 1, 2},
-				ServerAddr:    addr(svAddr),
-				Gateway:       addr(gwAddr),
-				Subnet:        netip.MustParsePrefix("192.168.1.0/24"),
-				TLease:        3600, TRenewal: 1800, TRebind: 3150,
-			},
+			name:         "no-dns",
+			svcfg:        svcfg,
+			wantDiscover: discover,
+			want:         lease,
 		},
 		{
-			name:    "requested-addr",
-			svcfg:   dhcpv4.ServerConfig{ServerAddr: svAddr, Gateway: gwAddr, Subnet: subnet},
-			request: [4]byte{192, 168, 1, 50},
+			name:         "requested-addr",
+			svcfg:        svcfg,
+			cfg:          DHCPv4Config{RequestedAddr: [4]byte{192, 168, 1, 50}},
+			wantDiscover: discover,
 			want: DHCPResults{
 				Router:        addr(gwAddr),
 				AssignedAddr4: [4]byte{192, 168, 1, 50},
@@ -161,8 +362,9 @@ func TestStackAsyncDHCP(t *testing.T) {
 			},
 		},
 		{
-			name:  "subnet-16",
-			svcfg: dhcpv4.ServerConfig{ServerAddr: svAddr2, Gateway: svAddr2, Subnet: ipv4.PrefixFrom(svAddr2, 16)},
+			name:         "subnet-16",
+			svcfg:        dhcpv4.ServerConfig{ServerAddr: svAddr2, Gateway: svAddr2, Subnet: ipv4.PrefixFrom(svAddr2, 16)},
+			wantDiscover: discover,
 			want: DHCPResults{
 				Router:        addr(svAddr2),
 				AssignedAddr4: [4]byte{10, 1, 0, 2},
@@ -173,10 +375,58 @@ func TestStackAsyncDHCP(t *testing.T) {
 			},
 		},
 		{
-			name:   "mac-changed",
-			svcfg:  dhcpv4.ServerConfig{ServerAddr: svAddr, Gateway: gwAddr, Subnet: subnet},
-			preMAC: [6]byte{0x02, 0, 0, 0, 0xca, 0xfe},
+			name:         "mac-changed",
+			svcfg:        svcfg,
+			preMAC:       [6]byte{0x02, 0, 0, 0, 0xca, 0xfe},
+			wantDiscover: discoverMsg("dhcpcl-2", string([]byte{1, 0x02, 0, 0, 0, 0xca, 0xfe}), 0),
+			want:         lease,
+		},
+		{
+			name:         "no-router",
+			svcfg:        dhcpv4.ServerConfig{ServerAddr: svAddr, Subnet: subnet},
+			wantDiscover: discover,
 			want: DHCPResults{
+				AssignedAddr4: [4]byte{192, 168, 1, 2},
+				ServerAddr:    addr(svAddr),
+				Subnet:        netip.MustParsePrefix("192.168.1.0/24"),
+				TLease:        3600, TRenewal: 1800, TRebind: 3150,
+			},
+		},
+		{
+			name:         "addressed-client",
+			svcfg:        svcfg,
+			clientAddr:   [4]byte{10, 9, 9, 9},
+			wantDiscover: discoverMsg("dhcpcl-2", dhcpClientID, dhcpv4.FlagBroadcast),
+			want:         lease,
+		},
+		{
+			name:         "gateway-mac-set",
+			svcfg:        svcfg,
+			gwMAC:        [6]byte{0x02, 0, 0, 0, 0, 0xfe},
+			wantDiscover: discover,
+			want:         lease,
+		},
+		{
+			name:         "hostname",
+			svcfg:        svcfg,
+			cfg:          DHCPv4Config{Hostname: "other-host"},
+			wantDiscover: discoverMsg("other-host", dhcpClientID, 0),
+			want:         lease,
+		},
+		{
+			name:         "client-id",
+			svcfg:        svcfg,
+			cfg:          DHCPv4Config{ClientID: []byte("id-1")},
+			wantDiscover: discoverMsg("dhcpcl-2", "id-1", 0),
+			want:         lease,
+		},
+		{
+			name:         "ntp",
+			svcfg:        dhcpv4.ServerConfig{ServerAddr: svAddr, Gateway: gwAddr, DNS: dnsAddr, Subnet: subnet},
+			onReply:      editReply(dhcpv4.MsgAck, false, renameOpt(dhcpv4.OptDNSServers, dhcpv4.OptNTPServersAddresses)),
+			wantDiscover: discover,
+			want: DHCPResults{
+				NTPServers:    []netip.Addr{addr(dnsAddr)},
 				Router:        addr(gwAddr),
 				AssignedAddr4: [4]byte{192, 168, 1, 2},
 				ServerAddr:    addr(svAddr),
@@ -186,15 +436,25 @@ func TestStackAsyncDHCP(t *testing.T) {
 			},
 		},
 		{
-			name:    "no-router",
-			svcfg:   dhcpv4.ServerConfig{ServerAddr: svAddr, Subnet: subnet},
-			wantErr: "no DHCP router address",
+			name:         "renewal-past-lease",
+			svcfg:        svcfg,
+			onReply:      editReply(dhcpv4.MsgAck, false, setSeconds(dhcpv4.OptRenewTimeValue, 7200)),
+			wantDiscover: discover,
+			want:         lease,
+		},
+		{
+			name:         "rebind-omitted",
+			svcfg:        svcfg,
+			onReply:      editReply(dhcpv4.MsgAck, false, renameOpt(dhcpv4.OptRebindingTimeValue, dhcpv4.OptVendorClassIdentifier)),
+			wantDiscover: discover,
+			want:         lease,
 		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			server, _ := newDHCPServerStack(t, tc.svcfg)
-			client := newDHCPClientStack(t)
+			l := newDHCPLink(t, tc.svcfg)
+			l.onReply = tc.onReply
+			client := l.client
 			if tc.preMAC != ([6]byte{}) {
 				err := client.SetHardwareAddr(tc.preMAC)
 				if err != nil {
@@ -207,44 +467,55 @@ func TestStackAsyncDHCP(t *testing.T) {
 					t.Fatalf("GatewayHardwareAddr changed by SetHardwareAddr: %x", got)
 				}
 			}
-
-			_, err := client.ResultDHCP()
-			if err == nil || !strings.Contains(err.Error(), "not completed") {
-				t.Fatalf("ResultDHCP before start: want not completed error, got %v", err)
+			if tc.clientAddr != ([4]byte{}) {
+				err := client.SetAddr4(tc.clientAddr)
+				if err != nil {
+					t.Fatal(err)
+				}
 			}
-			err = client.StartDHCPv4Request(tc.request)
+			if tc.gwMAC != ([6]byte{}) {
+				client.SetGatewayHardwareAddr(tc.gwMAC)
+			}
+
+			var res DHCPResults
+			err := client.DHCPv4Results(&res)
+			if err == nil {
+				t.Fatal("DHCPv4Results before start: want error")
+			}
+			xid, err := client.DHCPv4Start(tc.cfg)
 			if err != nil {
 				t.Fatal(err)
 			}
-			shuttle(t, client, server, 1, nil) // DISCOVER and OFFER only.
-			_, err = client.ResultDHCP()
-			if err == nil || !strings.Contains(err.Error(), "not completed") {
-				t.Fatalf("ResultDHCP mid-DORA: want not completed error, got %v", err)
+			l.pump(0) // DISCOVER and OFFER only.
+			err = client.DHCPv4Results(&res)
+			if err == nil {
+				t.Fatal("DHCPv4Results mid-DORA: want error")
 			}
-			shuttle(t, client, server, 8, func() bool { return client.dhcp.State().HasIP() })
-			if !client.dhcp.State().HasIP() {
-				t.Fatalf("DHCP did not complete, client state %s", client.dhcp.State())
+			l.run(func() bool {
+				state, _ := client.DHCPv4Peek(xid)
+				return state == dhcpv4.StateBound
+			})
+			if state, ok := client.DHCPv4Peek(xid); state != dhcpv4.StateBound || !ok {
+				t.Fatalf("DHCP did not complete, client state %s ok=%v", state, ok)
+			}
+			if len(l.sent) == 0 || l.sent[0] != tc.wantDiscover {
+				t.Errorf("sent %+v\nwant DISCOVER %+v", l.sent, tc.wantDiscover)
 			}
 
-			res, err := client.ResultDHCP()
-			if tc.wantErr != "" {
-				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
-					t.Fatalf("want error containing %q, got %v", tc.wantErr, err)
-				}
-				return
-			} else if err != nil {
+			err = client.DHCPv4Results(&res)
+			if err != nil {
 				t.Fatal(err)
 			}
-			checkDHCPResults(t, res, &tc.want)
+			checkDHCPResults(t, &res, &tc.want)
 
 			// Second call reuses DNSServers capacity and must not duplicate entries.
-			res, err = client.ResultDHCP()
+			err = client.DHCPv4Results(&res)
 			if err != nil {
 				t.Fatal(err)
 			}
-			checkDHCPResults(t, res, &tc.want)
+			checkDHCPResults(t, &res, &tc.want)
 
-			err = client.AssimilateDHCPResults(res)
+			err = client.AssimilateDHCPResults(&res)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -256,63 +527,289 @@ func TestStackAsyncDHCP(t *testing.T) {
 }
 
 func TestStackBlockingDHCP(t *testing.T) {
-	const ipOff, dhcpOff = 14, 14 + 20 + 8
-	svAddr := [4]byte{192, 168, 1, 1}
-	svcfg := dhcpv4.ServerConfig{ServerAddr: svAddr, Gateway: svAddr, Subnet: ipv4.PrefixFrom(svAddr, 24)}
-	isAck := func(opt dhcpv4.OptNum, data []byte) bool {
-		return opt == dhcpv4.OptMessageType && dhcpv4.MessageType(data[0]) == dhcpv4.MsgAck
+	const discover, request = dhcpv4.MsgDiscover, dhcpv4.MsgRequest
+	svcfg := dhcpv4.ServerConfig{ServerAddr: dhcpServerAddr, Gateway: dhcpServerAddr, Subnet: ipv4.PrefixFrom(dhcpServerAddr, 24)}
+	nakAck := editReply(dhcpv4.MsgAck, false, setMsgType(dhcpv4.MsgNack))
+	dropAck := editReply(dhcpv4.MsgAck, false, setMsgType(dhcpv4.MsgOffer))
+	nakFirstAck := func() func(*dhcpLink, []byte) {
+		done := false
+		return func(l *dhcpLink, frame []byte) {
+			if msg, _ := parseDHCPMsg(frame); msg.typ == dhcpv4.MsgAck && !done {
+				nakAck(l, frame)
+				done = true
+			}
+		}
+	}
+	supersede := func(l *dhcpLink) {
+		if _, err := l.client.DHCPv4Start(DHCPv4Config{}); err != nil {
+			t.Error(err)
+		}
 	}
 	tests := []struct {
-		name string
-		// onAck may modify the ACK before it reaches the client.
-		onAck   func(client *StackAsync, ack []byte, msgType *byte)
+		name      string
+		retries   int  // Use StackRetrying if not zero.
+		cancelled bool // Context cancelled before call.
+		overslept bool // First backoff exchanges all messages and ends past the deadline.
+		// onReply may modify the replies before they reach the client.
+		onReply func(l *dhcpLink, frame []byte)
 		wantErr error
+		// wantSent holds the messages the client sends until it has nothing left to send.
+		wantSent []dhcpv4.MessageType
 	}{
-		{name: "ack", onAck: func(*StackAsync, []byte, *byte) {}},
-		{name: "nak", wantErr: dhcpv4.ErrNAK, onAck: func(_ *StackAsync, ack []byte, msgType *byte) {
-			*msgType = byte(dhcpv4.MsgNack)
-			ufrm, _ := udp.NewFrame(ack[ipOff+20:])
-			ufrm.SetCRC(0) // Not checked.
-		}},
-		{name: "superseded", wantErr: net.ErrClosed, onAck: func(client *StackAsync, _ []byte, _ *byte) {
-			if err := client.StartDHCPv4Request([4]byte{}); err != nil {
-				t.Error(err)
-			}
-		}},
+		{name: "ack", wantSent: []dhcpv4.MessageType{discover, request}},
+		{name: "nak", wantErr: dhcpv4.ErrNAK, onReply: nakAck, wantSent: []dhcpv4.MessageType{discover, request}},
+		{name: "superseded", wantErr: net.ErrClosed, onReply: onReplyType(dhcpv4.MsgAck, supersede),
+			wantSent: []dhcpv4.MessageType{discover, request, discover, request}},
+		{name: "cancelled", wantErr: context.Canceled, cancelled: true},
+		{name: "cancelled-mid-exchange", wantErr: context.Canceled,
+			onReply:  onReplyType(dhcpv4.MsgOffer, func(l *dhcpLink) { l.cancel() }),
+			wantSent: []dhcpv4.MessageType{discover}},
+		{name: "ack-during-last-backoff", overslept: true, wantSent: []dhcpv4.MessageType{discover, request}},
+		{name: "nak-during-last-backoff", overslept: true, wantErr: dhcpv4.ErrNAK, onReply: nakAck,
+			wantSent: []dhcpv4.MessageType{discover, request}},
+		{name: "no-ack", overslept: true, wantErr: errDeadlineExceed, onReply: dropAck,
+			wantSent: []dhcpv4.MessageType{discover, request}},
+
+		{name: "retry-after-nak", retries: 2, onReply: nakFirstAck(),
+			wantSent: []dhcpv4.MessageType{discover, request, discover, request}},
+		{name: "retry-cancelled", retries: 2, wantErr: context.Canceled, cancelled: true},
+		{name: "retry-superseded", retries: 2, wantErr: net.ErrClosed, onReply: onReplyType(dhcpv4.MsgAck, supersede),
+			wantSent: []dhcpv4.MessageType{discover, request, discover, request}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			server, _ := newDHCPServerStack(t, svcfg)
-			client := newDHCPClientStack(t)
-			var buf [dhcpTestMTU + ethernet.MaxOverheadSize]byte
-			pump := func(uint) time.Duration {
-				n, _ := client.EgressEthernet(buf[:])
-				if n > 0 {
-					server.IngressEthernet(buf[:n])
-				}
-				n, _ = server.EgressEthernet(buf[:])
-				if n == 0 {
-					return time.Millisecond
-				}
-				frm, err := dhcpv4.NewFrame(buf[dhcpOff:n])
-				if err != nil {
-					t.Error(err)
-				}
-				frm.ForEachOption(func(_ int, opt dhcpv4.OptNum, data []byte) error {
-					if isAck(opt, data) {
-						tc.onAck(client, buf[:n], &data[0])
-					}
-					return nil
-				})
-				client.IngressEthernet(buf[:n])
-				return lneto.BackoffFlagNop
+			l := newDHCPLink(t, svcfg)
+			l.onReply = tc.onReply
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			l.cancel = cancel
+			if tc.cancelled {
+				cancel()
 			}
-			res, err := client.StackBlocking(pump).DoDHCPv4([4]byte{}, 200*time.Millisecond)
+			timeout, backoff := 200*time.Millisecond, l.pump
+			if tc.overslept {
+				timeout = time.Millisecond
+				backoff = func(uint) time.Duration {
+					l.run(func() bool { return false })
+					time.Sleep(2 * timeout)
+					return lneto.BackoffFlagNop
+				}
+			}
+			var res DHCPResults
+			var err error
+			if tc.retries > 0 {
+				err = l.client.StackRetrying(backoff).DoDHCPv4(ctx, &res, DHCPv4Config{}, timeout, tc.retries)
+			} else {
+				err = l.client.StackBlocking(backoff).DoDHCPv4(ctx, &res, DHCPv4Config{}, timeout)
+			}
 			if !errors.Is(err, tc.wantErr) {
 				t.Fatalf("got err %v, want %v", err, tc.wantErr)
 			}
 			if err == nil && res.AssignedAddr4 != [4]byte{192, 168, 1, 2} {
 				t.Errorf("got address %v", res.AssignedAddr4)
+			}
+			l.onReply = nil
+			l.run(func() bool { return false }) // Exchanges left behind run to completion.
+			if got := l.sentTypes(); !slices.Equal(got, tc.wantSent) {
+				t.Errorf("client sent %v, want %v", got, tc.wantSent)
+			}
+		})
+	}
+}
+
+func TestStackBlockingDHCPExtend(t *testing.T) {
+	leased := [4]byte{192, 168, 1, 2}
+	routerMAC := [6]byte{0x02, 0, 0, 0, 0, 0xfe} // Differs from server's, so renewals sent to it are lost.
+	svcfg := dhcpv4.ServerConfig{ServerAddr: dhcpServerAddr, Gateway: [4]byte{192, 168, 1, 254}, Subnet: ipv4.PrefixFrom(dhcpServerAddr, 24)}
+	renewal := dhcpMsg{ethDst: dhcpServerMAC, ipDst: dhcpServerAddr, typ: dhcpv4.MsgRequest,
+		ciaddr: leased, hostname: "dhcpcl-2", clientID: dhcpClientID}
+	rebind := dhcpMsg{ethDst: ethernet.BroadcastAddr(), ipDst: ipv4.BroadcastAddr(), typ: dhcpv4.MsgRequest,
+		ciaddr: leased, hostname: "dhcpcl-2", clientID: dhcpClientID}
+	broadcastNAK := editReply(dhcpv4.MsgAck, true, setMsgType(dhcpv4.MsgNack))
+	dropAck := editReply(dhcpv4.MsgAck, false, setMsgType(dhcpv4.MsgOffer))
+	cancelAndDropAck := func(l *dhcpLink, frame []byte) {
+		if msg, _ := parseDHCPMsg(frame); msg.typ == dhcpv4.MsgAck {
+			l.cancel()
+		}
+		dropAck(l, frame)
+	}
+	tests := []struct {
+		name   string
+		rebind bool
+		// onReply may modify the replies before they reach the client.
+		onReply     func(l *dhcpLink, frame []byte)
+		wantErr     error
+		wantRequest dhcpMsg
+		wantLease   bool // Lease kept or extended.
+	}{
+		{name: "renew", wantRequest: renewal, wantLease: true},
+		{name: "renew-broadcast-nak", onReply: broadcastNAK, wantErr: dhcpv4.ErrNAK, wantRequest: renewal},
+		{name: "renew-cancelled", onReply: cancelAndDropAck, wantErr: context.Canceled, wantRequest: renewal, wantLease: true},
+		{name: "rebind", rebind: true, wantRequest: rebind, wantLease: true},
+		{name: "rebind-broadcast-nak", rebind: true, onReply: broadcastNAK, wantErr: dhcpv4.ErrNAK, wantRequest: rebind},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			l := newDHCPLink(t, svcfg)
+			blk := l.client.StackBlocking(l.pump)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			l.cancel = cancel
+			extend := blk.DoDHCPv4Renew
+			if tc.rebind {
+				extend = blk.DoDHCPv4Rebind
+			}
+			var res DHCPResults
+			err := extend(ctx, &res, time.Second)
+			if !errors.Is(err, lneto.ErrBadState) {
+				t.Fatalf("extend without lease: got %v, want %v", err, lneto.ErrBadState)
+			}
+			err = blk.DoDHCPv4(ctx, &res, DHCPv4Config{}, time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = l.client.AssimilateDHCPResults(&res)
+			if err != nil {
+				t.Fatal(err)
+			}
+			l.client.SetGatewayHardwareAddr(routerMAC)
+			l.sent = l.sent[:0]
+			l.onReply = tc.onReply
+
+			res = DHCPResults{}
+			err = extend(ctx, &res, time.Second)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("got err %v, want %v", err, tc.wantErr)
+			}
+			if len(l.sent) != 1 || l.sent[0] != tc.wantRequest {
+				t.Errorf("sent %+v\nwant REQUEST %+v", l.sent, tc.wantRequest)
+			}
+			err = l.client.DHCPv4Results(&res)
+			if (err == nil) != tc.wantLease {
+				t.Fatalf("got lease err %v, want lease=%v", err, tc.wantLease)
+			} else if tc.wantLease && (res.AssignedAddr4 != leased || res.TLease != 3600) {
+				t.Errorf("got lease of %v for %ds, want %v for 3600s", res.AssignedAddr4, res.TLease, leased)
+			}
+		})
+	}
+}
+
+// udpCounter counts UDP payloads received and never sends.
+type udpCounter struct {
+	connID   atomic.Uint32
+	port     uint16
+	received int
+}
+
+func (u *udpCounter) ConnectionID() *atomic.Uint32              { return &u.connID }
+func (u *udpCounter) Protocol() uint64                          { return uint64(lneto.IPProtoUDP) }
+func (u *udpCounter) LocalPort() uint16                         { return u.port }
+func (u *udpCounter) Encapsulate([]byte, int, int) (int, error) { return 0, nil }
+func (u *udpCounter) Demux([]byte, int) error {
+	u.received++
+	return nil
+}
+
+// ip4TestPacket returns a valid IPv4 packet from 192.0.2.200 to dst: a UDP datagram,
+// a TCP SYN or an ICMP echo request depending on proto.
+func ip4TestPacket(dst [4]byte, proto lneto.IPProto, dstPort uint16) []byte {
+	const ipHeader, transport = 20, 24
+	pkt := make([]byte, ipHeader+transport)
+	ifrm, _ := ipv4.NewFrame(pkt)
+	ifrm.SetVersionAndIHL(4, ipHeader/4)
+	ifrm.SetTotalLength(uint16(len(pkt)))
+	ifrm.SetTTL(64)
+	ifrm.SetProtocol(proto)
+	*ifrm.SourceAddr() = [4]byte{192, 0, 2, 200}
+	*ifrm.DestinationAddr() = dst
+	ifrm.SetCRC(ifrm.CalculateHeaderCRC())
+	payload := pkt[ipHeader:]
+	var crc lneto.CRC791
+	switch proto {
+	case lneto.IPProtoUDP:
+		ufrm, _ := udp.NewFrame(payload)
+		ufrm.SetSourcePort(1000)
+		ufrm.SetDestinationPort(dstPort)
+		ufrm.SetLength(transport) // Zero checksum means none.
+	case lneto.IPProtoTCP:
+		tfrm, _ := tcp.NewFrame(payload)
+		tfrm.SetSourcePort(1000)
+		tfrm.SetDestinationPort(dstPort)
+		tfrm.SetOffsetAndFlags(5, tcp.FlagSYN)
+		ifrm.CRCWriteTCPPseudo(&crc)
+		tfrm.SetCRC(crc.PayloadSum16(payload))
+	case lneto.IPProtoICMP:
+		payload[0] = 8 // Echo request.
+		binary.BigEndian.PutUint16(payload[4:], 1)
+		binary.BigEndian.PutUint16(payload[2:], crc.PayloadSum16(payload))
+	}
+	return pkt
+}
+
+func TestStackAsyncRegisterUDPBroadcast4(t *testing.T) {
+	const (
+		bcastPort = 67 // Registered with RegisterUDPBroadcast4.
+		plainPort = 68 // Registered with RegisterUDP4.
+		udpProto  = lneto.IPProtoUDP
+	)
+	ours, broadcast := [4]byte{192, 0, 2, 1}, ipv4.BroadcastAddr()
+	tests := []struct {
+		name      string
+		dst       [4]byte
+		proto     lneto.IPProto
+		port      uint16
+		endBcast  bool // End broadcast node registration before receiving.
+		want      bool // Packet reaches a node. Dropped otherwise.
+		wantReply bool
+	}{
+		{name: "broadcast", dst: broadcast, proto: udpProto, port: bcastPort, want: true},
+		{name: "unicast", dst: ours, proto: udpProto, port: bcastPort, want: true},
+		{name: "registration ended", dst: broadcast, proto: udpProto, port: bcastPort, endBcast: true},
+		{name: "no permission", dst: broadcast, proto: udpProto, port: plainPort},
+		{name: "no permission unicast", dst: ours, proto: udpProto, port: plainPort, want: true},
+		{name: "tcp syn", dst: broadcast, proto: lneto.IPProtoTCP, port: bcastPort},
+		{name: "tcp syn unicast", dst: ours, proto: lneto.IPProtoTCP, port: bcastPort, wantReply: true},
+		{name: "ping", dst: broadcast, proto: lneto.IPProtoICMP},
+		{name: "ping unicast", dst: ours, proto: lneto.IPProtoICMP, wantReply: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var stack StackAsync
+			err := stack.Reset(StackConfig{
+				Hostname:          "bcast-1",
+				RandSeed:          1,
+				StaticAddress4:    ours,
+				HardwareAddress:   [6]byte{0xbe, 0xef, 0, 0, 0, 1},
+				MTU:               dhcpTestMTU,
+				MaxActiveUDPPorts: 2,
+				MaxActiveTCPPorts: 1,
+				ICMPQueueLimit:    2,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			bcast, plain := udpCounter{port: bcastPort}, udpCounter{port: plainPort}
+			err = errors.Join(
+				stack.EnableICMP(true),
+				stack.RegisterUDPBroadcast4(&bcast, 0),
+				stack.RegisterUDP4(&plain, [4]byte{}, 0),
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.endBcast {
+				bcast.connID.Add(1)
+			}
+			err = stack.IngressIP(ip4TestPacket(tc.dst, tc.proto, tc.port))
+			if err != nil && err != lneto.ErrPacketDrop {
+				t.Fatal(err)
+			}
+			if received := bcast.received + plain.received; received > 1 || (received == 1) != tc.want {
+				t.Errorf("packet received %d times, want received=%v", received, tc.want)
+			}
+			var buf [dhcpTestMTU]byte
+			if n, err := stack.EgressIP(buf[:]); err != nil || (n > 0) != tc.wantReply {
+				t.Errorf("got reply of length %d err=%v, want reply=%v", n, err, tc.wantReply)
 			}
 		})
 	}
@@ -322,6 +819,9 @@ func checkDHCPResults(t *testing.T, got, want *DHCPResults) {
 	t.Helper()
 	if !slices.Equal(got.DNSServers, want.DNSServers) {
 		t.Errorf("DNSServers=%v, want %v", got.DNSServers, want.DNSServers)
+	}
+	if !slices.Equal(got.NTPServers, want.NTPServers) {
+		t.Errorf("NTPServers=%v, want %v", got.NTPServers, want.NTPServers)
 	}
 	if got.Router != want.Router {
 		t.Errorf("Router=%v, want %v", got.Router, want.Router)

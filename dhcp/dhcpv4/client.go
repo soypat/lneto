@@ -363,7 +363,9 @@ func (c *Client) getMessageType(frm Frame) MessageType {
 func (c *Client) setLease(frm Frame) {
 	c.offer.set4(*frm.YIAddr())
 	c.lease = leaseParams{}
-	c.lease.gateway.set4(*frm.GIAddr())
+	if giaddr := *frm.GIAddr(); giaddr != [4]byte{} {
+		c.lease.gateway.set4(giaddr) // Zero without relay agent.
+	}
 	frm.ForEachOption(c.lease.parse)
 }
 
@@ -419,37 +421,40 @@ func (d *Client) ServerAddr() ([4]byte, bool) { return d.svip.unpack() }
 // RouterAddr returns the preferred router of the subnet. Returns false if omitted by server.
 func (d *Client) RouterAddr() ([4]byte, bool) { return d.lease.router.unpack() }
 
-// GatewayAddr returns the [Frame.GIAddr] field sent with the lease. May be zero. See [Client.RouterAddr] for the default route.
+// GatewayAddr returns the [Frame.GIAddr] field sent with the lease. Returns false if zero. See [Client.RouterAddr] for the default route.
 func (d *Client) GatewayAddr() ([4]byte, bool) { return d.lease.gateway.unpack() }
 
 // Subnet returns the subnet mask. Returns false if omitted by server.
 func (d *Client) Subnet() ([4]byte, bool) { return d.lease.subnet.unpack() }
 
-// RebindingSeconds returns time from request to start rebinding. Is 7/8 of the lease if omitted by server.
-func (d *Client) RebindingSeconds() uint32 {
-	if d.lease.tRebind == 0 {
-		return d.lease.tIPLease - d.lease.tIPLease/8
-	}
-	return d.lease.tRebind
-}
+// RebindingSeconds returns time from request to start rebinding as sent by server, zero if omitted. See [LeaseTimes].
+func (d *Client) RebindingSeconds() uint32 { return d.lease.tRebind }
 
-// RenewalSeconds returns time from request to start renewing. Is half the lease if omitted by server.
-func (d *Client) RenewalSeconds() uint32 {
-	if d.lease.tRenew == 0 {
-		return d.lease.tIPLease / 2
-	}
-	return d.lease.tRenew
-}
+// RenewalSeconds returns time from request to start renewing as sent by server, zero if omitted. See [LeaseTimes].
+func (d *Client) RenewalSeconds() uint32 { return d.lease.tRenew }
 
 // IPLeaseSeconds returns time from request to lease expiry. The maximum uint32 value means it never expires.
 func (d *Client) IPLeaseSeconds() uint32 { return d.lease.tIPLease }
 
-// AppendDNSServers appends up to 3 DNS servers to dst, the most that are kept from a lease.
+// LeaseTimes returns usable renewal (T1) and rebinding (T2) times of a lease from the values sent by a server,
+// all in seconds, such that renew <= rebind <= lease. Zero and out of order values are replaced with
+// the defaults of RFC 2131 section 4.4.5: lease/2 and lease*7/8.
+func LeaseTimes(t1, t2, lease uint32) (renew, rebind uint32) {
+	if t2 == 0 || t2 > lease {
+		t2 = lease - lease/8 // lease*7 may overflow.
+	}
+	if t1 == 0 || t1 > t2 {
+		t1 = min(lease/2, t2)
+	}
+	return t1, t2
+}
+
+// AppendDNSServers appends lease DNS servers to dst.
 func (d *Client) AppendDNSServers(dst []netip.Addr) []netip.Addr {
 	return appendAddrs(dst, d.lease.dns[:d.lease.ndns])
 }
 
-// AppendNTPServers appends up to 2 NTP servers to dst, the most that are kept from a lease.
+// AppendNTPServers appends lease NTP servers to dst.
 func (d *Client) AppendNTPServers(dst []netip.Addr) []netip.Addr {
 	return appendAddrs(dst, d.lease.ntps[:d.lease.nntp])
 }

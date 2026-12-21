@@ -133,7 +133,7 @@ func (netstack *Netstack) EnableICMP(enabled bool) error {
 func (netstack *Netstack) EnableDHCP(ctx context.Context, enabled bool, requestAddr netip.Addr) (assigned netip.Addr, routerGW netip.Addr, subnetBits int, err error) {
 	var addr [4]byte
 	if !enabled {
-		netstack.stack.dhcp.Abort()
+		netstack.stack.DHCPv4Abort()
 		return netip.Addr{}, netip.Addr{}, 0, nil
 	} else if requestAddr.Is4() {
 		addr = requestAddr.As4()
@@ -145,12 +145,13 @@ func (netstack *Netstack) EnableDHCP(ctx context.Context, enabled bool, requestA
 	if ok {
 		timeout = time.Until(deadline)
 	}
-	results, err := netstack.gstack.blk.DoDHCPv4(addr, timeout)
+	var results DHCPResults
+	err = netstack.gstack.blk.DoDHCPv4(ctx, &results, DHCPv4Config{RequestedAddr: addr}, timeout)
 	if err != nil {
 		return netip.Addr{}, netip.Addr{}, 0, err
 	}
 	// Write IP, subnet and DNS into the stack.
-	if err = netstack.stack.AssimilateDHCPResults(results); err != nil {
+	if err = netstack.stack.AssimilateDHCPResults(&results); err != nil {
 		return netip.AddrFrom4(results.AssignedAddr4), results.Router, results.Subnet.Bits(), err
 	}
 	// Resolve gateway hardware address so egress packets are unicasted to the

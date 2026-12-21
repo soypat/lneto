@@ -3,6 +3,7 @@ package xnet
 import (
 	"context"
 	"errors"
+	"net"
 	"net/netip"
 	"time"
 
@@ -30,29 +31,25 @@ type StackRetrying struct {
 	block StackBlocking
 }
 
-func (s StackRetrying) DoDHCPv4(reqAddr [4]byte, timeout time.Duration, retries int) (results *DHCPResults, err error) {
+// DoDHCPv4 is [StackBlocking.DoDHCPv4] retried with a new exchange on failure, a NAK's included.
+// Returns early if ctx is done or the exchange is aborted or superseded.
+func (s StackRetrying) DoDHCPv4(ctx context.Context, dst *DHCPResults, cfg DHCPv4Config, timeout time.Duration, retries int) (err error) {
 	expectEnd := time.Now().Add(timeout * time.Duration(retries))
-	for i := range retries {
-		if i > 0 {
-			println("Retrying DHCP")
-		}
-		results, err = s.block.DoDHCPv4(reqAddr, timeout)
-		if err == nil {
-			return results, nil
+	for range retries {
+		err = s.block.DoDHCPv4(ctx, dst, cfg, timeout)
+		if err == nil || err == net.ErrClosed || ctx.Err() != nil {
+			return err // Success or retrying would replace the caller's exchange.
 		}
 	}
 	if time.Now().Before(expectEnd) {
-		return nil, err
+		return err
 	}
-	return nil, errRetriesExceeded
+	return errRetriesExceeded
 }
 
 func (s StackRetrying) DoNTP(ntpHost netip.Addr, timeout time.Duration, retries int) (offset time.Duration, err error) {
 	expectEnd := time.Now().Add(timeout * time.Duration(retries))
-	for i := range retries {
-		if i > 0 {
-			println("Retrying NTP")
-		}
+	for range retries {
 		offset, err = s.block.DoNTP(ntpHost, timeout)
 		if err == nil {
 			return offset, nil

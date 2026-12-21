@@ -230,13 +230,14 @@ func (sv *Server) Demux(carrierData []byte, frameOffset int) error {
 		}
 
 	case MsgRelease:
-		if clientExists {
-			if client.state == StateInit || client.state == StateRequesting {
-				sv.pending--
-			}
-			delete(sv.hosts, clientIDRaw)
-			return nil
+		if !clientExists {
+			return errUnknownClient
 		}
+		if client.state == StateInit || client.state == StateRequesting {
+			sv.pending--
+		}
+		delete(sv.hosts, clientIDRaw)
+		return nil
 
 	default:
 		return errUnhandledMsg
@@ -306,11 +307,12 @@ func (sv *Server) Encapsulate(carrierData []byte, offsetToIP, offsetToFrame int)
 		nopt += n
 	}
 	if sv.leaseSeconds > 0 {
+		renew, rebind := LeaseTimes(0, 0, sv.leaseSeconds)
 		n, _ = EncodeOption32(optBuf[nopt:], OptIPAddressLeaseTime, sv.leaseSeconds)
 		nopt += n
-		n, _ = EncodeOption32(optBuf[nopt:], OptRenewTimeValue, sv.leaseSeconds/2)
+		n, _ = EncodeOption32(optBuf[nopt:], OptRenewTimeValue, renew)
 		nopt += n
-		n, _ = EncodeOption32(optBuf[nopt:], OptRebindingTimeValue, sv.leaseSeconds*7/8)
+		n, _ = EncodeOption32(optBuf[nopt:], OptRebindingTimeValue, rebind)
 		nopt += n
 	}
 	optBuf[nopt] = byte(OptEnd)

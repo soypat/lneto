@@ -20,6 +20,7 @@ var (
 	testServer1   = [4]byte{192, 0, 2, 1}
 	testServer2   = [4]byte{192, 0, 2, 2}
 	testLeaseAddr = [4]byte{192, 0, 2, 50}
+	testRelay     = [4]byte{198, 51, 100, 1}
 	testStackAddr = [4]byte{10, 0, 0, 9} // Set as IP source by the stack before calling Client.
 	testMAC       = [6]byte{0xde, 0xad, 0xbe, 0xef, 0xca, 0xfe}
 	testBroadcast = [4]byte{255, 255, 255, 255}
@@ -49,6 +50,7 @@ type serverMsg struct {
 	xid      uint32
 	chaddr   [6]byte
 	yiaddr   [4]byte
+	giaddr   [4]byte // Relay agent.
 	serverID []byte
 	options  []byte // Appended raw.
 }
@@ -144,6 +146,7 @@ func (ct *clientTester) receive(msg serverMsg) error {
 		*frm.CHAddrAs6() = msg.chaddr
 	}
 	*frm.YIAddr() = msg.yiaddr
+	*frm.GIAddr() = msg.giaddr
 	frm.SetMagicCookie(MagicCookie)
 	opts := frm.OptionsPayload()
 	n := writeOption(opts, OptMessageType, byte(msg.msgType))
@@ -370,6 +373,7 @@ func TestClient_Send(t *testing.T) {
 func TestClient_Lease(t *testing.T) {
 	type lease struct {
 		router             [4]byte
+		gateway            netip.Addr // Relay agent. Invalid if none.
 		dns, ntp           []netip.Addr
 		renew, rebind, end uint32
 	}
@@ -398,21 +402,25 @@ func TestClient_Lease(t *testing.T) {
 	wantFull := lease{router: testServer1, dns: dns1Addrs, renew: 300, rebind: 600, end: 1000}
 	tests := []struct {
 		name              string
-		offer, ack, renew []byte // Options. Nil renew skips renewal.
+		offer, ack, renew []byte  // Options. Nil renew skips renewal.
+		giaddr            [4]byte // Of ack.
 		want              lease
 	}{
 		{name: "full", offer: full, ack: full, want: wantFull},
 		{name: "ack overrides offer", offer: slices.Concat(option(OptRouter, testServer2[:]...), option(OptDNSServers, dns10...)), ack: full, want: wantFull},
 		{name: "offer only is not leased", offer: full, ack: nil},
-		{name: "default times", ack: seconds(OptIPAddressLeaseTime, 3600), want: lease{renew: 1800, rebind: 3150, end: 3600}},
-		{name: "infinite lease", ack: seconds(OptIPAddressLeaseTime, 0xffff_ffff), want: lease{renew: 0x7fff_ffff, rebind: 0xe000_0000, end: 0xffff_ffff}},
+		{name: "renew and rebind omitted", ack: seconds(OptIPAddressLeaseTime, 3600), want: lease{end: 3600}},
+		{name: "times are as sent", ack: slices.Concat(seconds(OptIPAddressLeaseTime, 3600), seconds(OptRenewTimeValue, 9000), seconds(OptRebindingTimeValue, 7200)),
+			want: lease{renew: 9000, rebind: 7200, end: 3600}},
+		{name: "infinite lease", ack: seconds(OptIPAddressLeaseTime, 0xffff_ffff), want: lease{end: 0xffff_ffff}},
 		{name: "many servers", ack: slices.Concat(option(OptDNSServers, dns10...), option(OptNTPServersAddresses, ntp10...)),
 			want: lease{dns: dns10Addrs[:maxDNSServers], ntp: ntp10Addrs[:maxNTPServers]}},
 		{name: "many routers", ack: option(OptRouter, append(testServer1[:], testServer2[:]...)...), want: lease{router: testServer1}},
 		{name: "bad address lengths", ack: slices.Concat(option(OptRouter, 1, 2, 3), option(OptDNSServers, 1, 2, 3, 4, 5), option(OptNTPServersAddresses, 1))},
+		{name: "relay agent", giaddr: testRelay, want: lease{gateway: netip.AddrFrom4(testRelay)}},
 		{name: "renewal replaces lease", ack: slices.Concat(full, option(OptNTPServersAddresses, ntp10...)),
 			renew: slices.Concat(option(OptDNSServers, dns10...), seconds(OptIPAddressLeaseTime, 800)),
-			want:  lease{dns: dns10Addrs[:maxDNSServers], renew: 400, rebind: 700, end: 800}},
+			want:  lease{dns: dns10Addrs[:maxDNSServers], end: 800}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -420,7 +428,9 @@ func TestClient_Lease(t *testing.T) {
 			toSelecting(&ct)
 			ct.mustReceive(offerFrom(testServer1, tc.offer...))
 			ct.send()
-			ct.mustReceive(ackFrom(testServer1, tc.ack...))
+			ack := ackFrom(testServer1, tc.ack...)
+			ack.giaddr = tc.giaddr
+			ct.mustReceive(ack)
 			if tc.renew != nil {
 				ct.renew()
 				ct.send()
@@ -429,11 +439,45 @@ func TestClient_Lease(t *testing.T) {
 			got := lease{dns: ct.cl.AppendDNSServers(nil), ntp: ct.cl.AppendNTPServers(nil),
 				renew: ct.cl.RenewalSeconds(), rebind: ct.cl.RebindingSeconds(), end: ct.cl.IPLeaseSeconds()}
 			got.router, _ = ct.cl.RouterAddr()
-			if got.router != tc.want.router || !slices.Equal(got.dns, tc.want.dns) || !slices.Equal(got.ntp, tc.want.ntp) {
+			if gateway, ok := ct.cl.GatewayAddr(); ok {
+				got.gateway = netip.AddrFrom4(gateway)
+			}
+			if got.router != tc.want.router || got.gateway != tc.want.gateway || !slices.Equal(got.dns, tc.want.dns) || !slices.Equal(got.ntp, tc.want.ntp) {
 				t.Errorf("addresses:\n got %+v\nwant %+v", got, tc.want)
 			}
 			if got.renew != tc.want.renew || got.rebind != tc.want.rebind || got.end != tc.want.end {
 				t.Errorf("times:\n got %+v\nwant %+v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestLeaseTimes(t *testing.T) {
+	const infinite = 0xffff_ffff
+	tests := []struct {
+		name                  string
+		t1, t2, lease         uint32
+		wantRenew, wantRebind uint32
+	}{
+		{name: "in order", t1: 300, t2: 600, lease: 1000, wantRenew: 300, wantRebind: 600},
+		{name: "equal", t1: 1000, t2: 1000, lease: 1000, wantRenew: 1000, wantRebind: 1000},
+		{name: "omitted", lease: 3600, wantRenew: 1800, wantRebind: 3150},
+		{name: "T1 omitted", t2: 3000, lease: 3600, wantRenew: 1800, wantRebind: 3000},
+		{name: "T1 omitted, T2 before half of lease", t2: 1000, lease: 3600, wantRenew: 1000, wantRebind: 1000},
+		{name: "T2 omitted", t1: 300, lease: 3600, wantRenew: 300, wantRebind: 3150},
+		{name: "T2 omitted, T1 past its default", t1: 3500, lease: 3600, wantRenew: 1800, wantRebind: 3150},
+		{name: "T1 past T2", t1: 3000, t2: 1000, lease: 3600, wantRenew: 1000, wantRebind: 1000},
+		{name: "T1 past lease", t1: 7200, t2: 3000, lease: 3600, wantRenew: 1800, wantRebind: 3000},
+		{name: "T2 past lease", t1: 300, t2: 9000, lease: 3600, wantRenew: 300, wantRebind: 3150},
+		{name: "both past lease", t1: 7200, t2: 9000, lease: 3600, wantRenew: 1800, wantRebind: 3150},
+		{name: "infinite", lease: infinite, wantRenew: 0x7fff_ffff, wantRebind: 0xe000_0000},
+		{name: "no lease time", t1: 300, t2: 600},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			renew, rebind := LeaseTimes(tc.t1, tc.t2, tc.lease)
+			if renew != tc.wantRenew || rebind != tc.wantRebind {
+				t.Errorf("got renew=%d rebind=%d, want renew=%d rebind=%d", renew, rebind, tc.wantRenew, tc.wantRebind)
 			}
 		})
 	}
