@@ -641,6 +641,170 @@ func TestStackBlockingDHCP(t *testing.T) {
 	}
 }
 
+// Unanswered messages are sent again after about 1s, 2s, 4s... under the same exchange. See issue #407.
+func TestStackBlockingDHCPRetransmit(t *testing.T) {
+	const (
+		discover, offer, request, ack = dhcpv4.MsgDiscover, dhcpv4.MsgOffer, dhcpv4.MsgRequest, dhcpv4.MsgAck
+
+		timeout = 10 * time.Second
+		step    = 10 * time.Millisecond // Of the clock on each backoff.
+		always  = 1000
+	)
+	type types = []dhcpv4.MessageType
+	svcfg := dhcpv4.ServerConfig{ServerAddr: dhcpServerAddr, Gateway: dhcpServerAddr, Subnet: ipv4.PrefixFrom(dhcpServerAddr, 24)}
+	tests := []struct {
+		name     string
+		lost     map[dhcpv4.MessageType]int // How many of the first messages of each type are lost.
+		latency  time.Duration              // Of server replies.
+		renew    bool                       // Extend a lease obtained beforehand.
+		wantErr  error
+		wantSent types
+	}{
+		{name: "none lost", wantSent: types{discover, request}},
+		{name: "discover lost", lost: map[dhcpv4.MessageType]int{discover: 1}, wantSent: types{discover, discover, request}},
+		{name: "offer lost", lost: map[dhcpv4.MessageType]int{offer: 1}, wantSent: types{discover, discover, request}},
+		{name: "request lost", lost: map[dhcpv4.MessageType]int{request: 1}, wantSent: types{discover, request, request}},
+		{name: "ack lost", lost: map[dhcpv4.MessageType]int{ack: 1}, wantSent: types{discover, request, request}},
+		{name: "each lost once", lost: map[dhcpv4.MessageType]int{discover: 1, offer: 1, request: 1, ack: 1},
+			wantSent: types{discover, discover, discover, request, request, request}},
+		{name: "no server", lost: map[dhcpv4.MessageType]int{discover: always}, wantErr: errDeadlineExceed,
+			wantSent: types{discover, discover, discover, discover}},
+		{name: "slow server", latency: 2 * time.Second, wantSent: types{discover, discover, request, request}},
+		{name: "renewal", renew: true, wantSent: types{request}},
+		{name: "renewal lost", renew: true, lost: map[dhcpv4.MessageType]int{request: always}, wantErr: errDeadlineExceed, wantSent: types{request}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			type delivery struct {
+				at    time.Duration
+				frame []byte
+			}
+			now := time.Second
+			server, _ := newDHCPServerStack(t, svcfg)
+			var client StackAsync
+			err := client.Reset(StackConfig{
+				Hostname:        "dhcpcl-2",
+				RandSeed:        2,
+				HardwareAddress: dhcpClientMAC,
+				MTU:             dhcpTestMTU,
+				Nanotime:        func() int64 { return int64(now) },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var lost map[dhcpv4.MessageType]int
+			var latency time.Duration
+			var sent types
+			var sentAt []time.Duration
+			var replies []delivery
+			isLost := func(frame []byte) bool {
+				msg, ok := parseDHCPMsg(frame)
+				if !ok || lost[msg.typ] == 0 {
+					return false
+				}
+				lost[msg.typ]--
+				return true
+			}
+			blk := client.StackBlocking(func(uint) time.Duration {
+				var buf [dhcpTestMTU + ethernet.MaxOverheadSize]byte
+				now += step
+				n, err := client.EgressEthernet(buf[:])
+				if err != nil {
+					t.Error("client egress:", err)
+				}
+				if msg, ok := parseDHCPMsg(buf[:n]); ok {
+					sent = append(sent, msg.typ)
+					sentAt = append(sentAt, now)
+				}
+				if n > 0 && !isLost(buf[:n]) {
+					server.IngressEthernet(buf[:n])
+				}
+				n, err = server.EgressEthernet(buf[:])
+				if err != nil {
+					t.Error("server egress:", err)
+				}
+				if n > 0 && !isLost(buf[:n]) {
+					replies = append(replies, delivery{at: now + latency, frame: slices.Clone(buf[:n])})
+				}
+				for len(replies) > 0 && replies[0].at <= now {
+					client.IngressEthernet(replies[0].frame)
+					replies = replies[1:]
+				}
+				return lneto.BackoffFlagNop
+			})
+			var res DHCPResults
+			ctx := context.Background()
+			if tc.renew {
+				err = errors.Join(blk.DoDHCPv4(ctx, &res, DHCPv4Config{}, timeout), client.AssimilateDHCPResults(&res))
+				if err != nil {
+					t.Fatal(err)
+				}
+				sent, sentAt = nil, nil
+			}
+			lost, latency = tc.lost, tc.latency
+			if tc.renew {
+				err = blk.DoDHCPv4Renew(ctx, &res, timeout)
+			} else {
+				err = blk.DoDHCPv4(ctx, &res, DHCPv4Config{}, timeout)
+			}
+			if err != tc.wantErr {
+				t.Errorf("got err %v, want %v", err, tc.wantErr)
+			} else if err == nil && res.AssignedAddr4 != [4]byte{192, 168, 1, 2} {
+				t.Errorf("got address %v", res.AssignedAddr4)
+			}
+			if !slices.Equal(sent, tc.wantSent) {
+				t.Errorf("client sent %v, want %v", sent, tc.wantSent)
+			}
+			wait := time.Second
+			for i := 1; i < len(sent); i++ {
+				if sent[i] != sent[i-1] {
+					wait = time.Second // Previous was answered.
+					continue
+				}
+				got := sentAt[i] - sentAt[i-1]
+				if got < wait*3/4 || got > wait*5/4+2*step {
+					t.Errorf("message %d sent %v after the previous, want %v within 25%%", i, got, wait)
+				}
+				wait *= 2
+			}
+		})
+	}
+}
+
+func TestStackAsyncDHCPv4Retransmit(t *testing.T) {
+	l := newDHCPLink(t, dhcpv4.ServerConfig{ServerAddr: dhcpServerAddr, Subnet: ipv4.PrefixFrom(dhcpServerAddr, 24)})
+	discovers := func() (n int) {
+		for {
+			length, err := l.client.EgressEthernet(l.buf[:])
+			if err != nil {
+				t.Fatal(err)
+			} else if length == 0 {
+				return n
+			}
+			if msg, _ := parseDHCPMsg(l.buf[:length]); msg.typ == dhcpv4.MsgDiscover {
+				n++
+			}
+		}
+	}
+	start := func() uint32 {
+		xid, err := l.client.DHCPv4Start(DHCPv4Config{})
+		if err != nil {
+			t.Fatal(err)
+		} else if n := discovers(); n != 1 {
+			t.Fatalf("sent %d DISCOVER on start, want 1", n)
+		}
+		return xid
+	}
+	superseded := start()
+	xid := start()
+	if ok, n := l.client.DHCPv4Retransmit(superseded), discovers(); ok || n != 0 {
+		t.Errorf("superseded exchange: got ok=%v and %d DISCOVER, want none", ok, n)
+	}
+	if ok, n := l.client.DHCPv4Retransmit(xid), discovers(); !ok || n != 1 {
+		t.Errorf("ongoing exchange: got ok=%v and %d DISCOVER, want 1", ok, n)
+	}
+}
+
 func TestStackBlockingDHCPExtend(t *testing.T) {
 	leased := [4]byte{192, 168, 1, 2}
 	routerMAC := [6]byte{0x02, 0, 0, 0, 0, 0xfe} // Differs from server's, so renewals sent to it are lost.

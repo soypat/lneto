@@ -928,6 +928,15 @@ func (s *StackAsync) DHCPv4Peek(xid uint32) (state dhcpv4.ClientState, ok bool) 
 	return state, ok
 }
 
+// DHCPv4Retransmit sends the unanswered message of exchange xid again, for use after a timeout. No effect if there is none
+// or while renewing or rebinding. ok is false if aborted or superseded by another exchange.
+func (s *StackAsync) DHCPv4Retransmit(xid uint32) (ok bool) {
+	s.mu.Lock()
+	ok = s.dhcp.Retransmit(xid)
+	s.mu.Unlock()
+	return ok
+}
+
 // DHCPv4Results writes the lease to dst, reusing the capacity of its slices. Errors without a lease.
 func (s *StackAsync) DHCPv4Results(dst *DHCPResults) error {
 	s.mu.Lock()

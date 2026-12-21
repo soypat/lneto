@@ -47,6 +47,7 @@ func (s StackBlocking) deadlineTO(timeout time.Duration) int64 {
 }
 
 // DoDHCPv4 obtains a new lease into dst, see [StackAsync.DHCPv4Start].
+// Unanswered messages are sent again after about 1 second, doubling each time.
 // Returns [dhcpv4.ErrNAK] if refused by server and [net.ErrClosed] if aborted or superseded by another request.
 // Other failures, ctx's included, abort the exchange. A done ctx returns before dropping the current lease.
 // The lease is not applied to the stack, see [StackAsync.AssimilateDHCPResults].
@@ -94,10 +95,23 @@ func (s StackBlocking) doDHCPv4Extend(ctx context.Context, dst *DHCPResults, tim
 	return s.waitDHCPv4(ctx, xid, deadline, dst)
 }
 
+const (
+	dhcpResendMin = 1 * time.Second  // Wait before first retransmission, doubled on each one.
+	dhcpResendMax = 64 * time.Second // RFC 2131 section 4.1.
+)
+
+// dhcpJitter returns d randomized by up to 25% either way, so clients that boot together do not resend together.
+func (s StackBlocking) dhcpJitter(d time.Duration) time.Duration {
+	return d - d/4 + (d/2)*time.Duration(s.async.Prand32()>>16)>>16
+}
+
 // waitDHCPv4 polls exchange xid until it ends, writing the lease to dst on success, or until ctx is done or the deadline passes.
+// Has unanswered messages sent again, see [StackAsync.DHCPv4Retransmit].
 func (s StackBlocking) waitDHCPv4(ctx context.Context, xid uint32, deadline int64, dst *DHCPResults) error {
 	var backoffs uint
-	lastState := dhcpv4.StateInit
+	var wait time.Duration
+	var resendAt int64
+	lastState := dhcpv4.StateClosed // First poll sets resendAt.
 	// Exchange is polled once more after the deadline or ctx is done: it may have ended during the last backoff.
 	for expired := false; ; expired = s.checkDeadline(deadline) != nil {
 		ctxErr := ctx.Err()
@@ -116,6 +130,13 @@ func (s StackBlocking) waitDHCPv4(ctx context.Context, xid uint32, deadline int6
 			// State change indicates something happened.
 			backoffs = 0
 			lastState = state
+			wait = dhcpResendMin
+			resendAt = s.deadlineTO(s.dhcpJitter(wait))
+		} else if s.checkDeadline(resendAt) != nil {
+			s.async.DHCPv4Retransmit(xid)
+			backoffs = 0
+			wait = min(2*wait, dhcpResendMax)
+			resendAt = s.deadlineTO(s.dhcpJitter(wait))
 		}
 		s.backoff(backoffs)
 		backoffs++

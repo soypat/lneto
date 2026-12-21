@@ -83,6 +83,17 @@ func (ct *clientTester) rebind() {
 	}
 }
 
+func (ct *clientTester) retransmit() {
+	ct.t.Helper()
+	state := ct.cl.State()
+	if !ct.cl.Retransmit(ct.xid) {
+		ct.t.Error("retransmit: ongoing exchange not recognized")
+	}
+	if ct.cl.State() != state {
+		ct.t.Errorf("retransmit changed state from %s to %s", state, ct.cl.State())
+	}
+}
+
 // send returns the next message of the client, which must be followed by silence.
 func (ct *clientTester) send() (msg clientMsg) {
 	ct.t.Helper()
@@ -346,6 +357,29 @@ func TestClient_Send(t *testing.T) {
 				reqAddr: testLeaseAddr[:], serverID: testServer1[:]},
 		},
 		{
+			name: "discover again",
+			start: func(ct *clientTester) {
+				begin(RequestConfig{RequestedAddr: testLeaseAddr, Hostname: "host", ClientID: customID, Broadcast: true})(ct)
+				ct.send()
+				ct.retransmit()
+			},
+			want: clientMsg{msgType: MsgDiscover, ipSrc: anyAddr, ipDst: testBroadcast, flags: FlagBroadcast,
+				reqAddr: testLeaseAddr[:], clientID: customID, hostname: []byte("host")},
+		},
+		{
+			name: "request again",
+			start: func(ct *clientTester) {
+				toSelecting(ct)
+				offer := offerFrom(testServer1)
+				offer.tos = testToS
+				ct.mustReceive(offer)
+				ct.send()
+				ct.retransmit()
+			},
+			want: clientMsg{msgType: MsgRequest, tos: testToS, ipSrc: anyAddr, ipDst: testBroadcast, clientID: defaultID,
+				reqAddr: testLeaseAddr[:], serverID: testServer1[:]},
+		},
+		{
 			name: "renew", start: extended(RequestConfig{}, (*clientTester).renew),
 			want: clientMsg{msgType: MsgRequest, ipSrc: testStackAddr, ipDst: testServer1, ciaddr: testLeaseAddr, clientID: defaultID},
 		},
@@ -381,6 +415,87 @@ func TestClient_Send(t *testing.T) {
 				if !bytes.Contains(got.paramsList, []byte{byte(opt)}) {
 					t.Errorf("%s does not request option %q", got.msgType, opt)
 				}
+			}
+		})
+	}
+}
+
+// A retransmission is sent once, if at all, and is cancelled by the reply it is meant to obtain.
+func TestClient_Retransmit(t *testing.T) {
+	const drop, silence = lneto.ErrPacketDrop, MessageType(0)
+	tests := []struct {
+		name      string
+		start     func(*clientTester)
+		received  serverMsg // Arrives after Retransmit and before the client sends. None if zero.
+		wantErr   error
+		wantSent  MessageType
+		wantState ClientState // After sending.
+	}{
+		{name: "init", start: func(ct *clientTester) { ct.begin(RequestConfig{}) }, wantSent: MsgDiscover, wantState: StateSelecting},
+		{name: "selecting", start: toSelecting, wantSent: MsgDiscover, wantState: StateSelecting},
+		{name: "selecting/offer", start: toSelecting, received: offerFrom(testServer1), wantSent: MsgRequest, wantState: StateRequesting},
+		{name: "selecting/dropped ack", start: toSelecting, received: ackFrom(testServer1), wantErr: drop, wantSent: MsgDiscover, wantState: StateSelecting},
+		{name: "offered", start: toOffered, wantSent: MsgRequest, wantState: StateRequesting},
+		{name: "requesting", start: toRequesting, wantSent: MsgRequest, wantState: StateRequesting},
+		{name: "requesting/ack", start: toRequesting, received: ackFrom(testServer1), wantSent: silence, wantState: StateBound},
+		{name: "requesting/nak", start: toRequesting, received: nakFrom(testServer1), wantSent: silence, wantState: StateClosed},
+		{name: "requesting/dropped offer", start: toRequesting, received: offerFrom(testServer2), wantErr: drop, wantSent: MsgRequest, wantState: StateRequesting},
+		{name: "bound", start: toBound, wantSent: silence, wantState: StateBound},
+		{name: "renewing", start: toRenewing, wantSent: silence, wantState: StateRenewing},
+		{name: "rebinding", start: toRebinding, wantSent: silence, wantState: StateRebinding},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ct := clientTester{t: t}
+			tc.start(&ct)
+			state := ct.cl.State()
+			ct.retransmit()
+			ct.retransmit()
+			// A failed attempt to send has no effect.
+			var short [testDHCPOff + OptionsOffset + 100]byte
+			n, err := ct.cl.Encapsulate(short[:], 0, testDHCPOff)
+			if tc.wantSent != silence && err != lneto.ErrShortBuffer || n != 0 || ct.cl.State() != state {
+				t.Errorf("sending to short buffer: n=%d err=%v state=%s, want state %s", n, err, ct.cl.State(), state)
+			}
+			if tc.received.msgType != 0 {
+				err = ct.receive(tc.received)
+				if err != tc.wantErr {
+					t.Errorf("receive %s: got err %v, want %v", tc.received.msgType, err, tc.wantErr)
+				}
+			}
+			if tc.wantSent != silence {
+				if got := ct.send().msgType; got != tc.wantSent {
+					t.Errorf("client sent %s, want %s", got, tc.wantSent)
+				}
+			} else if n, _ := ct.cl.Encapsulate(ct.buf[:], 0, testDHCPOff); n != 0 {
+				t.Errorf("client sent %d bytes with nothing to retransmit", n)
+			}
+			if ct.cl.State() != tc.wantState {
+				t.Errorf("got state %s, want %s", ct.cl.State(), tc.wantState)
+			}
+		})
+	}
+}
+
+func TestClient_RetransmitOtherExchange(t *testing.T) {
+	tests := []struct {
+		name  string
+		start func(*clientTester)
+		xid   uint32
+	}{
+		{name: "superseded", start: toSelecting, xid: testXID + 1},
+		{name: "aborted", start: func(ct *clientTester) { toSelecting(ct); ct.cl.Abort() }, xid: testXID},
+		{name: "none", start: func(ct *clientTester) {}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ct := clientTester{t: t}
+			tc.start(&ct)
+			if ct.cl.Retransmit(tc.xid) {
+				t.Error("retransmit succeeded")
+			}
+			if n, _ := ct.cl.Encapsulate(ct.buf[:], 0, testDHCPOff); n != 0 {
+				t.Errorf("client sent %d bytes", n)
 			}
 		})
 	}

@@ -22,7 +22,7 @@ const (
 
 // Client obtains and extends a single DHCPv4 lease. Exchanges with the server are started
 // with the Begin* methods and followed with [Client.Peek]. Client keeps no time: calling
-// BeginRenew and BeginRebind before lease expiry is up to the user.
+// BeginRenew and BeginRebind before lease expiry and Retransmit on timeout is up to the user.
 //
 // ConnectionID changes when an exchange starts and when it ends, so Client must be
 // registered on the stack after every Begin* call and needs no registration while bound.
@@ -35,7 +35,7 @@ type Client struct {
 	currentXID  uint32
 	state       ClientState
 	svIPtos     ipv4.ToS
-	reqSent     bool // Set once request is sent while renewing or rebinding.
+	resend      bool // Message sent from the current state is pending: set by Retransmit and on starting to renew or rebind.
 	reqBcast    bool // RequestConfig.Broadcast.
 	clientIDLen uint8
 	clientID    [maxClientID]byte
@@ -190,7 +190,7 @@ func (c *Client) beginExtend(xid uint32, state ClientState) error {
 	c.connID.Add(1)
 	c.currentXID = xid
 	c.state = state
-	c.reqSent = false
+	c.resend = true
 	return nil
 }
 
@@ -201,6 +201,16 @@ func (c *Client) Peek(xid uint32) (state ClientState, ok bool) {
 		return StateClosed, false
 	}
 	return c.state, true
+}
+
+// Retransmit makes the unanswered DISCOVER or REQUEST of exchange xid pending again. No effect if there is none or while
+// renewing or rebinding. ok is false if aborted or superseded by another exchange.
+func (c *Client) Retransmit(xid uint32) (ok bool) {
+	state, ok := c.Peek(xid)
+	if ok && (state == StateSelecting && !c.offer.valid || state == StateRequesting) {
+		c.resend = true
+	}
+	return ok
 }
 
 // Protocol returns the UDP protocol number. Implements [lneto.StackNode].
@@ -234,17 +244,28 @@ func (c *Client) setIP(carrierFrame []byte, offsetToIP int) {
 }
 
 // Encapsulate writes the pending message of the ongoing exchange, if any. Messages are sent
-// once: after a timeout start a new exchange. Sets IP addresses if offsetToIP is not negative.
+// once unless [Client.Retransmit] is called. Sets IP addresses if offsetToIP is not negative.
 // Returns [net.ErrClosed] if there is neither exchange nor lease.
 func (c *Client) Encapsulate(carrierData []byte, offsetToIP, offsetToFrame int) (int, error) {
 	if c.isClosed() {
 		return 0, net.ErrClosed
-	} else if c.state == StateSelecting && !c.offer.valid {
-		return 0, nil // No offer received yet.
-	} else if c.state == StateBound {
+	}
+	state := c.state // State to send from. c.state itself changes only once the message is written.
+	switch {
+	case state == StateInit || state == StateSelecting && c.offer.valid:
+		// Not sent yet.
+	case state == StateBound:
 		return 0, nil // Done!
-	} else if c.state == StateRequesting || c.reqSent {
+	case state == StateSelecting && !c.resend:
+		return 0, nil // No offer received yet.
+	case !c.resend:
 		return 0, nil // Currently awaiting ACK.
+
+	// Resend block.
+	case state == StateSelecting:
+		state = StateInit // RESEND discover.
+	case state == StateRequesting:
+		state = StateSelecting // RESENT request.
 	}
 	dst := carrierData[offsetToFrame:]
 	frm, err := NewFrame(dst)
@@ -257,8 +278,8 @@ func (c *Client) Encapsulate(carrierData []byte, offsetToIP, offsetToFrame int) 
 	}
 
 	// Renewing and rebinding also send out request. They keep their state until reply.
-	msgType, nextState := MsgRequest, c.state
-	switch c.state {
+	msgType, nextState := MsgRequest, state
+	switch state {
 	case StateInit:
 		// Send out discover.
 		msgType, nextState = MsgDiscover, StateSelecting
@@ -273,7 +294,7 @@ func (c *Client) Encapsulate(carrierData []byte, offsetToIP, offsetToFrame int) 
 	numOpts += n
 	n, _ = EncodeOption16(opts[numOpts:], OptMaximumMessageSize, uint16(min(len(dst), math.MaxUint16)))
 	numOpts += n
-	switch c.state {
+	switch state {
 	case StateInit:
 		if c.reqIP.valid {
 			n, _ = EncodeOption(opts[numOpts:], OptRequestedIPaddress, c.reqIP.addr[:]...)
@@ -297,7 +318,7 @@ func (c *Client) Encapsulate(carrierData []byte, offsetToIP, offsetToFrame int) 
 	c.setHeader(frm)
 	c.setIP(carrierData, offsetToIP)
 	c.state = nextState
-	c.reqSent = nextState.HasIP()
+	c.resend = false
 	return OptionsOffset + numOpts, nil
 }
 
@@ -345,6 +366,7 @@ func (c *Client) Demux(carrierData []byte, frameOffset int) error {
 	default:
 		return lneto.ErrPacketDrop
 	}
+	c.resend = false // Answered.
 	if frameOffset >= 28 && c.svIPtos == 0 {
 		ifrm, _ := ipv4.NewFrame(carrierData)
 		c.svIPtos = ifrm.ToS()
