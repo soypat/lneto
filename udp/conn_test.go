@@ -184,18 +184,42 @@ func TestConn_DemuxExhausted(t *testing.T) {
 	}
 }
 
+// Writes after Close are refused also while datagrams written before are yet to be sent.
+// They were queued and sent, so a writer could hold the connection open. lfuzzo found.
 func TestConn_ClosedBehavior(t *testing.T) {
-	conn := newTestConn(t)
-	conn.Close()
-
-	_, err := conn.Write([]byte("data"))
-	if err == nil {
-		t.Fatal("expected error writing to closed conn")
-	}
-
-	err = conn.Demux([]byte("data"), 0)
-	if err == nil {
-		t.Fatal("expected error demuxing to closed conn")
+	for _, tc := range []struct {
+		name      string
+		unsent    []string // Written before Close.
+		wantDemux error
+	}{
+		{"idle", nil, net.ErrClosed},
+		{"unsent", []string{"before"}, lneto.ErrPacketDrop},
+	} {
+		conn := newTestConn(t)
+		for _, dgram := range tc.unsent {
+			if _, err := conn.Write([]byte(dgram)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		conn.Close()
+		if _, err := conn.Write([]byte("after")); err != net.ErrClosed {
+			t.Errorf("%s: Write got %v", tc.name, err)
+		}
+		if err := conn.WriteTo([]byte("after"), conn.LocalPort(), conn.RemoteAddrPort()); err != net.ErrClosed {
+			t.Errorf("%s: WriteTo got %v", tc.name, err)
+		}
+		if err := conn.Demux([]byte("data"), 0); err != tc.wantDemux {
+			t.Errorf("%s: Demux got %v, want %v", tc.name, err, tc.wantDemux)
+		}
+		var buf [64]byte
+		for _, want := range tc.unsent {
+			if n, err := conn.Encapsulate(buf[:], -1, 0); err != nil || string(buf[sizeHeader:max(n, sizeHeader)]) != want {
+				t.Errorf("%s: want datagram written before Close sent, got %d, %v", tc.name, n, err)
+			}
+		}
+		if n, _ := conn.Encapsulate(buf[:], -1, 0); n != 0 {
+			t.Errorf("%s: sent %d octets after the datagrams written before Close", tc.name, n)
+		}
 	}
 }
 

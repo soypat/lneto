@@ -326,7 +326,7 @@ func (p *Policy) writeOption(frm tcp.Frame, nops int, kind tcp.OptionKind, data 
 	used := int(offset)*4 - 20
 	size := nops + 2 + len(data)
 	words := (size + 3) / 4
-	if used+words*4 > maxOptions {
+	if used+words*4 > min(maxOptions, len(frm.RawData())-20) {
 		return false
 	}
 	frm.SetOffsetAndFlags(offset+uint8(words), flags)

@@ -246,6 +246,32 @@ func TestHandler(t *testing.T) {
 	sendDataFull(t, client, server, []byte("hello"), rawbuf[:])
 }
 
+// SYN segments leave out options that do not fit the buffer, at least a header long.
+// Returned 24 bytes sent in a buffer of 20, which panicked with a Policy set.
+func TestHandler_SYNShortBuffer(t *testing.T) {
+	for size := sizeHeaderTCP; size <= sizeHeaderTCP+8; size++ {
+		client, server := newHandler(t, 1024, 3), newHandler(t, 1024, 3)
+		setupClientServer(t, rand.New(rand.NewSource(1)), client, server)
+		buf := make([]byte, size)
+		for _, from := range []*Handler{client, server} {
+			n, err := from.Send(buf)
+			if err != nil || n < sizeHeaderTCP || n > size {
+				t.Fatalf("buffer of %d: Send = %d, %v", size, n, err)
+			}
+			to := client
+			if from == client {
+				to = server
+			}
+			if err = to.Recv(buf[:n]); err != nil {
+				t.Fatalf("buffer of %d: %v", size, err)
+			}
+		}
+		if client.State() != StateEstablished {
+			t.Errorf("buffer of %d: client ended in %v", size, client.State())
+		}
+	}
+}
+
 func TestHandler_RequeueControlRetransmitsSYN(t *testing.T) {
 	const mtu = ethernet.MaxMTU
 	const maxpackets = 3
@@ -794,12 +820,15 @@ func TestHandler_ZeroWindowProbeGate(t *testing.T) {
 		policy    *recordingPolicy
 		txLimit   Size
 		close     bool
+		noRoom    bool
 		wantProbe bool
 	}{
 		{name: "policy", policy: newRecordingPolicy(), txLimit: TransmitUnlimited, wantProbe: true},
 		{name: "write-then-close", policy: newRecordingPolicy(), txLimit: TransmitUnlimited, close: true, wantProbe: true},
 		{name: "no-policy"},
 		{name: "new-data-held", policy: newRecordingPolicy(), txLimit: 0},
+		// A buffer that only fits the header sends no probe. Panicked writing its octet past the buffer.
+		{name: "no-room", policy: newRecordingPolicy(), txLimit: TransmitUnlimited, noRoom: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			client, server := newHandler(t, mtu, 4), newHandler(t, mtu, 4)
@@ -836,7 +865,11 @@ func TestHandler_ZeroWindowProbeGate(t *testing.T) {
 			if tc.wantProbe {
 				wantN = sizeHeaderTCP + 1
 			}
-			n, err := client.Send(buf[:])
+			size := mtu
+			if tc.noRoom {
+				size = sizeHeaderTCP
+			}
+			n, err := client.Send(buf[:size:size])
 			if err != nil || n != wantN {
 				t.Fatalf("stalled Send = %d, %v; want %d", n, err, wantN)
 			}
@@ -2081,35 +2114,88 @@ func TestHandler_OutOfOrderReassembly(t *testing.T) {
 	}
 }
 
-// TestHandler_OutOfOrderDiscardedAfterShutdownRead verifies staged segments are
-// dropped, not delivered, when the read side is shut down before the gap fills.
-func TestHandler_OutOfOrderDiscardedAfterShutdownRead(t *testing.T) {
+// TestHandler_OutOfOrderDiscarded verifies staged segments are dropped, not
+// delivered, when the gap fills after the read side closed.
+func TestHandler_OutOfOrderDiscarded(t *testing.T) {
 	const mtu = ethernet.MaxMTU
-	const maxpackets = 4
-	rng := rand.New(rand.NewSource(100))
-	client, server := newHandler(t, mtu, maxpackets), newHandler(t, mtu, maxpackets)
-	setupClientServer(t, rng, client, server)
-	var buf [mtu]byte
-	establish(t, client, server, buf[:])
+	for _, tc := range []struct {
+		name         string
+		fin          bool // The gap-filling segment carries FIN.
+		shutdownRead bool // ShutdownRead is called before the gap fills.
+		want         string
+	}{
+		// Application done reading; staged data must be dropped.
+		{name: "shutdown read", shutdownRead: true},
+		// Data held past the peer's FIN is not delivered once the FIN fills the gap.
+		// Was read after the data of the FIN, off by the octet the FIN takes in sequence space. lfuzzo found.
+		{name: "FIN", fin: true, want: "AAAA"},
+	} {
+		client, server := newHandler(t, mtu, 4), newHandler(t, mtu, 4)
+		setupClientServer(t, rand.New(rand.NewSource(100)), client, server)
+		var buf [mtu]byte
+		establish(t, client, server, buf[:])
 
-	pkt1 := emitClientData(t, client, buf[:], "AAAA")
-	pkt2 := emitClientData(t, client, buf[:], "BBBB")
-
-	if err := server.Recv(pkt2); err != nil { // buffer out of order.
-		t.Fatalf("OOO segment: %v", err)
+		gap := emitClientData(t, client, buf[:], "AAAA")
+		staged := emitClientData(t, client, buf[:], "BBBB")
+		if tc.fin {
+			frm, _ := NewFrame(gap)
+			frm.SetOffsetAndFlags(5, FlagFIN|FlagACK)
+			frm, _ = NewFrame(staged)
+			frm.SetSeq(frm.Seq() + 1)
+		}
+		if err := server.Recv(staged); err != nil { // buffer out of order.
+			t.Fatalf("%s: OOO segment: %v", tc.name, err)
+		}
+		if tc.shutdownRead {
+			server.ShutdownRead()
+		}
+		if err := server.Recv(gap); err != nil && !IsDroppedErr(err) {
+			t.Fatalf("%s: gap-filling segment: %v", tc.name, err)
+		}
+		var rd [16]byte
+		if n, _ := server.Read(rd[:]); string(rd[:n]) != tc.want {
+			t.Errorf("%s: read %q, want %q", tc.name, rd[:n], tc.want)
+		} else if _, err := server.Read(rd[:]); err != io.EOF {
+			t.Errorf("%s: read after the data: %v, want EOF", tc.name, err)
+		} else if server.BufferedInput() != 0 {
+			t.Errorf("%s: staged data held, buffered=%d", tc.name, server.BufferedInput())
+		}
 	}
-	server.ShutdownRead() // application done reading; staged data must be dropped.
+}
 
-	if err := server.Recv(pkt1); err != nil && !IsDroppedErr(err) {
-		t.Fatalf("gap-filling segment after shutdown: %v", err)
+// The ACK completing the handshake may carry text and FIN, as when the bare ACK
+// is lost: both are processed as in ESTABLISHED (RFC 9293 §3.10.7.4).
+// Were taken in sequence space but neither acknowledged nor closing the receive side.
+func TestHandler_SynRcvdTextAndFIN(t *testing.T) {
+	const mtu = ethernet.MaxMTU
+	client, server := newHandler(t, mtu, 4), newHandler(t, mtu, 4)
+	setupClientServer(t, rand.New(rand.NewSource(1)), client, server)
+	var buf [mtu]byte
+	for _, h := range [][2]*Handler{{client, server}, {server, client}} { // SYN and SYN-ACK.
+		n, err := h[0].Send(buf[:])
+		if err != nil {
+			t.Fatal(err)
+		} else if err = h[1].Recv(buf[:n]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pkt := emitClientData(t, client, buf[:], "DATA") // Carries the ACK of the SYN-ACK.
+	frm, _ := NewFrame(pkt)
+	frm.SetOffsetAndFlags(5, FlagFIN|FlagACK)
+	end := frm.Seq() + 4 + 1
+	if err := server.Recv(pkt); err != nil {
+		t.Fatal(err)
+	} else if server.State() != StateCloseWait {
+		t.Errorf("server in %s, want CLOSE-WAIT", server.State())
+	}
+	if n, err := server.Send(buf[:]); err != nil || n == 0 || mustSegment(t, buf[:n], 0).ACK != end {
+		t.Errorf("server sent %d, %v; want the ACK of the text and FIN", n, err)
 	}
 	var rd [16]byte
-	n, err := server.Read(rd[:])
-	if n != 0 || err != io.EOF {
-		t.Fatalf("read after ShutdownRead = %d,%v want 0,EOF", n, err)
-	}
-	if server.BufferedInput() != 0 {
-		t.Fatalf("discard mode must hold no data, buffered=%d", server.BufferedInput())
+	if n, _ := server.Read(rd[:]); string(rd[:n]) != "DATA" {
+		t.Errorf("read %q, want the text", rd[:n])
+	} else if _, err := server.Read(rd[:]); err != io.EOF {
+		t.Errorf("read after the text: %v, want EOF", err)
 	}
 }
 

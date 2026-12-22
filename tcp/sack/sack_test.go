@@ -2,6 +2,8 @@ package sack
 
 import (
 	"bytes"
+	"errors"
+	"fmt"
 	"math/rand"
 	"testing"
 
@@ -73,6 +75,77 @@ func TestReceiverBlocks(t *testing.T) {
 			t.Fatalf("after segment %d: blocks %v, want %v", step.deliver, got, step.want)
 		}
 	}
+}
+
+// Options are left out of segments whose buffer does not fit them.
+// Panicked writing them past the buffer.
+// An option fitting the buffer exactly was left out after the Policy took it as
+// sent: on the SYN-ACK it enabled blocks at the server only.
+func TestShortBuffer(t *testing.T) {
+	const fits = 20 + 2 + 2 + 3*blockLen // Header, NOPs, kind, length and the three blocks held.
+	for _, tc := range []struct {
+		name   string
+		short  int  // Segment of the exchange sent from the short buffer.
+		blocks bool // The segment carries the blocks.
+	}{
+		{"SYN", 0, false},
+		{"SYN-ACK", 1, false},
+		{"duplicate ACK", 3, true},
+	} {
+		for size := 20; size <= 60; size++ {
+			err := shortBuffer(t, tc.short, size)
+			if wantErr := tc.blocks && size < fits; (err != nil) != wantErr {
+				t.Errorf("%s in buffer of %d: %v, want error %v", tc.name, size, err, wantErr)
+			}
+		}
+	}
+}
+
+// shortBuffer runs SYN, SYN-ACK and ACK with SACK at both ends, loses every
+// other of six data segments and has the receiver send its duplicate ACK.
+// Segment short of SYN, SYN-ACK, ACK and duplicate ACK is sent from a buffer of
+// size octets, the others from full ones.
+func shortBuffer(t *testing.T, short, size int) error {
+	client, server := newHandler(t), newHandler(t)
+	var cp, sp Policy
+	client.SetPolicy(&cp)
+	server.SetPolicy(&sp)
+	if err := server.OpenListen(80, 100); err != nil {
+		return err
+	} else if err = client.OpenActive(1, 80, 300); err != nil {
+		return err
+	}
+	var buf [mtu]byte
+	for i, h := range [][2]*tcp.Handler{{client, server}, {server, client}, {client, server}, {server, client}} {
+		if i == 3 {
+			for j := range 6 {
+				if pkt := sendData(t, client, []byte("DATA")); j%2 == 0 {
+					continue // Lost.
+				} else if err := server.Recv(pkt); err != nil {
+					return err
+				}
+			}
+		}
+		b := buf[:]
+		if i == short {
+			b = b[:size]
+		}
+		n, err := h[0].Send(b)
+		if err != nil || n == 0 {
+			return fmt.Errorf("segment %d: Send = %d, %v", i, n, err)
+		} else if err = h[1].Recv(b[:n]); err != nil {
+			return fmt.Errorf("segment %d: %w", i, err)
+		}
+	}
+	switch {
+	case client.State() != tcp.StateEstablished || server.State() != tcp.StateEstablished:
+		return fmt.Errorf("client %s, server %s", client.State(), server.State())
+	case cp.Enabled() != sp.Enabled():
+		return fmt.Errorf("blocks enabled at client %v, server %v", cp.Enabled(), sp.Enabled())
+	case cp.Enabled() && len(cp.Scoreboard()) == 0:
+		return errors.New("no blocks reported")
+	}
+	return nil
 }
 
 // TestSenderRecovery loses two of six segments. With the retransmission timer

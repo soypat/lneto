@@ -730,6 +730,10 @@ func (tcb *ControlBlock) validateIncomingSegment(seg Segment) (err error) {
 				slog.Uint64("seg.ack", uint64(seg.ACK)), slog.Uint64("snd.nxt", uint64(tcb.snd.NXT)))
 		}
 
+	case !preestablished && !tcb._state.RxDataOpen() && !flags.HasAny(FlagSYN) && seg.LEN() > 0:
+		// Text or FIN after the peer's FIN, which no conforming peer sends.
+		err = errDropSegment
+
 	case preestablished && (acksOld || acksUnsentData):
 		err = errDropSegment
 		tcb.pending[0] = FlagRST

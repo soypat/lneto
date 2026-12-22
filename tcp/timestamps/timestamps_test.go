@@ -1,6 +1,8 @@
 package timestamps
 
 import (
+	"errors"
+	"fmt"
 	"math"
 	"math/rand"
 	"testing"
@@ -309,6 +311,78 @@ func TestWithSACK(t *testing.T) {
 	if len(kinds) != 2 || kinds[0] != tcp.OptTimestamps || kinds[1] != tcp.OptSACK {
 		t.Fatalf("duplicate ACK options %v, want timestamps then SACK", kinds)
 	}
+}
+
+// The option is left out of segments whose buffer does not fit it.
+// Panicked writing it past the buffer.
+// An option fitting the buffer exactly was left out after the Policy took it as
+// sent: on the SYN-ACK it enabled timestamps at the server only.
+func TestShortBuffer(t *testing.T) {
+	const fits = 20 + 2 + 2 + optDataLen // Header, NOPs, kind, length and the option data.
+	for _, tc := range []struct {
+		name    string
+		short   int  // Segment of the exchange sent from the short buffer.
+		dropped bool // Without the option the peer drops it and nothing resends it.
+	}{
+		{"SYN", 0, false},
+		{"SYN-ACK", 1, false},
+		{"handshake ACK", 2, false}, // The data segment acknowledges as well.
+		{"data ACK", 4, true},
+	} {
+		for size := 20; size <= 60; size++ {
+			err := shortBuffer(t, tc.short, size)
+			if wantErr := tc.dropped && size < fits; (err != nil) != wantErr {
+				t.Errorf("%s in buffer of %d: %v, want error %v", tc.name, size, err, wantErr)
+			}
+		}
+	}
+}
+
+// shortBuffer runs SYN, SYN-ACK, ACK, data and ACK with timestamps at both
+// ends, sending segment short from a buffer of size octets and the others from
+// full ones.
+func shortBuffer(t *testing.T, short, size int) error {
+	var now int64
+	client, server := newHandler(t), newHandler(t)
+	cp, sp := newPolicy(t, &now, true, nil), newPolicy(t, &now, true, nil)
+	client.SetPolicy(cp)
+	server.SetPolicy(sp)
+	if err := server.OpenListen(80, 100); err != nil {
+		return err
+	} else if err = client.OpenActive(1, 80, 300); err != nil {
+		return err
+	}
+	var buf [mtu]byte
+	for i, h := range [][2]*tcp.Handler{{client, server}, {server, client}, {client, server}, {client, server}, {server, client}} {
+		if i == 3 {
+			if _, err := client.Write([]byte("DATA")); err != nil {
+				return err
+			}
+		}
+		b := buf[:]
+		if i == short {
+			b = b[:size]
+		}
+		n, err := h[0].Send(b)
+		if err != nil || n == 0 {
+			return fmt.Errorf("segment %d: Send = %d, %v", i, n, err)
+		} else if err = h[1].Recv(b[:n]); err != nil {
+			return fmt.Errorf("segment %d: %w", i, err)
+		}
+	}
+	var rd [8]byte
+	n, _ := server.Read(rd[:])
+	switch {
+	case client.State() != tcp.StateEstablished || server.State() != tcp.StateEstablished:
+		return fmt.Errorf("client %s, server %s", client.State(), server.State())
+	case cp.Enabled() != sp.Enabled():
+		return fmt.Errorf("timestamps enabled at client %v, server %v", cp.Enabled(), sp.Enabled())
+	case string(rd[:n]) != "DATA":
+		return fmt.Errorf("server read %q", rd[:n])
+	case client.ControlBlock().SendUNA() != client.ControlBlock().SendNext():
+		return errors.New("data not acknowledged")
+	}
+	return nil
 }
 
 func TestLessThanWraps(t *testing.T) {
