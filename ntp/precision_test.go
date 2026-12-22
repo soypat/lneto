@@ -83,4 +83,11 @@ func TestCalculateSystemPrecision(t *testing.T) {
 			t.Errorf("step %d: got precision %d, want %d", tt.step, got, tt.want)
 		}
 	}
+	// The clock advances, but by less than a nanosecond per reading on average.
+	var reads int64
+	clock := func() int64 { reads++; return reads / 10 }
+	var buf [16]int64
+	if got := CalculateSystemPrecision(clock, buf[:]); got != -30 {
+		t.Errorf("slow clock: got precision %d, want -30", got)
+	}
 }
