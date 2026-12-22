@@ -136,6 +136,8 @@ func (s StackBlocking) waitDHCPv4(ctx context.Context, xid uint32, deadline int6
 	}
 }
 
+// DoPing sends a 64-byte ICMPv4 echo to hostAddr and waits for the reply, returning the round-trip time.
+// The reply is checked after each backoff, so roundtrip may exceed timeout by up to one backoff.
 func (s StackBlocking) DoPing(hostAddr netip.Addr, timeout time.Duration) (roundtrip time.Duration, err error) {
 	if !hostAddr.Is4() {
 		return 0, lneto.ErrInvalidAddr
@@ -152,18 +154,14 @@ func (s StackBlocking) DoPing(hostAddr netip.Addr, timeout time.Duration) (round
 	// wait ends, so look with PingPeek and take it out once at the end.
 	start := s.nanotime()
 	var backoffs uint
-	var completed, exists bool
-	for {
+	var completed, exists bool = false, true
+	for exists && !completed && roundtrip < timeout {
+		s.backoff(backoffs) // backoff to give stack time to receive ping.
+		backoffs++
 		s.async.mu.Lock()
 		completed, exists = s.async.icmp.PingPeek(key)
 		s.async.mu.Unlock()
-		elapsed := s.since(start)
-		if !exists || completed || elapsed > timeout {
-			roundtrip = elapsed
-			break
-		}
-		s.backoff(backoffs)
-		backoffs++
+		roundtrip = s.since(start)
 	}
 	s.async.mu.Lock()
 	s.async.icmp.PingPop(key)
