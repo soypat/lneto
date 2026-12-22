@@ -42,6 +42,10 @@ func (s StackBlocking) nanotime() int64 {
 	return s.async.mono.Nanotime()
 }
 
+func (s StackBlocking) since(start int64) time.Duration {
+	return time.Duration(s.nanotime() - start)
+}
+
 func (s StackBlocking) deadlineTO(timeout time.Duration) int64 {
 	return int64(timeout) + s.nanotime()
 }
@@ -146,24 +150,28 @@ func (s StackBlocking) DoPing(hostAddr netip.Addr, timeout time.Duration) (round
 	}
 	// The request has to stay in the table until the reply arrives or the
 	// wait ends, so look with PingPeek and take it out once at the end.
-	defer func() {
-		s.async.mu.Lock()
-		s.async.icmp.PingPop(key)
-		s.async.mu.Unlock()
-	}()
-	start := time.Now()
+	start := s.nanotime()
 	var backoffs uint
-	for ok := true; ok; ok = time.Since(start) <= timeout {
+	var completed, exists bool
+	for {
 		s.async.mu.Lock()
-		completed, exists := s.async.icmp.PingPeek(key)
+		completed, exists = s.async.icmp.PingPeek(key)
 		s.async.mu.Unlock()
-		if !exists {
-			return 0, net.ErrClosed // lneto.ErrAborted
-		} else if completed {
-			return time.Since(start), nil
+		elapsed := s.since(start)
+		if !exists || completed || elapsed > timeout {
+			roundtrip = elapsed
+			break
 		}
 		s.backoff(backoffs)
 		backoffs++
+	}
+	s.async.mu.Lock()
+	s.async.icmp.PingPop(key)
+	s.async.mu.Unlock()
+	if !exists {
+		return 0, net.ErrClosed // lneto.ErrAborted
+	} else if completed {
+		return roundtrip, nil
 	}
 	return 0, errDeadlineExceed
 }
