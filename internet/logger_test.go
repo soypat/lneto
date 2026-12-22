@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/soypat/lneto"
 	"github.com/soypat/lneto/internal"
 )
 
@@ -55,4 +56,36 @@ func TestStackSetLogger(t *testing.T) {
 	if ip6.handlers.log.Slog() != want {
 		t.Error("StackIPv6.SetLogger did not store the logger")
 	}
+}
+
+// A dropped packet is logged only when the logger is enabled at that level.
+func TestDropsAreLogged(t *testing.T) {
+	l, buf, writes := newTestLogger()
+
+	var eth StackEthernet
+	mac := [6]byte{0x02, 0, 0, 0, 0, 0x01}
+	if err := eth.Reset6(mac, [6]byte{}, 1500, 1); err != nil {
+		t.Fatal(err)
+	}
+	eth.handlers.logger.log = internal.MakeLogger(l)
+	frame := make([]byte, 60)
+	copy(frame, []byte{0x02, 0, 0, 0, 0, 0x99}) // Unicast to another station.
+	frame[12], frame[13] = 0x08, 0x00           // IPv4.
+	if err := eth.Demux(frame, 0); err != lneto.ErrPacketDrop {
+		t.Errorf("ethernet: got %v, want packet drop", err)
+	}
+
+	var ip6 StackIPv6
+	if err := ip6.Reset(new(lneto.Validator), 1); err != nil {
+		t.Fatal(err)
+	}
+	ip6.SetLogger(l)
+	packet := make([]byte, 40)
+	packet[0] = 6 << 4 // Version.
+	packet[6] = 253    // Next header: a protocol with no handler, RFC 3692.
+	packet[7] = 64     // Hop limit.
+	if err := ip6.demux6(packet, 0); err != lneto.ErrPacketDrop {
+		t.Errorf("ipv6: got %v, want packet drop", err)
+	}
+	wantLogged(t, buf, writes, "LinkStack:drop-packet", "ip6:demux.drop")
 }
