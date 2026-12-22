@@ -13,7 +13,7 @@ type Prefix struct {
 
 func PrefixFromNetip(pfx netip.Prefix) Prefix {
 	addr := pfx.Addr()
-	if addr.Is4() {
+	if addr.Is4() && pfx.IsValid() { // Invalid keeps its address: PrefixFrom would clamp its bits to a valid /0.
 		return PrefixFrom(addr.As4(), uint8(pfx.Bits()))
 	}
 	return Prefix{}

@@ -1183,13 +1183,11 @@ func (s *StackAsync) ReadStatistics(stats *Statistics) {
 // AssimilateDHCPResults sets the stack's following parameters:
 //   - IPv4 address.
 //   - DNS server.
-//   - Subnet (for ARP resolution of local addresses).
+//   - Subnet.
 func (stack *StackAsync) AssimilateDHCPResults(results *DHCPResults) error {
 	stack.mu.Lock()
 	defer stack.mu.Unlock()
-	if results.Subnet.IsValid() && results.Subnet.Addr().Is4() {
-		stack.arpt.subnet4 = ipv4.PrefixFromNetip(results.Subnet)
-	}
+	stack.arpt.subnet4 = ipv4.PrefixFromNetip(results.Subnet) // Zero, routing via the gateway, if invalid or not IPv4.
 	if !internal.IsZeroed(results.AssignedAddr4) {
 		err := stack.setIPAddr4(results.AssignedAddr4)
 		if err != nil {
