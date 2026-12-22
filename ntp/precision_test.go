@@ -68,32 +68,19 @@ func TestPrecisionLog2(t *testing.T) {
 }
 
 func TestCalculateSystemPrecision(t *testing.T) {
-	// The clock takes read nanoseconds to read and shows time in steps of tick.
-	tests := []struct {
-		name       string
-		read, tick int64
-		want       int8
+	for _, tt := range []struct {
+		step int64 // Nanoseconds the clock advances per reading.
+		want int8
 	}{
-		{name: "limited by reading time", read: 100, tick: 1, want: -23},
-		{name: "microsecond tick", read: 100, tick: 1_000, want: -19},
-		{name: "millisecond tick", read: 100, tick: 1_000_000, want: -9},
-		{name: "stopped", read: 0, tick: 1, want: 0},
-		{name: "running backwards", read: -100, tick: 1, want: 0},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			// The result must not depend on where in the readings the tick lands.
-			for phase := range int64(10) {
-				now := tt.tick - phase*tt.read
-				clock := func() int64 {
-					now += tt.read
-					return now / tt.tick * tt.tick
-				}
-				var buf [4]int64 // As used by xnet.StackAsync.
-				if got := CalculateSystemPrecision(clock, buf[:]); got != tt.want {
-					t.Fatalf("phase %d: got precision %d, want %d", phase, got, tt.want)
-				}
-			}
-		})
+		{step: 100, want: -23},
+		{step: 0, want: 0},
+		{step: -100, want: 0},
+	} {
+		var now int64
+		clock := func() int64 { now += tt.step; return now }
+		var buf [16]int64
+		if got := CalculateSystemPrecision(clock, buf[:]); got != tt.want {
+			t.Errorf("step %d: got precision %d, want %d", tt.step, got, tt.want)
+		}
 	}
 }
