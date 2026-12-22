@@ -1238,6 +1238,17 @@ func TestRSTinSynReceived(t *testing.T) {
 	if server.scb.HasPending() {
 		t.Fatal("server should have no pending segments after RST")
 	}
+
+	// A client on another port must be able to connect to the listener.
+	client2 := newHandler(t, mtu, maxpackets)
+	err = client2.OpenActive(client.LocalPort()+1, server.LocalPort(), 1000)
+	if err != nil {
+		t.Fatal("second client open:", err)
+	}
+	establish(t, client2, server, rawbuf[:])
+	if server.RemotePort() != client2.LocalPort() {
+		t.Fatalf("want remote port %d, got %d", client2.LocalPort(), server.RemotePort())
+	}
 }
 
 // TestBufferNotClearedOnPassiveClose tests that data remains readable after

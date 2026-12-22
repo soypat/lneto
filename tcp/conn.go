@@ -489,6 +489,12 @@ func (conn *Conn) checkPipeOpen(handle uint32) error {
 	return nil
 }
 
+// enactListenRST forgets the address of the peer whose RST returned a passive open to LISTEN.
+// The [Handler] has already forgotten its port.
+func (conn *Conn) enactListenRST() {
+	conn.remoteAddr = conn.remoteAddr[:0]
+}
+
 // Demux implements [lneto.StackNode].
 func (conn *Conn) Demux(buf []byte, off int) (err error) {
 	conn.mu.Lock()
@@ -511,6 +517,9 @@ func (conn *Conn) Demux(buf []byte, off int) (err error) {
 	if err != nil {
 		if err == net.ErrClosed && prevState == StateSynSent {
 			conn.abortErr = lneto.ErrConnRefused
+		}
+		if conn.h.scb.RSTReturnedToListen() {
+			conn.enactListenRST()
 		}
 		return err
 	}
