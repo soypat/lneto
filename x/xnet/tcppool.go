@@ -1,7 +1,6 @@
 package xnet
 
 import (
-	"context"
 	"log/slog"
 	"net/netip"
 	"sync"
@@ -25,7 +24,7 @@ type TCPPool struct {
 	mono           internal.Monotonic
 	estbTimeout    time.Duration
 	closingTimeout time.Duration
-	logger         *slog.Logger
+	logger         internal.Logger
 }
 
 var _ tcp.Pool = (*TCPPool)(nil)
@@ -97,7 +96,7 @@ func newTCPPool(cfg *TCPPoolConfig) (*TCPPool, error) {
 		slots:          make([]slotState, n),
 		estbTimeout:    cfg.EstablishedTimeout,
 		closingTimeout: cfg.ClosingTimeout,
-		logger:         cfg.Logger,
+		logger:         internal.MakeLogger(cfg.Logger),
 	}
 	pool.mono.Config(cfg.nanotime)
 	allocPerConn := cfg.TxBufSize + cfg.RxBufSize
@@ -263,7 +262,5 @@ func (p *TCPPool) debug(msg string, attrs ...slog.Attr) {
 	p.log(slog.LevelDebug, msg, attrs...)
 }
 func (p *TCPPool) log(lvl slog.Level, msg string, attrs ...slog.Attr) {
-	if p.logger != nil {
-		p.logger.LogAttrs(context.Background(), lvl, msg, attrs...)
-	}
+	internal.LogAttrs(p.logger.Slog(), lvl, msg, attrs...)
 }

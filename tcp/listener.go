@@ -65,7 +65,7 @@ func (listener *Listener) reset(port uint16, pool Pool, iss func(local, remote n
 func (listener *Listener) SetLogger(logger *slog.Logger) {
 	listener.mu.Lock()
 	defer listener.mu.Unlock()
-	listener.logger.log = logger
+	listener.logger.log = internal.MakeLogger(logger)
 }
 
 // LocalPort implements [StackNode].

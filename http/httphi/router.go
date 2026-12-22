@@ -61,7 +61,7 @@ type Router struct {
 	exchs    []Exchange
 	freeList *Exchange
 
-	log *slog.Logger
+	log internal.Logger
 }
 
 // job is a connection waiting on an exchange for a worker goroutine to serve it.
@@ -164,7 +164,7 @@ func (r *Router) Configure(mux Mux, cfg RouterConfig) error {
 	r.reqBuf = cfg.RequestHeaderBufferSize
 	r.respBuf = cfg.ResponseHeaderMinBufferSize
 	r.mux = mux
-	r.log = cfg.Logger
+	r.log = internal.MakeLogger(cfg.Logger)
 	maxPathValues := mux.MaxPathValues()
 	if maxPathValues < 0 {
 		return errors.New("Mux paths must be registered before configuring Router")
@@ -379,9 +379,9 @@ func (r *Router) getExchLocked(conn conn) (exch *Exchange) {
 }
 
 func (r *Router) error(msg string, attrs ...slog.Attr) {
-	internal.LogAttrs(r.log, slog.LevelError, msg, attrs...)
+	internal.LogAttrs(r.log.Slog(), slog.LevelError, msg, attrs...)
 }
 
 func (r *Router) info(msg string, attrs ...slog.Attr) {
-	internal.LogAttrs(r.log, slog.LevelInfo, msg, attrs...)
+	internal.LogAttrs(r.log.Slog(), slog.LevelInfo, msg, attrs...)
 }

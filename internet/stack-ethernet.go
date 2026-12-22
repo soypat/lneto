@@ -163,7 +163,7 @@ DROP:
 	// Frames not addressed to us are routine noise on a shared LAN (multicast/
 	// broadcast spam). Log at debug so a production logger at info level gates it
 	// out instead of allocating slog attrs per dropped packet.
-	if internal.LogEnabled(ls.handlers.logger.log, slog.LevelDebug) {
+	if internal.LogEnabled(ls.handlers.logger.log.Slog(), slog.LevelDebug) {
 		ls.handlers.debug("LinkStack:drop-packet", internal.SlogAddr6("dsthw", dstaddr), slog.Uint64("ethertype", uint64(efrm.EtherTypeOrSize())))
 	}
 	return lneto.ErrPacketDrop

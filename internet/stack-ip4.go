@@ -40,7 +40,7 @@ func (stackip4 *StackIPv4) Protocol() uint64 {
 func (stackip4 *StackIPv4) LocalPort() uint16 { return 0 }
 
 func (stackip4 *StackIPv4) SetLogger(logger *slog.Logger) {
-	stackip4.stackip4.handlers.log = logger
+	stackip4.stackip4.handlers.log = internal.MakeLogger(logger)
 }
 
 func (stackip4 *StackIPv4) Demux(carrierData []byte, offset int) error {
@@ -163,7 +163,7 @@ func (si4 *stackip4) demux4(carrierData []byte, offset int) error {
 	// nodeIdx := getNodeByProto(sb.handlers, uint16(proto))
 	if node == nil {
 		// Drop packet.
-		if internal.LogEnabled(si4.handlers.log, slog.LevelInfo) { // String allocates for unnamed protocols.
+		if internal.LogEnabled(si4.handlers.log.Slog(), slog.LevelInfo) { // String allocates for unnamed protocols.
 			si4.handlers.info("ip:demux.drop", internal.SlogAddr4("dstaddr", ifrm.DestinationAddr()), slog.String("proto", ifrm.Protocol().String()))
 		}
 		return lneto.ErrPacketDrop

@@ -37,7 +37,7 @@ func (stackip6 *StackIPv6) Protocol() uint64 {
 func (stackip6 *StackIPv6) LocalPort() uint16 { return 0 }
 
 func (stackip6 *StackIPv6) SetLogger(logger *slog.Logger) {
-	stackip6.stackip6.handlers.log = logger
+	stackip6.stackip6.handlers.log = internal.MakeLogger(logger)
 }
 
 func (stackip6 *StackIPv6) Demux(carrierData []byte, offset int) error {
@@ -109,7 +109,7 @@ func (si6 *stackip6) demux6(carrierData []byte, offset int) error {
 	proto := ifrm.NextHeader()
 	node := si6.handlers.nodeByProto(uint16(proto))
 	if node == nil {
-		if internal.LogEnabled(si6.handlers.log, slog.LevelInfo) { // String allocates for unnamed protocols.
+		if internal.LogEnabled(si6.handlers.log.Slog(), slog.LevelInfo) { // String allocates for unnamed protocols.
 			si6.handlers.info("ip6:demux.drop", slog.String("proto", proto.String()))
 		}
 		return lneto.ErrPacketDrop

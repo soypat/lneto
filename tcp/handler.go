@@ -79,8 +79,8 @@ func (h *Handler) reset(localPort, remotePort uint16, iss Value) {
 
 // SetLoggers sets the [slog.Logger] for the Handler and internal [ControlBlock].
 func (h *Handler) SetLoggers(handler, scb *slog.Logger) {
-	h.logger.log = handler
-	h.scb.logger.log = scb
+	h.logger.log = internal.MakeLogger(handler)
+	h.scb.logger.log = internal.MakeLogger(scb)
 }
 
 // ConnectionID returns the stack registration identifier. It changes every time the connection
