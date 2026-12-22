@@ -63,7 +63,7 @@ func (tcb *ControlBlock) rcvSynRcvd(seg Segment) (pending Flags, err error) {
 		return 0, err
 	}
 	tcb.newState(StateEstablished)
-	return 0, nil
+	return tcb.rcvEstablished(seg) // Text and FIN of the ACK, as in ESTABLISHED (RFC 9293 §3.10.7.4).
 }
 
 func (tcb *ControlBlock) rcvEstablished(seg Segment) (pending Flags, err error) {

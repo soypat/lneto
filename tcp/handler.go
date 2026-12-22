@@ -495,7 +495,7 @@ func (h *Handler) Send(b []byte) (int, error) {
 				rtxAt, rtx = rtxFrom, true
 			}
 		}
-		if o, _ := tfrm.OffsetAndFlags(); o > offset && int(o)*4 < len(b) {
+		if o, _ := tfrm.OffsetAndFlags(); o > offset && int(o)*4 <= len(b) {
 			offset = o
 		}
 	}

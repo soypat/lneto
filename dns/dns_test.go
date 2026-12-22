@@ -347,19 +347,29 @@ func TestDecodeMessageSkipTruncated(t *testing.T) {
 
 // CNAME data that is not a name is refused (RFC 1035 §3.3.1).
 // Was kept raw: its pointer, re-encoded, pointed into another message. lfuzzo found.
-func TestResourceDecodeBadCNAME(t *testing.T) {
+// A name not ending at RDLENGTH was taken: the next record decoded from inside it.
+func TestResourceDecodeCNAME(t *testing.T) {
 	// ID 0x3030 puts a label of 48 octets at offset 1.
 	hdr := []byte{0x30, 0x30, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0}
-	for _, data := range []string{
-		"\xc0\x01", // Pointer to a label past the end.
-		"\xc0\xff", // Pointer past the end.
-		"\x05a",    // Label past the end.
+	for _, tc := range []struct {
+		name    string
+		data    string
+		rdlen   byte
+		wantErr bool
+	}{
+		{"label", "\x01a\x00", 3, false},
+		{"pointer to the owner", "\xc0\x0c", 2, false},
+		{"pointer to a label past the end", "\xc0\x01", 2, true},
+		{"pointer past the end", "\xc0\xff", 2, true},
+		{"label past the end", "\x05a", 2, true},
+		{"name past RDLENGTH", "\x01a\x00", 1, true},
+		{"octets after the name", "\x00\x00", 2, true},
 	} {
-		msg := append(hdr[:len(hdr):len(hdr)], 0, 0, byte(TypeCNAME), 0, 1, 0, 0, 0, 0, 0, byte(len(data)))
-		msg = append(msg, data...)
+		msg := append(hdr[:len(hdr):len(hdr)], 0, 0, byte(TypeCNAME), 0, 1, 0, 0, 0, 0, 0, tc.rdlen)
+		msg = append(msg, tc.data...)
 		var r Resource
-		if _, err := r.Decode(msg, SizeHeader); err == nil {
-			t.Errorf("data %q: decoded as % x", data, r.RawData())
+		if _, err := r.Decode(msg, SizeHeader); (err != nil) != tc.wantErr {
+			t.Errorf("%s: decoded as % x, %v", tc.name, r.RawData(), err)
 		}
 	}
 }
