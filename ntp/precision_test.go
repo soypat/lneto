@@ -65,19 +65,35 @@ func TestPrecisionLog2(t *testing.T) {
 		check(max(rng.Int63()>>rng.Intn(63), 1))
 	}
 	check(math.MaxInt64)
-	// A clock that did not advance is treated as 1ns.
-	for _, avg := range []int64{0, -1, math.MinInt64} {
-		if got, want := precisionLog2(avg), floatPrecision(1); got != want {
-			t.Errorf("precisionLog2(%d)=%d, want %d", avg, got, want)
-		}
-	}
 }
 
 func TestCalculateSystemPrecision(t *testing.T) {
-	var now int64
-	clock := func() int64 { now += 100; return now } // 100ns per reading.
-	var buf [16]int64
-	if got := CalculateSystemPrecision(clock, buf[:]); got != -23 {
-		t.Fatalf("got precision %d, want -23", got)
+	// The clock takes read nanoseconds to read and shows time in steps of tick.
+	tests := []struct {
+		name       string
+		read, tick int64
+		want       int8
+	}{
+		{name: "limited by reading time", read: 100, tick: 1, want: -23},
+		{name: "microsecond tick", read: 100, tick: 1_000, want: -19},
+		{name: "millisecond tick", read: 100, tick: 1_000_000, want: -9},
+		{name: "stopped", read: 0, tick: 1, want: 0},
+		{name: "running backwards", read: -100, tick: 1, want: 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// The result must not depend on where in the readings the tick lands.
+			for phase := range int64(10) {
+				now := tt.tick - phase*tt.read
+				clock := func() int64 {
+					now += tt.read
+					return now / tt.tick * tt.tick
+				}
+				var buf [4]int64 // As used by xnet.StackAsync.
+				if got := CalculateSystemPrecision(clock, buf[:]); got != tt.want {
+					t.Fatalf("phase %d: got precision %d, want %d", phase, got, tt.want)
+				}
+			}
+		})
 	}
 }

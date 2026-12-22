@@ -296,30 +296,52 @@ func (d Date) Time() (time.Time, error) {
 	return baseTime.Add(off), nil
 }
 
-// CalculateSystemPrecision calculates the NTP system precision for a time source.
+// CalculateSystemPrecision calculates the NTP system precision for a time source:
+// the smallest step seen between consecutive readings, as in RFC 5905 section 7.3.
 // If the time source is nil the default static call to [time.Now]->[time.Time.UnixNano] is used.
+//
+// The time source is read len(iters) times. If it did not advance during those
+// readings its step is longer than they took, so it is read further until it does.
+// The result for a time source that never advances is 0, a precision of one second.
 func CalculateSystemPrecision(nowNano func() int64, iters []int64) int8 {
-	maxIter := len(iters)
 	if nowNano == nil {
-		for i := range maxIter {
-			iters[i] = time.Now().UnixNano()
-		}
-	} else {
-		for i := range maxIter {
-			iters[i] = nowNano()
+		nowNano = unixNano
+	}
+	// Fill iters before looking at the readings to keep them close together.
+	for i := range iters {
+		iters[i] = nowNano()
+	}
+	var step int64
+	for i := 1; i < len(iters); i++ {
+		d := iters[i] - iters[i-1]
+		if d > 0 && (step == 0 || d < step) {
+			step = d
 		}
 	}
-	avg := (iters[maxIter-1] - iters[0]) / int64(maxIter)
-	return precisionLog2(avg)
+	// Bounded so that a stopped clock does not hang the caller. The bound covers
+	// a clock with a 1ms step which takes 4ns to read.
+	const maxReads = 1 << 18
+	last := nowNano()
+	for i := 0; step <= 0 && i < maxReads; i++ {
+		now := nowNano()
+		step = now - last
+		last = now
+	}
+	if step <= 0 {
+		return 0
+	}
+	return precisionLog2(step)
 }
 
-// precisionLog2 returns int8(math.Log2(avg/1e9)), the base-2 logarithm of a
-// duration of avg nanoseconds in seconds truncated toward zero, using integer
+func unixNano() int64 { return time.Now().UnixNano() }
+
+// precisionLog2 returns int8(math.Log2(step/1e9)), the base-2 logarithm of a
+// duration of step nanoseconds in seconds truncated toward zero, using integer
 // bit math so that no floating point logarithm is linked into small binaries.
-// A non-positive avg, a clock that did not advance, is treated as 1ns.
-func precisionLog2(avg int64) int8 {
+// step must be positive.
+func precisionLog2(step int64) int8 {
 	const second = uint64(time.Second)
-	v := uint64(max(avg, 1))
+	v := uint64(step)
 	if v < second {
 		// Truncating a negative logarithm rounds it up: find the largest n
 		// for which v<<n does not exceed a second; the result is -n.
