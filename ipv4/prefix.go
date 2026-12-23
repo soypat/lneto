@@ -68,6 +68,14 @@ func (p Prefix) Contains(addr [4]byte) bool {
 	return p.addr&mask == addr2bits(addr)&mask
 }
 
+// ContainsHost reports whether p includes addr and addr is neither the network nor the broadcast address of p.
+// A /31 or /32 has neither, see RFC 3021.
+func (p Prefix) ContainsHost(addr [4]byte) bool {
+	hostMask := ^p.bitmask()
+	host := addr2bits(addr) & hostMask
+	return p.Contains(addr) && (p.Bits() > 30 || host != 0 && host != hostMask)
+}
+
 // Masked returns the Prefix with address bits outside of the prefix masked to zero.
 func (p Prefix) Masked() Prefix {
 	return Prefix{addr: p.addrBitmasked(), bitsPlusOne: p.bitsPlusOne}

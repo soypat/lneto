@@ -53,8 +53,9 @@ func (state ClientState) HasIP() bool {
 type LeaseStep uint8
 
 const (
+	leaseUndefined LeaseStep = iota // undefined
 	// Lease does not expire: nothing to do.
-	LeaseKeep LeaseStep = iota // keep
+	LeaseKeep // keep
 	// Extend lease with the server that granted it. See [Client.BeginRenew].
 	LeaseRenew // renew
 	// Extend lease with any server. See [Client.BeginRebind].
@@ -62,6 +63,7 @@ const (
 	// Lease expired: stop using the address and obtain a new one. See [Client.BeginRequest].
 	LeaseRestart // restart
 	// A new lease is being requested: wait for a reply. See [Client.Retransmit].
+	// Also suits a lease being released, see [Client.Releasing].
 	LeaseAwait // await
 )
 

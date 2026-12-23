@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/soypat/lneto"
+	"github.com/soypat/lneto/dhcp/dhcpv4"
 	"github.com/soypat/lneto/dns"
 	"github.com/soypat/lneto/ethernet"
 	"github.com/soypat/lneto/x/xnet"
@@ -85,17 +86,17 @@ func run(ctx context.Context, stack *xnet.StackAsync) error {
 	// and more stateful code.
 	go stackLoop(ctx, stack)
 	rstack := stack.StackRetrying(stackBackoff)
-	var results xnet.DHCPResults
-	err = rstack.DoDHCPv4(ctx, &results, xnet.DHCPv4Config{}, protoTimeout, protoRetries)
+	var lease dhcpv4.Lease
+	err = rstack.DoDHCPv4(ctx, &lease, xnet.DHCPv4Config{}, protoTimeout, protoRetries)
 	if err != nil {
 		return makeMsgErr("doing DHCP", err)
 	}
-	err = stack.AssimilateDHCPResults(&results)
+	err = stack.AssimilateDHCPv4(&lease)
 	if err != nil {
 		return makeMsgErr("assimilating DHCP", err)
 	}
-	if results.Router.IsValid() { // Without router only the local subnet is reachable.
-		gateway, err := rstack.DoResolveHardwareAddress6(results.Router, protoTimeout, protoRetries)
+	if router, ok := lease.RouterAddr(); ok { // Without router only the local subnet is reachable.
+		gateway, err := rstack.DoResolveHardwareAddress6(netip.AddrFrom4(router), protoTimeout, protoRetries)
 		if err != nil {
 			return makeMsgErr("resolving Router MAC", err)
 		}
@@ -128,7 +129,7 @@ func run(ctx context.Context, stack *xnet.StackAsync) error {
 		TCPPool: tcpPool,
 	})
 
-	laddr := net.TCPAddrFromAddrPort(netip.AddrPortFrom(netip.AddrFrom4(results.AssignedAddr4), 80))
+	laddr := net.TCPAddrFromAddrPort(netip.AddrPortFrom(netip.AddrFrom4(stack.Addr4()), 80))
 	// raddr := net.TCPAddr{} // If active (client) connection then set raddr in which case a net.Conn type is returned.
 	const sockstream = 0x1
 	c, err := gostack.Socket(ctx, "tcp", syscall.AF_INET, sockstream, laddr, nil)

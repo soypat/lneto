@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/soypat/lneto"
+	"github.com/soypat/lneto/dhcp/dhcpv4"
 	"github.com/soypat/lneto/dns"
 	"github.com/soypat/lneto/ethernet"
 	"github.com/soypat/lneto/http/httpraw"
@@ -244,21 +245,27 @@ func run() (err error) {
 		dhcpRetries = 2
 	)
 	timeDHCP := timer("DHCP request completed")
-	var results xnet.DHCPResults
-	err = rstack.DoDHCPv4(context.Background(), &results, xnet.DHCPv4Config{RequestedAddr: reqAddr}, dhcpTimeout, dhcpRetries)
+	var lease dhcpv4.Lease
+	err = rstack.DoDHCPv4(context.Background(), &lease, xnet.DHCPv4Config{RequestedAddr: reqAddr}, dhcpTimeout, dhcpRetries)
 	if err != nil {
 		return fmt.Errorf("DHCP failed: %w", err)
 	}
 	timeDHCP()
-	if requestedAddrSet && results.AssignedAddr4 != reqAddr {
-		return fmt.Errorf("DHCP assigned %s, not requested %s", netip.AddrFrom4(results.AssignedAddr4), netip.AddrFrom4(reqAddr))
+	assigned := lease.Addr().Addr()
+	if requestedAddrSet && assigned != reqAddr {
+		return fmt.Errorf("DHCP assigned %s, not requested %s", netip.AddrFrom4(assigned), netip.AddrFrom4(reqAddr))
 	}
 
-	err = stack.AssimilateDHCPResults(&results)
+	err = stack.AssimilateDHCPv4(&lease)
 	if err != nil {
-		return fmt.Errorf("assimilating DHCP results: %w", err)
+		return fmt.Errorf("assimilating DHCP lease: %w", err)
 	}
-	slog.Info("dhcp-complete", slog.String("assignedIP", string(ipv4.AppendFormatAddr(nil, results.AssignedAddr4))), slog.String("routerIP", results.Router.String()), slog.Any("DNS", results.DNSServers), slog.Any("subnet", results.Subnet.String()))
+	router, hasRouter := lease.RouterAddr()
+	var dnsIP [4]byte
+	if lease.NumDNSServers() > 0 {
+		dnsIP = lease.DNSServer(0)
+	}
+	slog.Info("dhcp-complete", slog.String("assignedIP", string(ipv4.AppendFormatAddr(nil, assigned))), slog.String("routerIP", string(ipv4.AppendFormatAddr(nil, router))), slog.String("DNS", string(ipv4.AppendFormatAddr(nil, dnsIP))), slog.Any("subnet", lease.Addr().NetipPrefix().String()))
 	const (
 		arpTimeout = 2 * time.Second
 		arpRetries = 2
@@ -267,9 +274,9 @@ func run() (err error) {
 		internetTimeout = 3 * time.Second
 		internetRetries = 2
 	)
-	if results.Router.IsValid() {
+	if hasRouter {
 		timeResolveRouterHW := timer("Router ARP resolution")
-		routerHw, err := rstack.DoResolveHardwareAddress6(results.Router, arpTimeout, arpRetries)
+		routerHw, err := rstack.DoResolveHardwareAddress6(netip.AddrFrom4(router), arpTimeout, arpRetries)
 		if err != nil {
 			return fmt.Errorf("ARP resolution of router failed: %w", err)
 		}

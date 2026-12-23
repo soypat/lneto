@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/soypat/lneto"
+	"github.com/soypat/lneto/dhcp/dhcpv4"
 	"github.com/soypat/lneto/ethernet"
 	"github.com/soypat/lneto/http/httpraw"
 	"github.com/soypat/lneto/internal"
@@ -224,19 +225,21 @@ func run() error {
 	rstack := stack.StackRetrying(stackBackoff)
 	const dhcpTimeout = 6 * time.Second
 	const dhcpRetries = 2
-	var results xnet.DHCPResults
-	err = rstack.DoDHCPv4(context.Background(), &results, xnet.DHCPv4Config{RequestedAddr: [4]byte{192, 168, 1, 96}}, dhcpTimeout, dhcpRetries)
+	var lease dhcpv4.Lease
+	err = rstack.DoDHCPv4(context.Background(), &lease, xnet.DHCPv4Config{RequestedAddr: [4]byte{192, 168, 1, 96}}, dhcpTimeout, dhcpRetries)
 	if err != nil {
 		return fmt.Errorf("DHCP failed: %w", err)
 	}
-	if err = stack.AssimilateDHCPResults(&results); err != nil {
-		return fmt.Errorf("assimilating DHCP results: %w", err)
+	if err = stack.AssimilateDHCPv4(&lease); err != nil {
+		return fmt.Errorf("assimilating DHCP lease: %w", err)
 	}
-	slog.Info("dhcp-complete", slog.String("assignedIP", string(ipv4.AppendFormatAddr(nil, results.AssignedAddr4))), slog.String("routerIP", results.Router.String()))
+	assigned := lease.Addr().Addr()
+	router, hasRouter := lease.RouterAddr()
+	slog.Info("dhcp-complete", slog.String("assignedIP", string(ipv4.AppendFormatAddr(nil, assigned))), slog.String("routerIP", string(ipv4.AppendFormatAddr(nil, router))))
 
 	// Resolve router HW and set gateway
-	if results.Router.IsValid() {
-		routerHw, err := rstack.DoResolveHardwareAddress6(results.Router, 2*time.Second, 2)
+	if hasRouter {
+		routerHw, err := rstack.DoResolveHardwareAddress6(netip.AddrFrom4(router), 2*time.Second, 2)
 		if err != nil {
 			return fmt.Errorf("ARP resolution of router failed: %w", err)
 		}
@@ -264,7 +267,7 @@ func run() error {
 
 	// Optionally run an in-memory mock client that dials the berkeley listener
 	if flagMockClient {
-		go mockClient(&stack, uint16(flagPort), results.Subnet)
+		go mockClient(&stack, uint16(flagPort), lease.Addr().NetipPrefix())
 	}
 
 	for {

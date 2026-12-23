@@ -2,6 +2,7 @@ package dhcpv4
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"net/netip"
 	"slices"
@@ -26,6 +27,8 @@ var (
 	testStackAddr = [4]byte{10, 0, 0, 9} // Set as IP source by the stack before calling Client.
 	testMAC       = [6]byte{0xde, 0xad, 0xbe, 0xef, 0xca, 0xfe}
 	testBroadcast = [4]byte{255, 255, 255, 255}
+	testMask      = []byte{255, 255, 255, 0} // Of the lease in fabricated replies.
+	testPrefix    = ipv4.PrefixFrom(testLeaseAddr, 24)
 )
 
 // clientTester drives a [Client] against fabricated server replies.
@@ -56,6 +59,7 @@ type serverMsg struct {
 	yiaddr   [4]byte
 	giaddr   [4]byte // Relay agent.
 	serverID []byte
+	mask     []byte // Subnet mask option data, omitted if nil.
 	options  []byte // Appended raw.
 }
 
@@ -170,6 +174,9 @@ func (ct *clientTester) receive(msg serverMsg) error {
 	if msg.serverID != nil {
 		n += writeOption(opts[n:], OptServerIdentification, msg.serverID...)
 	}
+	if msg.mask != nil {
+		n += writeOption(opts[n:], OptSubnetMask, msg.mask...)
+	}
 	n += copy(opts[n:], msg.options)
 	opts[n] = byte(OptEnd)
 	return ct.cl.Demux(ct.buf[:testDHCPOff+OptionsOffset+n+1], testDHCPOff)
@@ -183,11 +190,11 @@ func (ct *clientTester) mustReceive(msg serverMsg) {
 }
 
 func offerFrom(server [4]byte, options ...byte) serverMsg {
-	return serverMsg{msgType: MsgOffer, yiaddr: testLeaseAddr, serverID: server[:], options: options}
+	return serverMsg{msgType: MsgOffer, yiaddr: testLeaseAddr, serverID: server[:], mask: testMask, options: options}
 }
 
 func ackFrom(server [4]byte, options ...byte) serverMsg {
-	return serverMsg{msgType: MsgAck, yiaddr: testLeaseAddr, serverID: server[:], options: options}
+	return serverMsg{msgType: MsgAck, yiaddr: testLeaseAddr, serverID: server[:], mask: testMask, options: options}
 }
 
 func nakFrom(server [4]byte) serverMsg {
@@ -233,9 +240,13 @@ func TestClient_Receive(t *testing.T) {
 		{name: "selecting/ack", start: toSelecting, msg: ackFrom(testServer1), wantErr: drop, wantState: StateSelecting},
 		{name: "selecting/nak", start: toSelecting, msg: nakFrom(testServer1), wantErr: drop, wantState: StateSelecting},
 		{name: "selecting/offer no server id", start: toSelecting, wantErr: drop, wantState: StateSelecting,
-			msg: serverMsg{msgType: MsgOffer, yiaddr: testLeaseAddr}},
+			msg: with(offerFrom(testServer1), func(m *serverMsg) { m.serverID = nil })},
 		{name: "selecting/offer no address", start: toSelecting, wantErr: drop, wantState: StateSelecting,
-			msg: serverMsg{msgType: MsgOffer, serverID: testServer1[:]}},
+			msg: with(offerFrom(testServer1), func(m *serverMsg) { m.yiaddr = [4]byte{} })},
+		{name: "selecting/offer no mask", start: toSelecting, wantErr: drop, wantState: StateSelecting,
+			msg: with(offerFrom(testServer1), func(m *serverMsg) { m.mask = nil })},
+		{name: "selecting/offer subnet broadcast address", start: toSelecting, wantErr: drop, wantState: StateSelecting,
+			msg: with(offerFrom(testServer1), func(m *serverMsg) { m.yiaddr = [4]byte{192, 0, 2, 255} })},
 		{name: "selecting/offer loopback address", start: toSelecting, wantErr: drop, wantState: StateSelecting,
 			msg: with(offerFrom(testServer1), func(m *serverMsg) { m.yiaddr = [4]byte{127, 0, 0, 1} })},
 		{name: "selecting/offer server address", start: toSelecting, wantErr: drop, wantState: StateSelecting,
@@ -244,9 +255,25 @@ func TestClient_Receive(t *testing.T) {
 
 		{name: "requesting/ack", start: toRequesting, msg: ackFrom(testServer1), wantState: StateBound, wantServer: testServer1},
 		{name: "requesting/ack no server id", start: toRequesting, wantState: StateBound, wantServer: testServer1,
-			msg: serverMsg{msgType: MsgAck, yiaddr: testLeaseAddr}},
+			msg: with(ackFrom(testServer1), func(m *serverMsg) { m.serverID = nil })},
 		{name: "requesting/ack no address", start: toRequesting, wantErr: drop, wantState: StateRequesting, wantServer: testServer1,
-			msg: serverMsg{msgType: MsgAck, serverID: testServer1[:]}},
+			msg: with(ackFrom(testServer1), func(m *serverMsg) { m.yiaddr = [4]byte{} })},
+		{name: "requesting/ack no mask", start: toRequesting, wantErr: drop, wantState: StateRequesting, wantServer: testServer1,
+			msg: with(ackFrom(testServer1), func(m *serverMsg) { m.mask = nil })},
+		{name: "requesting/ack zero mask", start: toRequesting, wantErr: drop, wantState: StateRequesting, wantServer: testServer1,
+			msg: with(ackFrom(testServer1), func(m *serverMsg) { m.mask = []byte{0, 0, 0, 0} })},
+		{name: "requesting/ack mask with gap", start: toRequesting, wantErr: drop, wantState: StateRequesting, wantServer: testServer1,
+			msg: with(ackFrom(testServer1), func(m *serverMsg) { m.mask = []byte{255, 255, 255, 1} })},
+		{name: "requesting/ack inverted mask", start: toRequesting, wantErr: drop, wantState: StateRequesting, wantServer: testServer1,
+			msg: with(ackFrom(testServer1), func(m *serverMsg) { m.mask = []byte{0, 0, 0, 255} })},
+		{name: "requesting/ack short mask", start: toRequesting, wantErr: drop, wantState: StateRequesting, wantServer: testServer1,
+			msg: with(ackFrom(testServer1), func(m *serverMsg) { m.mask = []byte{255, 255, 255} })},
+		{name: "requesting/ack second mask invalid", start: toRequesting, wantErr: drop, wantState: StateRequesting, wantServer: testServer1,
+			msg: ackFrom(testServer1, byte(OptSubnetMask), 4, 255, 0, 255, 0)},
+		{name: "requesting/ack subnet network address", start: toRequesting, wantErr: drop, wantState: StateRequesting, wantServer: testServer1,
+			msg: with(ackFrom(testServer1), func(m *serverMsg) { m.yiaddr = [4]byte{192, 0, 2, 0} })},
+		{name: "requesting/ack subnet broadcast address", start: toRequesting, wantErr: drop, wantState: StateRequesting, wantServer: testServer1,
+			msg: with(ackFrom(testServer1), func(m *serverMsg) { m.yiaddr = [4]byte{192, 0, 2, 255} })},
 		{name: "requesting/ack broadcast address", start: toRequesting, wantErr: drop, wantState: StateRequesting, wantServer: testServer1,
 			msg: with(ackFrom(testServer1), func(m *serverMsg) { m.yiaddr = testBroadcast })},
 		{name: "requesting/ack multicast address", start: toRequesting, wantErr: drop, wantState: StateRequesting, wantServer: testServer1,
@@ -254,7 +281,7 @@ func TestClient_Receive(t *testing.T) {
 		{name: "requesting/ack this network address", start: toRequesting, wantErr: drop, wantState: StateRequesting, wantServer: testServer1,
 			msg: with(ackFrom(testServer1), func(m *serverMsg) { m.yiaddr = [4]byte{0, 0, 0, 5} })},
 		{name: "requesting/ack server address", start: toRequesting, wantErr: drop, wantState: StateRequesting, wantServer: testServer1,
-			msg: serverMsg{msgType: MsgAck, yiaddr: testServer1}},
+			msg: with(ackFrom(testServer1), func(m *serverMsg) { m.serverID, m.yiaddr = nil, testServer1 })},
 		{name: "requesting/ack other server", start: toRequesting, msg: ackFrom(testServer2), wantErr: drop, wantState: StateRequesting, wantServer: testServer1},
 		{name: "requesting/nak", start: toRequesting, msg: nakFrom(testServer1), wantState: StateClosed},
 		{name: "requesting/nak other server", start: toRequesting, msg: nakFrom(testServer2), wantErr: drop, wantState: StateRequesting, wantServer: testServer1},
@@ -266,6 +293,8 @@ func TestClient_Receive(t *testing.T) {
 
 		{name: "renewing/ack", start: toRenewing, msg: ackFrom(testServer1), wantState: StateBound, wantServer: testServer1},
 		{name: "renewing/ack other server", start: toRenewing, msg: ackFrom(testServer2), wantErr: drop, wantState: StateRenewing, wantServer: testServer1},
+		{name: "renewing/ack no mask", start: toRenewing, wantErr: drop, wantState: StateRenewing, wantServer: testServer1,
+			msg: with(ackFrom(testServer1), func(m *serverMsg) { m.mask = nil })},
 		{name: "renewing/nak", start: toRenewing, msg: nakFrom(testServer1), wantState: StateClosed},
 		{name: "renewing/stale xid", start: toRenewing, wantErr: drop, wantState: StateRenewing, wantServer: testServer1,
 			msg: with(ackFrom(testServer1), func(m *serverMsg) { m.xid = testXID })},
@@ -300,10 +329,10 @@ func TestClient_Receive(t *testing.T) {
 			if server, ok := ct.cl.ServerAddr(); server != tc.wantServer || ok != (tc.wantServer != [4]byte{}) {
 				t.Errorf("got server %v ok=%v, want %v", server, ok, tc.wantServer)
 			}
-			if addr, ok := ct.cl.AssignedAddr(); tc.wantState == StateClosed && (ok || addr != [4]byte{}) {
-				t.Errorf("address %v kept after NAK", addr)
-			} else if tc.wantState.HasIP() && (!ok || addr != testLeaseAddr) {
-				t.Errorf("got address %v ok=%v, want %v", addr, ok, testLeaseAddr)
+			if addr := ct.cl.AssignedAddr(); tc.wantState == StateClosed && addr != (ipv4.Prefix{}) {
+				t.Errorf("address %v kept after NAK", addr.NetipPrefix())
+			} else if tc.wantState.HasIP() && addr != testPrefix {
+				t.Errorf("got address %v, want %v", addr.NetipPrefix(), testPrefix.NetipPrefix())
 			}
 			// Stack registration must end along with the exchange and not before.
 			wantEnd := prevState != tc.wantState && (tc.wantState == StateBound || tc.wantState == StateClosed)
@@ -519,9 +548,9 @@ func TestClient_RetransmitOtherExchange(t *testing.T) {
 func TestClient_Lease(t *testing.T) {
 	type lease struct {
 		router             [4]byte
-		gateway            netip.Addr // Relay agent. Invalid if none.
-		subnet             ipv4.Prefix
-		dns, ntp           []netip.Addr
+		gateway            netip.Addr  // Relay agent. Invalid if none.
+		addr               ipv4.Prefix // Zero is testPrefix.
+		dns, ntp           [][4]byte
 		renew, rebind, end uint32
 	}
 	option := func(opt OptNum, data ...byte) []byte {
@@ -533,11 +562,11 @@ func TestClient_Lease(t *testing.T) {
 		return dst[:]
 	}
 	// servers returns the n addresses base.1, base.2 ...
-	servers := func(base byte, n int) (data []byte, addrs []netip.Addr) {
+	servers := func(base byte, n int) (data []byte, addrs [][4]byte) {
 		for i := range n {
 			addr := [4]byte{base, 0, 0, byte(i + 1)}
 			data = append(data, addr[:]...)
-			addrs = append(addrs, netip.AddrFrom4(addr))
+			addrs = append(addrs, addr)
 		}
 		return data, addrs
 	}
@@ -550,6 +579,7 @@ func TestClient_Lease(t *testing.T) {
 	tests := []struct {
 		name              string
 		offer, ack, renew []byte  // Options. Nil renew skips renewal.
+		ackMask           []byte  // Nil is testMask.
 		giaddr            [4]byte // Of ack.
 		want              lease
 	}{
@@ -565,12 +595,10 @@ func TestClient_Lease(t *testing.T) {
 		{name: "many routers", ack: option(OptRouter, append(testServer1[:], testServer2[:]...)...), want: lease{router: testServer1}},
 		{name: "bad address lengths", ack: slices.Concat(option(OptRouter, 1, 2, 3), option(OptDNSServers, 1, 2, 3, 4, 5), option(OptNTPServersAddresses, 1))},
 		{name: "relay agent", giaddr: testRelay, want: lease{gateway: netip.AddrFrom4(testRelay)}},
-		{name: "subnet mask", ack: option(OptSubnetMask, 255, 255, 254, 0), want: lease{subnet: ipv4.PrefixFrom(testLeaseAddr, 23)}},
-		{name: "host subnet mask", ack: option(OptSubnetMask, 255, 255, 255, 255), want: lease{subnet: ipv4.PrefixFrom(testLeaseAddr, 32)}},
-		{name: "zero subnet mask", ack: option(OptSubnetMask, 0, 0, 0, 0)},
-		{name: "subnet mask with gap", ack: option(OptSubnetMask, 255, 255, 255, 1)},
-		{name: "inverted subnet mask", ack: option(OptSubnetMask, 0, 0, 0, 255)},
-		{name: "renewal replaces lease", ack: slices.Concat(full, option(OptSubnetMask, 255, 255, 255, 0), option(OptNTPServersAddresses, ntp10...)),
+		{name: "subnet mask", ackMask: []byte{255, 255, 254, 0}, want: lease{addr: ipv4.PrefixFrom(testLeaseAddr, 23)}},
+		{name: "host subnet mask", ackMask: []byte{255, 255, 255, 255}, want: lease{addr: ipv4.PrefixFrom(testLeaseAddr, 32)}},
+		{name: "ack mask overrides offer", offer: option(OptSubnetMask, 255, 255, 0, 0), want: lease{addr: testPrefix}},
+		{name: "renewal replaces lease", ack: slices.Concat(full, option(OptNTPServersAddresses, ntp10...)),
 			renew: slices.Concat(option(OptDNSServers, dns10...), seconds(OptIPAddressLeaseTime, 800)),
 			want:  lease{dns: dns10Addrs[:maxDNSServers], end: 800}},
 	}
@@ -582,23 +610,41 @@ func TestClient_Lease(t *testing.T) {
 			ct.send()
 			ack := ackFrom(testServer1, tc.ack...)
 			ack.giaddr = tc.giaddr
+			if tc.ackMask != nil {
+				ack.mask = tc.ackMask
+			}
 			ct.mustReceive(ack)
 			if tc.renew != nil {
 				ct.renew()
 				ct.send()
 				ct.mustReceive(ackFrom(testServer1, tc.renew...))
 			}
-			got := lease{subnet: ct.cl.SubnetPrefix(), dns: ct.cl.AppendDNSServers(nil), ntp: ct.cl.AppendNTPServers(nil),
-				renew: ct.cl.RenewalSeconds(), rebind: ct.cl.RebindingSeconds(), end: ct.cl.IPLeaseSeconds()}
-			got.router, _ = ct.cl.RouterAddr()
-			if gateway, ok := ct.cl.GatewayAddr(); ok {
+			var l Lease
+			if !ct.cl.Lease(&l) {
+				t.Fatal("no lease after ACK")
+			} else if server, ok := l.ServerAddr(); !ok || server != testServer1 {
+				t.Errorf("got server %v ok=%v, want %v", server, ok, testServer1)
+			}
+			got := lease{addr: l.Addr(), dns: l.AppendDNSServers(nil), ntp: l.AppendNTPServers(nil),
+				renew: l.RenewalSeconds(), rebind: l.RebindingSeconds(), end: l.IPLeaseSeconds()}
+			got.router, _ = l.RouterAddr()
+			if gateway, ok := l.GatewayAddr(); ok {
 				got.gateway = netip.AddrFrom4(gateway)
 			}
+			if l.NumDNSServers() != len(got.dns) || l.NumNTPServers() != len(got.ntp) {
+				t.Errorf("got %d DNS and %d NTP servers, appended %d and %d", l.NumDNSServers(), l.NumNTPServers(), len(got.dns), len(got.ntp))
+			}
+			defer func() {
+				ct.cl.Abort()
+				if ct.cl.Lease(&l) || l != (Lease{}) {
+					t.Errorf("after abort: got lease %+v", l)
+				}
+			}()
 			if got.router != tc.want.router || got.gateway != tc.want.gateway || !slices.Equal(got.dns, tc.want.dns) || !slices.Equal(got.ntp, tc.want.ntp) {
 				t.Errorf("addresses:\n got %+v\nwant %+v", got, tc.want)
 			}
-			if got.subnet != tc.want.subnet {
-				t.Errorf("got subnet %s, want %s", got.subnet.NetipPrefix(), tc.want.subnet.NetipPrefix())
+			if want := cmp.Or(tc.want.addr, testPrefix); got.addr != want {
+				t.Errorf("got leased address %s, want %s", got.addr.NetipPrefix(), want.NetipPrefix())
 			}
 			if got.renew != tc.want.renew || got.rebind != tc.want.rebind || got.end != tc.want.end {
 				t.Errorf("times:\n got %+v\nwant %+v", got, tc.want)
@@ -805,7 +851,7 @@ func TestClient_Begin(t *testing.T) {
 			if !newRegistration {
 				t.Error("previous registration still valid")
 			}
-			if _, ok := ct.cl.AssignedAddr(); ok != tc.wantState.HasIP() {
+			if ok := ct.cl.AssignedAddr().IsValid(); ok != tc.wantState.HasIP() {
 				t.Errorf("address assigned=%v in state %s", ok, tc.wantState)
 			}
 		})
@@ -824,7 +870,7 @@ func TestClient_Abort(t *testing.T) {
 		if _, ok := ct.cl.Peek(0); ok {
 			t.Error("zero xid is never an exchange")
 		}
-		if _, ok := ct.cl.AssignedAddr(); ok || ct.cl.State() != StateClosed {
+		if ct.cl.AssignedAddr().IsValid() || ct.cl.State() != StateClosed {
 			t.Errorf("lease kept after abort: state %s", ct.cl.State())
 		}
 		if ct.cl.ConnectionID().Load() == prevConnID {

@@ -8,8 +8,6 @@ package dhcpv4
 
 import (
 	"testing"
-
-	"github.com/soypat/lneto/ipv4"
 )
 
 // hideClientID replaces the client identifier of a message with an option ignored by the server.
@@ -104,9 +102,8 @@ func TestServerChaddrLookup_NoClientID(t *testing.T) {
 	svAddr := [4]byte{192, 168, 4, 1}
 	var sv Server
 	sv.Configure(ServerConfig{
-		ServerAddr: svAddr,
-		Gateway:    svAddr,
-		Subnet:     ipv4.PrefixFrom(svAddr, 24),
+		ServerAddr:  svAddr,
+		LeaseConfig: LeaseConfig{SubnetBits: 24, Router: svAddr, LeaseSeconds: 3600},
 	})
 
 	chaddr := [6]byte{0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff}
@@ -122,9 +119,8 @@ func TestServerChaddrLookup_MultipleClientsNoClientID(t *testing.T) {
 	svAddr := [4]byte{192, 168, 4, 1}
 	var sv Server
 	sv.Configure(ServerConfig{
-		ServerAddr: svAddr,
-		Gateway:    svAddr,
-		Subnet:     ipv4.PrefixFrom(svAddr, 24),
+		ServerAddr:  svAddr,
+		LeaseConfig: LeaseConfig{SubnetBits: 24, Router: svAddr, LeaseSeconds: 3600},
 	})
 
 	addrs := make([][4]byte, 4)
@@ -152,8 +148,8 @@ func TestServerCiaddrFallback(t *testing.T) {
 	const xid = uint32(0xaabbccdd)
 	var sv Server
 	sv.Configure(ServerConfig{
-		ServerAddr: svAddr,
-		Subnet:     ipv4.PrefixFrom(svAddr, 24),
+		ServerAddr:  svAddr,
+		LeaseConfig: LeaseConfig{SubnetBits: 24, LeaseSeconds: 3600},
 	})
 
 	// DORA with an explicit ClientID — server keys the entry by that string.
@@ -198,8 +194,8 @@ func TestServerOfferPatchesEthernetDst(t *testing.T) {
 	clChaddr := [6]byte{0x02, 0x03, 0x04, 0x05, 0x06, 0x07}
 	var sv Server
 	sv.Configure(ServerConfig{
-		ServerAddr: svAddr,
-		Subnet:     ipv4.PrefixFrom(svAddr, 24),
+		ServerAddr:  svAddr,
+		LeaseConfig: LeaseConfig{SubnetBits: 24, LeaseSeconds: 3600},
 	})
 
 	var cl Client

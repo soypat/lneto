@@ -10,8 +10,8 @@ import (
 
 func testServerConfig(svAddr [4]byte) ServerConfig {
 	return ServerConfig{
-		ServerAddr: svAddr,
-		Subnet:     ipv4.PrefixFrom(svAddr, 24),
+		ServerAddr:  svAddr,
+		LeaseConfig: LeaseConfig{SubnetBits: 24, LeaseSeconds: 3600},
 	}
 }
 
@@ -128,7 +128,7 @@ func TestServer_ExtendLease(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			st := serverTester{t: t}
 			st.bind(RequestConfig{})
-			addr, _ := st.cl.AssignedAddr()
+			addr := st.cl.AssignedAddr().Addr()
 			for i := range tc.lost + tc.queued {
 				if err := tc.begin(&st.cl, testXID+1+uint32(i)); err != nil {
 					t.Fatal(err)
@@ -312,7 +312,7 @@ func TestServer_RelayAgent(t *testing.T) {
 	for _, relay := range [][4]byte{{}, testRelay} {
 		st := serverTester{t: t}
 		cfg := testServerConfig(testServer1)
-		cfg.Gateway = testServer2
+		cfg.LeaseConfig.Router = testServer2
 		st.sv.Configure(cfg)
 		st.cl.BeginRequest(testXID, RequestConfig{ClientHardwareAddr: testMAC})
 		for range 2 {
@@ -322,8 +322,10 @@ func TestServer_RelayAgent(t *testing.T) {
 				t.Errorf("%s: got relay agent %v, want %v", msgType, got, relay)
 			}
 		}
-		if router, _ := st.cl.RouterAddr(); router != cfg.Gateway {
-			t.Errorf("got router %v, want %v", router, cfg.Gateway)
+		var l Lease
+		st.cl.Lease(&l)
+		if router, _ := l.RouterAddr(); router != cfg.LeaseConfig.Router {
+			t.Errorf("got router %v, want %v", router, cfg.LeaseConfig.Router)
 		}
 	}
 }
@@ -393,7 +395,6 @@ func TestServer_LeaseTimes(t *testing.T) {
 		lease                          uint32
 		wantRenew, wantRebind, wantEnd uint32
 	}{
-		{lease: 0, wantRenew: 1800, wantRebind: 3150, wantEnd: 3600},
 		{lease: 7200, wantRenew: 3600, wantRebind: 6300, wantEnd: 7200},
 		{lease: 800_000_000, wantRenew: 400_000_000, wantRebind: 700_000_000, wantEnd: 800_000_000},
 		{lease: infinite, wantRenew: infinite / 2, wantRebind: 0xe000_0000, wantEnd: infinite},
@@ -401,12 +402,14 @@ func TestServer_LeaseTimes(t *testing.T) {
 	for _, tc := range tests {
 		st := serverTester{t: t}
 		cfg := testServerConfig(testServer1)
-		cfg.LeaseSeconds = tc.lease
+		cfg.LeaseConfig.LeaseSeconds = tc.lease
 		st.sv.Configure(cfg)
 		st.cl.BeginRequest(testXID, RequestConfig{ClientHardwareAddr: testMAC})
 		st.exchange(nil)
 		st.exchange(nil)
-		renew, rebind, end := st.cl.RenewalSeconds(), st.cl.RebindingSeconds(), st.cl.IPLeaseSeconds()
+		var l Lease
+		st.cl.Lease(&l)
+		renew, rebind, end := l.RenewalSeconds(), l.RebindingSeconds(), l.IPLeaseSeconds()
 		if renew != tc.wantRenew || rebind != tc.wantRebind || end != tc.wantEnd {
 			t.Errorf("lease %d: got T1=%d T2=%d end=%d, want T1=%d T2=%d end=%d",
 				tc.lease, renew, rebind, end, tc.wantRenew, tc.wantRebind, tc.wantEnd)
@@ -579,11 +582,13 @@ func TestServerOfferContainsOptions(t *testing.T) {
 	dnsAddr := [4]byte{8, 8, 8, 8}
 	var sv Server
 	sv.Configure(ServerConfig{
-		ServerAddr:   svAddr,
-		Gateway:      gwAddr,
-		DNS:          dnsAddr,
-		Subnet:       ipv4.PrefixFrom(svAddr, 24),
-		LeaseSeconds: 7200,
+		ServerAddr: svAddr,
+		LeaseConfig: LeaseConfig{
+			Router:       gwAddr,
+			DNS:          [][4]byte{dnsAddr},
+			SubnetBits:   24,
+			LeaseSeconds: 7200,
+		},
 	})
 
 	var cl Client
@@ -613,7 +618,8 @@ func TestServerOfferContainsOptions(t *testing.T) {
 	var gotServerID, gotRouter, gotSubnet, gotDNS [4]byte
 	var gotLease, gotRenew, gotRebind uint32
 	var foundServerID, foundRouter, foundSubnet, foundDNS, foundLease bool
-	frm.ForEachOption(func(_ int, opt OptNum, data []byte) error {
+	var routerAt, subnetAt int
+	frm.ForEachOption(func(off int, opt OptNum, data []byte) error {
 		switch opt {
 		case OptServerIdentification:
 			if len(data) == 4 {
@@ -624,11 +630,13 @@ func TestServerOfferContainsOptions(t *testing.T) {
 			if len(data) == 4 {
 				foundRouter = true
 				copy(gotRouter[:], data)
+				routerAt = off
 			}
 		case OptSubnetMask:
 			if len(data) == 4 {
 				foundSubnet = true
 				copy(gotSubnet[:], data)
+				subnetAt = off
 			}
 		case OptDNSServers:
 			if len(data) == 4 {
@@ -655,6 +663,8 @@ func TestServerOfferContainsOptions(t *testing.T) {
 	}
 	if !foundSubnet || gotSubnet != [4]byte{255, 255, 255, 0} {
 		t.Errorf("subnet: found=%v got=%v want=255.255.255.0", foundSubnet, gotSubnet)
+	} else if subnetAt > routerAt {
+		t.Error("subnet mask after router, see RFC 2132 section 3.3")
 	}
 	if !foundDNS || gotDNS != dnsAddr {
 		t.Errorf("DNS: found=%v got=%v want=%v", foundDNS, gotDNS, dnsAddr)
@@ -688,20 +698,78 @@ func TestServerEncapsulateNoPending(t *testing.T) {
 
 // TestServerConfigValidation verifies that Configure rejects invalid configurations.
 func TestServerConfigValidation(t *testing.T) {
-	var sv Server
-	err := sv.Configure(ServerConfig{
-		ServerAddr: [4]byte{192, 168, 1, 1},
-	})
-	if err == nil {
-		t.Error("expected error for zero subnet")
+	svAddr := [4]byte{192, 168, 1, 1}
+	tests := []struct {
+		name    string
+		svAddr  [4]byte
+		lease   LeaseConfig
+		wantErr bool
+	}{
+		{name: "valid", svAddr: svAddr, lease: LeaseConfig{SubnetBits: 24, LeaseSeconds: 3600}},
+		{name: "one client", svAddr: svAddr, lease: LeaseConfig{SubnetBits: 31, LeaseSeconds: 3600}},
+		{name: "no subnet", svAddr: svAddr, lease: LeaseConfig{LeaseSeconds: 3600}, wantErr: true},
+		{name: "no address to lease", svAddr: svAddr, lease: LeaseConfig{SubnetBits: 32, LeaseSeconds: 3600}, wantErr: true},
+		{name: "server address is subnet broadcast", svAddr: [4]byte{192, 168, 1, 255}, lease: LeaseConfig{SubnetBits: 24, LeaseSeconds: 3600}, wantErr: true},
+		{name: "router outside subnet", svAddr: svAddr, lease: LeaseConfig{SubnetBits: 24, Router: [4]byte{10, 0, 0, 1}, LeaseSeconds: 3600}, wantErr: true},
+		{name: "zero lease time", svAddr: svAddr, lease: LeaseConfig{SubnetBits: 24}, wantErr: true},
+		{name: "too many DNS servers", svAddr: svAddr, lease: LeaseConfig{SubnetBits: 24, DNS: make([][4]byte, 5), LeaseSeconds: 3600}, wantErr: true},
 	}
-	err = sv.Configure(ServerConfig{
-		ServerAddr: [4]byte{10, 0, 0, 1},
-		Subnet:     ipv4.PrefixFrom([4]byte{192, 168, 1, 0}, 24),
-	})
-	if err == nil {
-		t.Error("expected error for server address outside subnet")
+	for _, tc := range tests {
+		var sv Server
+		err := sv.Configure(ServerConfig{ServerAddr: tc.svAddr, LeaseConfig: tc.lease})
+		if (err != nil) != tc.wantErr {
+			t.Errorf("%s: got error %v, want error=%v", tc.name, err, tc.wantErr)
+		}
 	}
+}
+
+// The lease a server grants is that of its LeaseConfig, see [LeaseConfig.Lease]. Addresses it advertises are never leased.
+func TestServer_LeaseConfig(t *testing.T) {
+	// /29 has 6 hosts: server, router, DNS and NTP servers take 4 of them.
+	svAddr := [4]byte{192, 0, 2, 1}
+	router, dns1, ntp1 := [4]byte{192, 0, 2, 2}, [4]byte{192, 0, 2, 3}, [4]byte{192, 0, 2, 4}
+	dns2, ntp2 := [4]byte{8, 8, 8, 8}, [4]byte{9, 9, 9, 9}
+	cfg := ServerConfig{ServerAddr: svAddr, LeaseConfig: LeaseConfig{
+		SubnetBits: 29, Router: router,
+		DNS: [][4]byte{dns1, dns2}, NTP: [][4]byte{ntp1, ntp2},
+		LeaseSeconds: 7200, RenewalSeconds: 1000, RebindingSeconds: 5000,
+	}}
+	st := serverTester{t: t}
+	if err := st.sv.Configure(cfg); err != nil {
+		t.Fatal(err)
+	}
+	var leased [][4]byte
+	for i := range byte(3) {
+		mac := testMAC // Each a new client.
+		mac[5] = i
+		st.cl.BeginRequest(testXID+uint32(i), RequestConfig{ClientHardwareAddr: mac})
+		err := st.request(nil)
+		if _, ok := st.reply(); !ok || err != nil {
+			if len(leased) != 2 {
+				t.Fatalf("no offer after leasing %v: %v", leased, err)
+			}
+			return // Pool exhausted: .5 and .6 leased.
+		} else if err := st.cl.Demux(st.buf[14:], testDHCPOff); err != nil {
+			t.Fatal(err)
+		}
+		st.exchange(nil)
+		var l Lease
+		if !st.cl.Lease(&l) {
+			t.Fatalf("no lease: state %s", st.cl.State())
+		}
+		got := viewLease(&l)
+		a := got.addr.Addr()
+		want := leaseView{addr: ipv4.PrefixFrom(a, 29), server: svAddr, hasServer: true, router: router, hasRouter: true,
+			t1: 1000, t2: 5000, lease: 7200}
+		if got != want || !sameServers(&l, [][4]byte{dns1, dns2}, [][4]byte{ntp1, ntp2}) {
+			t.Fatalf("got\n%+v DNS %v NTP %v, want\n%+v", got, l.AppendDNSServers(nil), l.AppendNTPServers(nil), want)
+		}
+		if a == svAddr || a == router || a == dns1 || a == ntp1 || slices.Contains(leased, a) {
+			t.Fatalf("leased %v, advertised or already leased in %v", a, leased)
+		}
+		leased = append(leased, a)
+	}
+	t.Fatalf("pool of 2 addresses leased %v", leased)
 }
 
 // TestServerRediscover verifies that a client that was previously bound
