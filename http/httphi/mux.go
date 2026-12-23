@@ -226,10 +226,13 @@ type MuxSlice struct {
 	// TODO: binary search worth it?
 	_handlers []struct {
 		method   Method
+		token    string // Method as registered, for the Allow header.
 		path     string
 		handler  HandlerFunc
 		pathVals int
 		spec     int
+		// notAllowed answers 405 with every method registered on path.
+		notAllowed HandlerFunc
 	}
 }
 
@@ -240,7 +243,8 @@ func (sm *MuxSlice) Reset(capacity int) {
 }
 
 // LookupHandler returns the handler registered for request path, or nil if none
-// matches. The most specific matching registration wins, not the first, so the
+// matches. If the path matches only under other methods, it returns a handler
+// that answers 405 with an Allow header listing them. The most specific matching registration wins, not the first, so the
 // catch-all "/" may be registered alongside the endpoints it backs without
 // shadowing them, as in http.ServeMux, see [patternSpecificity]. Registrations
 // of equal specificity are resolved in registration order.
@@ -275,7 +279,7 @@ func (sm *MuxSlice) LookupHandler(method Method, path []byte, dstPathVals []Path
 		}
 	}
 	if best < 0 {
-		return "", nil
+		return sm.lookupNotAllowed(path, dstPathVals)
 	}
 	winner := sm._handlers[best]
 	if isWildcardPattern(winner.path) {
@@ -283,6 +287,32 @@ func (sm *MuxSlice) LookupHandler(method Method, path []byte, dstPathVals []Path
 		SetPathValues(dstPathVals, winner.path, path)
 	}
 	return winner.path, winner.handler
+}
+
+// lookupNotAllowed finds the most specific registration whose path matches
+// under another method, so the request gets 405 and not 404, RFC 9110 15.5.6.
+func (sm *MuxSlice) lookupNotAllowed(path []byte, dstPathVals []PathValue) (matched string, _ HandlerFunc) {
+	best := -1
+	bestSpec := 0
+	for i, endpoint := range sm._handlers {
+		if best >= 0 && endpoint.spec <= bestSpec {
+			continue
+		}
+		var ok bool
+		if isWildcardPattern(endpoint.path) {
+			ok, _ = SetPathValues(dstPathVals, endpoint.path, path)
+		} else {
+			ok = b2s(path) == endpoint.path
+		}
+		if ok {
+			best, bestSpec = i, endpoint.spec
+		}
+	}
+	clear(dstPathVals)
+	if best < 0 {
+		return "", nil
+	}
+	return sm._handlers[best].path, sm._handlers[best].notAllowed
 }
 
 // MaxPathValues returns the maximum number of path values any endpoint could have.
@@ -336,6 +366,34 @@ func (sm *MuxSlice) Handle(optMethodAndPath string, handler HandlerFunc) {
 	v.method = method
 	v.path = url
 	v.handler = handler
+	if methodFound {
+		v.token = methodOrURL
+	}
+	sm.setNotAllowed(url)
+}
+
+// setNotAllowed rebuilds the 405 handler of every registration on path, so a
+// request allocates nothing to answer one.
+func (sm *MuxSlice) setNotAllowed(path string) {
+	var allow string
+	for _, endpoint := range sm._handlers {
+		if endpoint.path != path || endpoint.token == "" {
+			continue
+		}
+		if allow != "" {
+			allow += ", "
+		}
+		allow += endpoint.token
+	}
+	notAllowed := func(ex *Exchange) {
+		ex.StageHeader("Allow", allow)
+		ex.WriteHeader(int(StatusMethodNotAllowed))
+	}
+	for i := range sm._handlers {
+		if sm._handlers[i].path == path {
+			sm._handlers[i].notAllowed = notAllowed
+		}
+	}
 }
 
 // patternSpecificity scores how tightly pattern pins a path, letting

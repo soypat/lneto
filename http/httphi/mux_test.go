@@ -513,3 +513,36 @@ func TestMuxSliceZeroValueWildcardStillMatches(t *testing.T) {
 		})
 	}
 }
+
+// A wildcard pattern matched under another method yields its 405 handler, and
+// a path no pattern matches still yields nil.
+func TestMuxSliceMethodNotAllowedWildcard(t *testing.T) {
+	var sm MuxSlice
+	sm.Handle("DELETE /items/{id}", func(ex *Exchange) { t.Error("handler must not run") })
+	dst := make([]PathValue, sm.MaxPathValues())
+	matched, h := sm.LookupHandler(MethGet, []byte("/items/7"), dst)
+	if h == nil || matched != "/items/{id}" {
+		t.Errorf("want the 405 handler for /items/{id}, got pattern %q", matched)
+	}
+	if dst[0].Key != "" || dst[0].Value != nil {
+		t.Errorf("405 must not bind path values, got %+v", dst[0])
+	}
+	if _, h := sm.LookupHandler(MethGet, []byte("/other/7"), dst); h != nil {
+		t.Error("unmatched path must yield nil")
+	}
+}
+
+func TestMuxSliceMethodNotAllowedNoAlloc(t *testing.T) {
+	var sm MuxSlice
+	sm.Handle("GET /users/{id}", func(ex *Exchange) {})
+	dst := make([]PathValue, sm.MaxPathValues())
+	path := []byte("/users/42")
+	allocs := testing.AllocsPerRun(100, func() {
+		if _, h := sm.LookupHandler(MethPost, path, dst); h == nil {
+			t.Fatal("want a 405 handler")
+		}
+	})
+	if allocs != 0 {
+		t.Errorf("LookupHandler allocated %v times", allocs)
+	}
+}

@@ -1739,3 +1739,41 @@ func TestExchangeRequestParseFormSourcesNotMerged(t *testing.T) {
 		t.Errorf("want first=1|second=2, got %q", got)
 	}
 }
+
+// A registered path requested with another method must yield 405 with Allow,
+// RFC 9110 15.5.6, as http.ServeMux does.
+func TestHandleMethodNotAllowed(t *testing.T) {
+	var sm MuxSlice
+	sm.Handle("GET /health", func(ex *Exchange) { t.Error("handler must not run") })
+	sm.Handle("PROPFIND /health", func(ex *Exchange) { t.Error("handler must not run") })
+	for _, test := range []struct {
+		request string
+		want    string
+	}{
+		{
+			request: "POST /health HTTP/1.1\r\nHost: h\r\nContent-Length: 0\r\n\r\n",
+			want:    "HTTP/1.1 405 Method Not Allowed\r\nAllow:GET, PROPFIND\r\n\r\n",
+		},
+		{
+			request: "GET /nowhere HTTP/1.1\r\nHost: h\r\n\r\n",
+			want:    "HTTP/1.1 404 Not Found\r\n\r\n",
+		},
+	} {
+		conn := serve(t, test.request, &sm)
+		if got := conn.ViewWritten(); got != test.want {
+			t.Errorf("%q: want %q, got %q", test.request, test.want, got)
+		}
+	}
+}
+
+// A bare path registration matches every method, so it must win over a 405.
+func TestHandleBarePathBeatsMethodNotAllowed(t *testing.T) {
+	var sm MuxSlice
+	sm.Handle("GET /health", func(ex *Exchange) { t.Error("GET handler must not run") })
+	sm.Handle("/health", func(ex *Exchange) { ex.WriteHeader(204) })
+	conn := serve(t, "POST /health HTTP/1.1\r\nHost: h\r\nContent-Length: 0\r\n\r\n", &sm)
+	const want = "HTTP/1.1 204 No Content\r\n\r\n"
+	if got := conn.ViewWritten(); got != want {
+		t.Errorf("want %q, got %q", want, got)
+	}
+}

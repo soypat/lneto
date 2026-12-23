@@ -241,13 +241,13 @@ func TestRouterMux(t *testing.T) {
 		name          string
 		request       string
 		want          string // Response body the matched handler must have written.
-		wantNoHandler bool   // No registration matches: the router must answer 404 itself.
+		wantNoHandler string // No handler runs: the status the router must answer itself.
 	}{
 		{name: "get root", request: "GET / HTTP/1.1\r\nHost: h\r\n\r\n", want: "root"},
 		{name: "get page", request: "GET /page HTTP/1.1\r\nHost: h\r\n\r\n", want: "page"},
 		{name: "any method", request: "DELETE /any HTTP/1.1\r\nHost: h\r\n\r\n", want: "any"},
-		{name: "method mismatch", request: "POST / HTTP/1.1\r\nHost: h\r\n\r\n", wantNoHandler: true},
-		{name: "unknown uri", request: "GET /nowhere HTTP/1.1\r\nHost: h\r\n\r\n", wantNoHandler: true},
+		{name: "method mismatch", request: "POST / HTTP/1.1\r\nHost: h\r\n\r\n", wantNoHandler: "405"},
+		{name: "unknown uri", request: "GET /nowhere HTTP/1.1\r\nHost: h\r\n\r\n", wantNoHandler: "404"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var (
@@ -272,9 +272,9 @@ func TestRouterMux(t *testing.T) {
 			if !found {
 				t.Fatalf("header block never terminated: %q", got)
 			}
-			if test.wantNoHandler {
-				if !strings.HasPrefix(got, "HTTP/1.1 404 ") {
-					t.Errorf("want a 404 answer, got %q", got)
+			if test.wantNoHandler != "" {
+				if !strings.HasPrefix(got, "HTTP/1.1 "+test.wantNoHandler+" ") {
+					t.Errorf("want a %s answer, got %q", test.wantNoHandler, got)
 				}
 				if body != "" {
 					t.Errorf("no handler must run, got body %q", body)
