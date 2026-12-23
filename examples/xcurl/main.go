@@ -251,9 +251,8 @@ func run() (err error) {
 		return fmt.Errorf("DHCP failed: %w", err)
 	}
 	timeDHCP()
-	assigned := lease.Addr().Addr()
-	if requestedAddrSet && assigned != reqAddr {
-		return fmt.Errorf("DHCP assigned %s, not requested %s", netip.AddrFrom4(assigned), netip.AddrFrom4(reqAddr))
+	if requestedAddrSet && lease.Addr().Addr() != reqAddr {
+		return fmt.Errorf("DHCP assigned %s, not requested %s", lease.Addr(), ipv4.String(reqAddr))
 	}
 
 	err = stack.AssimilateDHCPv4(&lease)
@@ -265,7 +264,7 @@ func run() (err error) {
 	if lease.NumDNSServers() > 0 {
 		dnsIP = lease.DNSServer(0)
 	}
-	slog.Info("dhcp-complete", slog.String("assignedIP", string(ipv4.AppendFormatAddr(nil, assigned))), slog.String("routerIP", string(ipv4.AppendFormatAddr(nil, router))), slog.String("DNS", string(ipv4.AppendFormatAddr(nil, dnsIP))), slog.Any("subnet", lease.Addr().NetipPrefix().String()))
+	slog.Info("dhcp-complete", slog.String("assigned", lease.Addr().String()), slog.String("routerIP", string(ipv4.AppendFormatAddr(nil, router))), slog.String("DNS", string(ipv4.AppendFormatAddr(nil, dnsIP))))
 	const (
 		arpTimeout = 2 * time.Second
 		arpRetries = 2

@@ -233,9 +233,8 @@ func run() error {
 	if err = stack.AssimilateDHCPv4(&lease); err != nil {
 		return fmt.Errorf("assimilating DHCP lease: %w", err)
 	}
-	assigned := lease.Addr().Addr()
 	router, hasRouter := lease.RouterAddr()
-	slog.Info("dhcp-complete", slog.String("assignedIP", string(ipv4.AppendFormatAddr(nil, assigned))), slog.String("routerIP", string(ipv4.AppendFormatAddr(nil, router))))
+	slog.Info("dhcp-complete", slog.String("assigned", lease.Addr().String()), slog.String("routerIP", string(ipv4.AppendFormatAddr(nil, router))))
 
 	// Resolve router HW and set gateway
 	if hasRouter {
@@ -267,7 +266,7 @@ func run() error {
 
 	// Optionally run an in-memory mock client that dials the berkeley listener
 	if flagMockClient {
-		go mockClient(&stack, uint16(flagPort), lease.Addr().NetipPrefix())
+		go mockClient(&stack, uint16(flagPort), lease.Addr())
 	}
 
 	for {
@@ -342,10 +341,10 @@ func tryPoll(iface ltesto.Interface, poll time.Duration) (dataMayBeReady bool, _
 	return true, nil
 }
 
-func mockClient(stack *xnet.StackAsync, port uint16, subnet netip.Prefix) {
+func mockClient(stack *xnet.StackAsync, port uint16, subnet ipv4.Prefix) {
 	target := netip.AddrPortFrom(netip.AddrFrom4(stack.Addr4()), port)
 	err := mockStack.Reset(xnet.StackConfig{
-		StaticAddress4:    subnet.Addr().Next().As4(),
+		StaticAddress4:    subnet.Next(subnet.Addr()),
 		MaxActiveTCPPorts: 1,
 		HardwareAddress:   stack.GatewayHardwareAddr(),
 		Hostname:          "the-other",

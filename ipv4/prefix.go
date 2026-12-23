@@ -3,6 +3,7 @@ package ipv4
 import (
 	"encoding/binary"
 	"net/netip"
+	"strconv"
 )
 
 // Prefix is a [netip.Prefix] equivalent specifically designed for IPv4.
@@ -45,6 +46,22 @@ func (p Prefix) Bits() uint8 { return p.bitsPlusOne - 1 }
 // NetipPrefix returns the equivalent [netip.Prefix].
 func (p Prefix) NetipPrefix() netip.Prefix {
 	return netip.PrefixFrom(netip.AddrFrom4(p.Addr()), int(p.Bits()))
+}
+
+// String returns p in CIDR notation, such as 192.168.1.7/24, or "invalid Prefix" like [netip.Prefix.String].
+func (p Prefix) String() string {
+	var buf [len("255.255.255.255/32")]byte
+	return string(p.AppendString(buf[:0]))
+}
+
+// AppendString appends p to b as [Prefix.String] formats it.
+func (p Prefix) AppendString(b []byte) []byte {
+	if !p.IsValid() {
+		return append(b, "invalid Prefix"...)
+	}
+	b = AppendFormatAddr(b, p.Addr())
+	b = append(b, '/')
+	return strconv.AppendUint(b, uint64(p.Bits()), 10)
 }
 
 func (p Prefix) addrBitmasked() uint32 { return p.addr & p.bitmask() }

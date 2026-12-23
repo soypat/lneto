@@ -134,6 +134,24 @@ func TestPrefixContainsHost(t *testing.T) {
 	}
 }
 
+func TestPrefixString(t *testing.T) {
+	for _, p := range []Prefix{
+		PrefixFrom([4]byte{192, 168, 1, 7}, 24),
+		PrefixFrom([4]byte{255, 255, 255, 255}, 32),
+		PrefixFrom([4]byte{10, 0, 0, 1}, 0),
+		PrefixFrom([4]byte{}, 8),
+		{},
+	} {
+		want := p.NetipPrefix().String()
+		if got := p.String(); got != want {
+			t.Errorf("String() = %q, want %q", got, want)
+		}
+		if got := string(p.AppendString([]byte("pfx="))); got != "pfx="+want {
+			t.Errorf("AppendString() = %q, want %q", got, "pfx="+want)
+		}
+	}
+}
+
 func TestPrefixMasked(t *testing.T) {
 	// Address with host bits set.
 	p := PrefixFrom([4]byte{192, 168, 1, 5}, 24)

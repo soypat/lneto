@@ -226,9 +226,8 @@ func run() (err error) {
 	if err != nil {
 		return fmt.Errorf("assimilating DHCP lease: %w", err)
 	}
-	assigned := lease.Addr().Addr()
 	routerIP, hasRouter := lease.RouterAddr()
-	slog.Info("dhcp-complete", slog.String("assignedIP", string(ipv4.AppendFormatAddr(nil, assigned))), slog.String("routerIP", string(ipv4.AppendFormatAddr(nil, routerIP))))
+	slog.Info("dhcp-complete", slog.String("assigned", lease.Addr().String()), slog.String("routerIP", string(ipv4.AppendFormatAddr(nil, routerIP))))
 
 	const (
 		arpTimeout = 2 * time.Second
