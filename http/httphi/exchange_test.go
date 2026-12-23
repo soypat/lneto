@@ -1739,3 +1739,95 @@ func TestExchangeRequestParseFormSourcesNotMerged(t *testing.T) {
 		t.Errorf("want first=1|second=2, got %q", got)
 	}
 }
+
+// A request no registration serves is answered by Handle with the status the
+// Mux gives: 405 with Allow when the path is served under other methods, 501
+// for an extension method nothing is registered under, 404 otherwise.
+func TestHandleMissStatus(t *testing.T) {
+	const allStandard = "GET, HEAD, POST, PUT, PATCH, DELETE, CONNECT, OPTIONS, TRACE"
+	for _, test := range []struct {
+		name     string
+		register []string
+		request  string // Request line, i.e: "POST /health".
+		want     string // Whole response.
+	}{
+		{name: "other methods", register: reg("GET /health", "POST /health"), request: "PUT /health", want: resp405("GET, POST")},
+		{name: "union over overlapping patterns", register: reg("GET /users/{id}", "DELETE /users/me"), request: "POST /users/me", want: resp405("GET, DELETE")},
+		{name: "wildcard under other method", register: reg("DELETE /items/{id}"), request: "GET /items/7", want: resp405("DELETE")},
+		{name: "bare path serves any method", register: reg("GET /health", "/health"), request: "POST /health", want: "HTTP/1.1 204 No Content\r\n\r\n"},
+		{name: "unregistered path", register: reg("GET /health"), request: "GET /nowhere", want: "HTTP/1.1 404 Not Found\r\n\r\n"},
+		{name: "extension method not named", register: reg("PROPFIND /dav"), request: "GET /dav", want: resp405("")},
+		{
+			name: "every standard method",
+			register: reg("GET /x", "HEAD /x", "POST /x", "PUT /x", "PATCH /x", "DELETE /x", "CONNECT /x", "OPTIONS /x", "TRACE /x",
+				"MKCOL /other"), // An extension is implemented, so PROPFIND is no 501.
+			request: "PROPFIND /x", want: resp405(allStandard),
+		},
+		{name: "unimplemented method", register: reg("GET /health"), request: "BREW /health", want: "HTTP/1.1 501 Not Implemented\r\n\r\n"},
+		{name: "unimplemented method beats 404", register: reg("GET /health"), request: "BREW /nowhere", want: "HTTP/1.1 501 Not Implemented\r\n\r\n"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			got, err := serveMiss(test.register, test.request)
+			if err != nil {
+				t.Fatal(err)
+			} else if got != test.want {
+				t.Errorf("%s: want %q, got %q", test.request, test.want, got)
+			}
+		})
+	}
+}
+
+// Answering a miss must not allocate, whichever status it is answered with.
+func TestHandleMissStatusNoAlloc(t *testing.T) {
+	var mux MuxSlice
+	mux.Handle("GET /users/{id}", func(*Exchange) { panic("handler must not run") })
+	for _, request := range []string{
+		"POST /users/42 HTTP/1.1\r\nHost: h\r\n\r\n", // 405.
+		"BREW /users/42 HTTP/1.1\r\nHost: h\r\n\r\n", // 501.
+		"GET /nowhere HTTP/1.1\r\nHost: h\r\n\r\n",   // 404.
+	} {
+		conn := &benchConn{request: request}
+		exch := benchExchange(t, conn)
+		allocs := testing.AllocsPerRun(100, func() {
+			conn.rewind()
+			exch.Release()
+			exch.Acquire(conn)
+			Handle(exch, &mux, nopBackoff)
+		})
+		if allocs != 0 {
+			t.Errorf("%q: Handle allocated %v times", request, allocs)
+		}
+	}
+}
+
+// reg lists the patterns a test registers, every one with a handler answering 204.
+func reg(patterns ...string) []string { return patterns }
+
+// resp405 is the whole response to a request answered 405 with allow.
+func resp405(allow string) string {
+	return "HTTP/1.1 405 Method Not Allowed\r\nAllow:" + allow + "\r\n\r\n"
+}
+
+// serveMiss registers patterns on a MuxSlice, each answering 204, serves
+// requestLine on an exchange sized for the mux's path values and returns the
+// whole response written back.
+func serveMiss(patterns []string, requestLine string) (string, error) {
+	var sm MuxSlice
+	for _, pattern := range patterns {
+		sm.Handle(pattern, func(ex *Exchange) { ex.WriteHeader(int(StatusNoContent)) })
+	}
+	conn := newConn(requestLine + " HTTP/1.1\r\nHost: h\r\n\r\n")
+	conn.Hangup()
+	var exch Exchange
+	exch.Configure(ExchangeConfig{
+		RawBuf: make([]byte, 2048), RequestBufferLim: 1024, NumHeaderKVCap: defaultNumHeaderKVCap,
+		PathValuesBuf: make([]PathValue, max(sm.MaxPathValues(), 0)),
+	})
+	if !exch.Acquire(conn) {
+		return "", errors.New("fresh exchange failed to acquire")
+	}
+	if err := Handle(&exch, &sm, nopBackoff); err != nil {
+		return "", err
+	}
+	return conn.ViewWritten(), nil
+}

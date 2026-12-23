@@ -3,6 +3,8 @@ package httphi
 import (
 	"strings"
 	"testing"
+
+	"github.com/soypat/lneto"
 )
 
 // SetPathValues must agree with net/http.ServeMux on which patterns match which
@@ -168,11 +170,16 @@ func (m *pathValueMux) MaxPathValues() int {
 	return -1
 }
 
-func (m *pathValueMux) LookupHandler(method Method, path []byte, dst []PathValue) (string, HandlerFunc) {
+func (m *pathValueMux) LookupHandler(method Method, path []byte, dst []PathValue) (string, HandlerFunc, int) {
 	if ok, _ := SetPathValues(dst, m.pattern, path); ok {
-		return m.pattern, m.handler
+		return m.pattern, m.handler, 0
 	}
-	return "", nil
+	return "", nil, StatusNotFound
+}
+
+// WriteAllowed lists nothing: pathValueMux never answers 405.
+func (m *pathValueMux) WriteAllowed(path, dst []byte) (int, error) {
+	return 0, nil
 }
 
 // A wildcard bound by one request must not be readable by the next request the
@@ -431,7 +438,7 @@ func TestMuxSliceSpecificPatternBeatsEarlierCatchAll(t *testing.T) {
 				sm.Handle(pattern, func(ex *Exchange) { ex.WriteHeader(200) })
 			}
 			pathVals := make([]PathValue, max(sm.MaxPathValues(), 0))
-			got, handler := sm.LookupHandler(MethGet, []byte(test.path), pathVals)
+			got, handler, _ := sm.LookupHandler(MethGet, []byte(test.path), pathVals)
 			if handler == nil {
 				t.Fatalf("%s matched no handler, want %q", test.path, test.want)
 			}
@@ -509,6 +516,44 @@ func TestMuxSliceZeroValueWildcardStillMatches(t *testing.T) {
 			}
 			if served != test.want {
 				t.Errorf("want served=%v, got %v", test.want, served)
+			}
+		})
+	}
+}
+
+// WriteAllowed lists, in Method order, the methods of every registration whose
+// pattern matches the path: the Allow field of a 405. A bare path serves every
+// method, an extension method has no name to list, and a list that does not
+// fit is refused whole.
+func TestMuxSliceWriteAllowed(t *testing.T) {
+	const allStandard = "GET, HEAD, POST, PUT, PATCH, DELETE, CONNECT, OPTIONS, TRACE"
+	for _, test := range []struct {
+		name     string
+		register []string
+		path     string
+		dstLen   int
+		want     string
+		wantErr  error
+	}{
+		{name: "union over patterns", register: reg("DELETE /users/me", "PATCH /users/{id}", "GET /users/{id}"), path: "/users/me", dstLen: 64, want: "GET, PATCH, DELETE"},
+		{name: "other paths ignored", register: reg("GET /a", "POST /b"), path: "/a", dstLen: 64, want: "GET"},
+		{name: "no match", register: reg("GET /a"), path: "/b", dstLen: 64, want: ""},
+		{name: "bare path serves every method", register: reg("/echo"), path: "/echo", dstLen: 64, want: allStandard},
+		{name: "extension not named", register: reg("PROPFIND /dav", "GET /dav"), path: "/dav", dstLen: 64, want: "GET"},
+		{name: "exact fit", register: reg("GET /h", "POST /h"), path: "/h", dstLen: len("GET, POST"), want: "GET, POST"},
+		{name: "short buffer", register: reg("GET /h", "POST /h"), path: "/h", dstLen: len("GET, POST") - 1, wantErr: lneto.ErrShortBuffer},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var sm MuxSlice
+			for _, pattern := range test.register {
+				sm.Handle(pattern, func(*Exchange) {})
+			}
+			dst := make([]byte, test.dstLen)
+			n, err := sm.WriteAllowed([]byte(test.path), dst)
+			if err != test.wantErr {
+				t.Fatalf("want error %v, got %v", test.wantErr, err)
+			} else if err == nil && string(dst[:n]) != test.want {
+				t.Errorf("want %q, got %q", test.want, dst[:n])
 			}
 		})
 	}

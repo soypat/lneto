@@ -243,6 +243,29 @@ func (exch *Exchange) StageHeaderIntBase(key string, value int64, base int) (eno
 	return true
 }
 
+// stageAllow stages a 405's Allow field, mux writing the value straight into the
+// response buffer, which lies past the request bytes path aliases. A list that
+// does not fit drops the field and the response, as [Exchange.StageHeader] does.
+func (exch *Exchange) stageAllow(mux Mux, path []byte) {
+	const key = "Allow:"
+	off := int(exch.respHeaderOff) + int(exch.respHeaderLen)
+	end := len(exch.rawbuf) - len("\r\n\r\n") // Field's CRLF and the block's closing CRLF.
+	if off+len(key) > end {
+		exch.respErr = lneto.ErrBufferFull
+		return
+	}
+	n := copy(exch.rawbuf[off:], key)
+	nv, err := mux.WriteAllowed(path, exch.rawbuf[off+n:end:end])
+	if err != nil {
+		exch.respErr = lneto.ErrBufferFull // Omit writing header back to prevent incomplete response.
+		return
+	}
+	n += nv
+	exch.rawbuf[off+n] = '\r'
+	exch.rawbuf[off+n+1] = '\n'
+	exch.respHeaderLen += uint16(n + 2)
+}
+
 // StageStatus prepares the status line for the given code without writing
 // it, i.e: "HTTP/1.1 404 Not Found". Codes with no [StatusText] get an empty
 // reason phrase.
