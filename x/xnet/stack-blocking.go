@@ -42,6 +42,10 @@ func (s StackBlocking) nanotime() int64 {
 	return s.async.mono.Nanotime()
 }
 
+func (s StackBlocking) since(start int64) time.Duration {
+	return time.Duration(s.nanotime() - start)
+}
+
 func (s StackBlocking) deadlineTO(timeout time.Duration) int64 {
 	return int64(timeout) + s.nanotime()
 }
@@ -132,6 +136,8 @@ func (s StackBlocking) waitDHCPv4(ctx context.Context, xid uint32, deadline int6
 	}
 }
 
+// DoPing sends a 64-byte ICMPv4 echo to hostAddr and waits for the reply, returning the round-trip time.
+// The reply is checked after each backoff, so roundtrip may exceed timeout by up to one backoff.
 func (s StackBlocking) DoPing(hostAddr netip.Addr, timeout time.Duration) (roundtrip time.Duration, err error) {
 	if !hostAddr.Is4() {
 		return 0, lneto.ErrInvalidAddr
@@ -146,24 +152,24 @@ func (s StackBlocking) DoPing(hostAddr netip.Addr, timeout time.Duration) (round
 	}
 	// The request has to stay in the table until the reply arrives or the
 	// wait ends, so look with PingPeek and take it out once at the end.
-	defer func() {
-		s.async.mu.Lock()
-		s.async.icmp.PingPop(key)
-		s.async.mu.Unlock()
-	}()
-	start := time.Now()
+	start := s.nanotime()
 	var backoffs uint
-	for ok := true; ok; ok = time.Since(start) <= timeout {
-		s.async.mu.Lock()
-		completed, exists := s.async.icmp.PingPeek(key)
-		s.async.mu.Unlock()
-		if !exists {
-			return 0, net.ErrClosed // lneto.ErrAborted
-		} else if completed {
-			return time.Since(start), nil
-		}
-		s.backoff(backoffs)
+	var completed, exists bool = false, true
+	for exists && !completed && roundtrip < timeout {
+		s.backoff(backoffs) // backoff to give stack time to receive ping.
 		backoffs++
+		s.async.mu.Lock()
+		completed, exists = s.async.icmp.PingPeek(key)
+		s.async.mu.Unlock()
+		roundtrip = s.since(start)
+	}
+	s.async.mu.Lock()
+	s.async.icmp.PingPop(key)
+	s.async.mu.Unlock()
+	if !exists {
+		return 0, net.ErrClosed // lneto.ErrAborted
+	} else if completed {
+		return roundtrip, nil
 	}
 	return 0, errDeadlineExceed
 }
