@@ -9,7 +9,7 @@ go mod download github.com/soypat/lneto@latest
 
 ## Protocol Support Matrix
 
-> **Generated 2026-04-27.** This table may not always reflect the current state of the codebase.
+> **Generated 2026-12-15.** This table may not always reflect the current state of the codebase.
 > Allocation figures are derived from benchmark tests run on amd64.
 > `—` denotes no standalone benchmark exists for that protocol; those packages follow the same zero-allocation design principle documented in the codebase.
 
@@ -35,6 +35,9 @@ go mod download github.com/soypat/lneto@latest
 | DHCPv6 NTP Configuration | RFC 5908 | ✅ | `dhcp/dhcpv6` | — | NTP server address, multicast address, and FQDN suboptions parsed and exposed |
 | DHCPv6 | RFC 8415 | 🟡 | `dhcp/dhcpv6` | — | Client IA_NA/IA_PD request handling and reconfigure-renew; no relay agent or dynamic server pools |
 | TLS 1.3 | RFC 8446 | 🟡 | `crypto/tlsraw` | 0 | TLS low-level record parsing and packet capture. No server/client state. |
+| RTSP 1.0 | RFC 2326 | 🟡 | `rtsp` | — | Client. Media within the RTSP connection or over UDP. Requires caller-supplied authentication scheme |
+| RTP, RTCP | RFC 3550, RFC 3551 | 🟡 | `rtp` | — | Receiver and its reports. Requires caller-supplied payload format, i.e. H.264 |
+| SDP | RFC 8866 | 🟡 | `sdp` | — | Parsing |
 
 ¹ `BenchmarkARPExchange` — full ARP request/response exchange over Ethernet: **0 B/op, 0 allocs/op**
 ² `BenchmarkTCPHandshake` — TCP 3-way handshake over Ethernet/IPv4: **0 B/op, 0 allocs/op**
@@ -76,6 +79,12 @@ You may try lneto out on linux with the [xcurl example](./examples/xcurl/) which
 - NTP time check (optional)
 - Print packet captures using lneto's [internet/pcap](./internet/pcap) package
 - Optional fixed TCP source port with `-port`, useful when debugging raw-socket interactions with the host OS
+
+### `rtsp-client` example
+The [rtsp-client example](./examples/rtsp-client/) receives the H.264 video of a RTSP camera on linux and writes it to standard output. It holds what lneto leaves to the user: a H.264 depacketizer and Digest authentication.
+```sh
+go build ./examples/rtsp-client && sudo ./rtsp-client -i <network-interface> -url rtsp://192.168.1.50/stream1 | ffplay -f h264 -
+```
 
 See Developing section below for more information.
 
