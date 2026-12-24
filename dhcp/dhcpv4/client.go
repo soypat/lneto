@@ -352,6 +352,7 @@ func (c *Client) encapsulateRelease(carrierData []byte, offsetToIP, offsetToFram
 }
 
 // Demux receives server replies. Returns [lneto.ErrPacketDrop] for messages of no use to the ongoing exchange.
+// An OFFER or ACK of the exchange without a usable address or subnet mask returns an error of its own instead.
 func (c *Client) Demux(carrierData []byte, frameOffset int) error {
 	if c.isClosed() {
 		return net.ErrClosed
@@ -377,15 +378,20 @@ func (c *Client) Demux(carrierData []byte, frameOffset int) error {
 	// Of a host other than the server: not of this network, loopback, multicast, reserved or broadcast. RFC 1122 section 3.2.1.3.
 	// Nor the network or broadcast address of its subnet, whose mask the reply must hold.
 	leased := ipv4.PrefixFrom(yiaddr, c.rx.bits)
-	hasAddr := yiaddr[0] != 0 && yiaddr[0] != 127 && yiaddr[0] < 224 && yiaddr != server.addr && yiaddr != c.lease.server.addr &&
+	hasAddr := isHostAddr(yiaddr) && yiaddr != server.addr && yiaddr != c.lease.server.addr &&
 		c.rx.bits != 0 && leased.ContainsHost(yiaddr)
+	offer := msgType == MsgOffer && c.state == StateSelecting && !c.lease.addr.IsValid() && server.valid
+	ack := msgType == MsgAck && (c.state == StateRebinding || awaitingServer && (fromServer || !server.valid))
 	switch {
-	case msgType == MsgOffer && c.state == StateSelecting && !c.lease.addr.IsValid() && server.valid && hasAddr:
+	case (offer || ack) && !hasAddr:
+		return errUnusableLease // Can't use lease without address/subnet.
+
+	case offer:
 		// Lock in on this offer.
 		c.lease.addr = leased
 		c.lease.server = server
 
-	case msgType == MsgAck && hasAddr && (c.state == StateRebinding || awaitingServer && (fromServer || !server.valid)):
+	case ack:
 		if server.valid {
 			c.lease.server = server
 		}

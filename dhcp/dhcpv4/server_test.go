@@ -710,6 +710,7 @@ func TestServerConfigValidation(t *testing.T) {
 		{name: "no subnet", svAddr: svAddr, lease: LeaseConfig{LeaseSeconds: 3600}, wantErr: true},
 		{name: "no address to lease", svAddr: svAddr, lease: LeaseConfig{SubnetBits: 32, LeaseSeconds: 3600}, wantErr: true},
 		{name: "server address is subnet broadcast", svAddr: [4]byte{192, 168, 1, 255}, lease: LeaseConfig{SubnetBits: 24, LeaseSeconds: 3600}, wantErr: true},
+		{name: "loopback server address", svAddr: [4]byte{127, 0, 0, 5}, lease: LeaseConfig{SubnetBits: 24, LeaseSeconds: 3600}, wantErr: true}, // Its offers would be dropped by Client.
 		{name: "router outside subnet", svAddr: svAddr, lease: LeaseConfig{SubnetBits: 24, Router: [4]byte{10, 0, 0, 1}, LeaseSeconds: 3600}, wantErr: true},
 		{name: "zero lease time", svAddr: svAddr, lease: LeaseConfig{SubnetBits: 24}, wantErr: true},
 		{name: "too many DNS servers", svAddr: svAddr, lease: LeaseConfig{SubnetBits: 24, DNS: make([][4]byte, 5), LeaseSeconds: 3600}, wantErr: true},

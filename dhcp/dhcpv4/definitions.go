@@ -13,6 +13,10 @@ import (
 // Not returned by [Client], which enters [StateClosed] instead. For use by callers of [Client.Peek].
 var ErrNAK = errors.New("dhcpv4: server sent NAK")
 
+// errUnusableLease is returned by [Client.Demux] for an OFFER or ACK of the ongoing exchange whose address
+// or subnet mask is missing or unusable, so a misbehaving server is told apart from unrelated traffic.
+var errUnusableLease = errors.New("dhcpv4: reply holds no usable address or subnet mask")
+
 // ClientState transition table during request:
 //
 //	StateInit      -> | Send out Discover  | -> StateSelecting

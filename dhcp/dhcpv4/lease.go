@@ -203,8 +203,9 @@ func (lease *Lease) advertises(addr [4]byte) bool {
 }
 
 // isHostAddr reports whether addr may be that of a single host: not zero, broadcast or multicast.
+// Nor of this network, loopback or reserved, see RFC 1122 section 3.2.1.3. Same rule for leases sent and received.
 func isHostAddr(addr [4]byte) bool {
-	return addr != [4]byte{} && addr != ipv4.BroadcastAddr() && !ipv4.IsMulticast(addr)
+	return addr[0] != 0 && addr[0] != 127 && addr[0] < 224 // From 224 on: multicast, reserved and broadcast.
 }
 
 // Addr returns the leased address with the prefix length of its subnet. Invalid for the zero Lease.
