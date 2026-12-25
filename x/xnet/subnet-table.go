@@ -152,17 +152,16 @@ func (a *subnetTable) patchEgressMAC(frame []byte) {
 		return
 	}
 	efrm, _ := ethernet.NewFrame(frame)
-	if efrm.IsBroadcast() {
-		return // broadcast stays broadcast (e.g. DHCP discover).
-	}
 	// Server-side connections have no registered MAC; fill from passively learned entries.
+	// The frame may have the broadcast MAC because no gateway is set, so look at the IP
+	// address: 255.255.255.255 (e.g. DHCP discover) is not a peer and stays broadcast.
 	_, dstIP, _, _, err := internal.GetIPAddr(frame[14:])
 	if err != nil {
 		return
 	}
 	for i := range a.passivePeers {
 		v := &a.resolves4[i]
-		if internal.BytesEqual(v.ip[:], dstIP) {
+		if len(v.mac) == 6 && internal.BytesEqual(v.ip[:], dstIP) {
 			*efrm.DestinationHardwareAddr() = [6]byte(v.mac)
 			return
 		}
