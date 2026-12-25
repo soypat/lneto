@@ -8,7 +8,6 @@ import (
 
 	"github.com/soypat/lneto"
 	"github.com/soypat/lneto/internal"
-	"github.com/soypat/lneto/ipv4"
 )
 
 func TestClientServer(t *testing.T) {
@@ -32,8 +31,8 @@ func TestClientServer(t *testing.T) {
 		}
 	}
 	sv.Configure(ServerConfig{
-		ServerAddr: svAddr,
-		Subnet:     ipv4.PrefixFrom(svAddr, 24),
+		ServerAddr:  svAddr,
+		LeaseConfig: LeaseConfig{SubnetBits: 24, LeaseSeconds: 3600},
 	})
 	// CLIENT DISCOVER.
 	assertClState(StateInit)

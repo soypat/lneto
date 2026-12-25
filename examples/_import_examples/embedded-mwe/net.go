@@ -105,7 +105,7 @@ const dhcpRetryWait = 4 * time.Second // After failing to obtain a lease.
 // and requests a new one once refused or expired. See RFC 2131 section 4.4.5.
 func maintainDHCP(ctx context.Context, stack *xnet.Netstack) {
 	async := stack.StackAsync()
-	var lease xnet.DHCPResults
+	var lease dhcpv4.Lease
 	for ctx.Err() == nil {
 		step, wait, err := async.DHCPv4Maintain()
 		if step == dhcpv4.LeaseKeep {
@@ -113,7 +113,7 @@ func maintainDHCP(ctx context.Context, stack *xnet.Netstack) {
 			return
 		} else if step == dhcpv4.LeaseRestart {
 			println("dhcp: lease lost, requesting new one")
-			async.SetAddr4([4]byte{}) // Address no longer ours.
+			async.AssimilateDHCPv4(&dhcpv4.Lease{}) // Address and subnet no longer ours.
 			_, _, _, err = stack.EnableDHCP(ctx, true, netip.Addr{})
 			if err != nil {
 				wait = dhcpRetryWait
@@ -123,10 +123,10 @@ func maintainDHCP(ctx context.Context, stack *xnet.Netstack) {
 			println("dhcp:", err.Error())
 		}
 		sleep(ctx, wait)
-		if async.DHCPv4Results(&lease) != nil {
+		if _, err = async.DHCPv4Lease(&lease); err != nil {
 			continue // Refused while sleeping.
 		}
-		err = async.AssimilateDHCPResults(&lease) // Extended lease may carry other parameters.
+		err = async.AssimilateDHCPv4(&lease) // Extended lease may carry other parameters.
 		if err != nil {
 			println("dhcp: applying extended lease:", err.Error())
 		}

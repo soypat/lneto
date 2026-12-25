@@ -12,7 +12,6 @@ import (
 	"github.com/soypat/lneto"
 	"github.com/soypat/lneto/dhcp/dhcpv4"
 	"github.com/soypat/lneto/ethernet"
-	"github.com/soypat/lneto/ipv4"
 	"github.com/soypat/lneto/tcp"
 	"github.com/soypat/lneto/udp"
 )
@@ -27,20 +26,9 @@ func TestARPLocal(t *testing.T) {
 	s2.SetGatewayHardwareAddr(routerHw)
 	addr1 := netip.AddrPortFrom(netip.AddrFrom4(s1.Addr4()), 1024) // dialer, client.
 	addr2 := netip.AddrPortFrom(netip.AddrFrom4(s2.Addr4()), 80)   // listener, server.
-	err := s1.AssimilateDHCPResults(&DHCPResults{
-		Router:        netip.AddrFrom4([4]byte{10, 0, 0, 255}),
-		BroadcastAddr: netip.AddrFrom4(ipv4.BroadcastAddr()),
-		AssignedAddr4: s1.Addr4(),
-		Subnet:        netip.PrefixFrom(netip.AddrFrom4(s2.Addr4()), 24), // Subnet containing s2 will force an ARP on s1.
-		TRenewal:      1000,
-		TRebind:       1000,
-		TLease:        1000,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	s1.SetSubnet4(s2.Addr4(), 24)                                  // Subnet containing s2 will force an ARP on s1.
 	hw2 := s2.HardwareAddr()
-	err = s1.DialTCP(c1, addr1.Port(), addr2) // addr2 MAC address is unknown and must be resolved by stack.
+	err := s1.DialTCP(c1, addr1.Port(), addr2) // addr2 MAC address is unknown and must be resolved by stack.
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -160,14 +148,14 @@ func TestStackAsyncRetryAfterLostARP(t *testing.T) {
 			}
 			return dialUDP(s, localPort)
 		}},
-		{name: "dhcp renewal", wantSent: 1, try: func(s *StackAsync, _ uint16) error {
-			_, err := s.DHCPv4Renew() // Supersedes the previous.
+		{name: "dhcp release", wantSent: 1, try: func(s *StackAsync, _ uint16) error {
+			_, err := s.DHCPv4Close() // Supersedes the previous.
 			return err
 		}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			l := newDHCPLink(t, dhcpv4.ServerConfig{ServerAddr: dhcpServerAddr, Subnet: ipv4.PrefixFrom(dhcpServerAddr, 24)})
+			l := newDHCPLink(t, dhcpv4.ServerConfig{ServerAddr: dhcpServerAddr, LeaseConfig: dhcpv4.LeaseConfig{SubnetBits: 24, LeaseSeconds: 3600}})
 			l.useClock(0)
 			l.obtainLease()
 			egress := func() (frame []byte) {

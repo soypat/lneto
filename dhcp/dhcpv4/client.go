@@ -3,9 +3,7 @@ package dhcpv4
 import (
 	"encoding/binary"
 	"math"
-	"math/bits"
 	"net"
-	"net/netip"
 	"sync/atomic"
 	"time"
 
@@ -18,7 +16,7 @@ const (
 	maxHostname   = 36 // [bytes]
 	maxClientID   = 32 // [bytes]
 	maxDNSServers = 4  // Excess servers in lease are ignored.
-	maxNTPServers = 3
+	maxNTPServers = 4
 )
 
 // Timing of [LeaseNext] and [RequestNext].
@@ -40,70 +38,32 @@ const (
 // BeginRenew and BeginRebind before lease expiry and Retransmit on timeout is up to the user. See [LeaseNext] and [RequestNext].
 //
 // ConnectionID changes when an exchange starts and when it ends, so Client must be
-// registered on the stack after every Begin* call and needs no registration while bound.
+// registered on the stack after every Begin* and Close call and needs no registration while bound.
 // Client is not safe for concurrent use.
 type Client struct {
 	connID      atomic.Uint32
 	reqHostname string
-	lease       leaseParams
+	lease       Lease // Address and server of the chosen offer, then the lease of the last ACK.
 
 	currentXID  uint32
 	state       ClientState
 	svIPtos     ipv4.ToS
 	resend      bool // Message sent from the current state is pending: set by Retransmit and on starting to renew or rebind.
+	release     bool // RELEASE pending: set by Close.
 	reqBcast    bool // RequestConfig.Broadcast.
 	clientIDLen uint8
 	clientID    [maxClientID]byte
 	clientMAC   [6]byte
-	offer       addr4 // Offered address, leased address once State().HasIP().
-	svip        addr4 // OptServerIdentification.
 	reqIP       addr4 // RequestConfig.RequestedAddr.
 
 	rx rxOptions // Scratch for received message.
-}
-
-// leaseParams are the parameters granted by the last ACK.
-type leaseParams struct {
-	tRenew    uint32
-	tRebind   uint32
-	tIPLease  uint32
-	router    addr4
-	subnet    addr4
-	broadcast addr4
-	gateway   addr4
-	// TODO(soypat): make max dynamic?
-	dns        [maxDNSServers][4]byte
-	ntps       [maxNTPServers][4]byte
-	ndns, nntp uint8
-}
-
-// parse is a [Frame.ForEachOption] callback. A method since closures allocate on TinyGo.
-func (lease *leaseParams) parse(_ int, opt OptNum, data []byte) error {
-	switch opt {
-	case OptRenewTimeValue:
-		lease.tRenew = maybeU32(data)
-	case OptIPAddressLeaseTime:
-		lease.tIPLease = maybeU32(data)
-	case OptRebindingTimeValue:
-		lease.tRebind = maybeU32(data)
-	case OptRouter:
-		lease.router.setmaybe(data[:min(4, len(data))]) // First is preferred.
-	case OptBroadcastAddress:
-		lease.broadcast.setmaybe(data)
-	case OptSubnetMask:
-		lease.subnet.setmaybe(data)
-	case OptDNSServers:
-		lease.ndns = setAddrs(lease.dns[:], data)
-	case OptNTPServersAddresses:
-		lease.nntp = setAddrs(lease.ntps[:], data)
-	}
-	return nil
 }
 
 // rxOptions identify a received message.
 type rxOptions struct {
 	msgType MessageType
 	svip    addr4
+	bits    uint8 // Prefix length of the subnet mask, zero if missing or invalid.
 }
 
 // parse is a [Frame.ForEachOption] callback.
@@ -112,6 +72,11 @@ func (rx *rxOptions) parse(_ int, opt OptNum, data []byte) error {
 		rx.msgType = MessageType(data[0])
 	} else if opt == OptServerIdentification {
 		rx.svip.setmaybe(data)
+	} else if opt == OptSubnetMask {
+		rx.bits = 0 // A malformed mask voids any earlier one.
+		if len(data) == 4 {
+			rx.bits = maskBits([4]byte(data))
+		}
 	}
 	return nil
 }
@@ -156,10 +121,29 @@ type RequestConfig struct {
 }
 
 // Abort clears all DHCP state and disconnects from Stack (increments ConnectionID).
-// The lease is dropped without notifying the server.
+// The lease is dropped without notifying the server, see [Client.Close].
 func (c *Client) Abort() {
 	c.reset(0)
 }
+
+// Close ends any ongoing exchange and releases the lease with exchange xid, see RFC 2131 section 4.4.6:
+// the next Encapsulate writes a RELEASE to the server that granted it, after which Client is closed.
+// Stop using the leased address once [Client.Peek] returns [StateClosed]. Without a lease or for a zero
+// xid Close is [Client.Abort].
+func (c *Client) Close(xid uint32) {
+	if xid == 0 || !c.state.HasIP() {
+		c.Abort()
+		return
+	}
+	c.connID.Add(1)
+	c.currentXID = xid
+	c.state = StateBound // Lease is kept until the RELEASE is written.
+	c.resend = false
+	c.release = true
+}
+
+// Releasing returns true from [Client.Close] until the RELEASE is written: the lease is kept but must not be extended.
+func (c *Client) Releasing() bool { return c.release }
 
 // BeginRequest starts an exchange identified by xid to obtain a new lease. Drops the
 // current lease and any ongoing exchange. Returns [lneto.ErrInvalidConfig] with no effect
@@ -199,7 +183,7 @@ func (c *Client) BeginRebind(xid uint32) error {
 func (c *Client) beginExtend(xid uint32, state ClientState) error {
 	if xid == 0 {
 		return lneto.ErrInvalidConfig
-	} else if !c.state.HasIP() || c.state > state {
+	} else if !c.state.HasIP() || c.state > state || c.release {
 		return lneto.ErrBadState
 	}
 	c.connID.Add(1)
@@ -210,7 +194,8 @@ func (c *Client) beginExtend(xid uint32, state ClientState) error {
 }
 
 // Peek returns the state of the exchange identified by xid: [StateBound] on success and
-// [StateClosed] if the server refused it. ok is false if aborted or superseded by another exchange.
+// [StateClosed] if the server refused it or, after [Client.Close], once the RELEASE is written.
+// ok is false if aborted or superseded by another exchange.
 func (c *Client) Peek(xid uint32) (state ClientState, ok bool) {
 	if xid == 0 || xid != c.currentXID {
 		return StateClosed, false
@@ -222,7 +207,7 @@ func (c *Client) Peek(xid uint32) (state ClientState, ok bool) {
 // renewing or rebinding. ok is false if aborted or superseded by another exchange.
 func (c *Client) Retransmit(xid uint32) (ok bool) {
 	state, ok := c.Peek(xid)
-	if ok && (state == StateSelecting && !c.offer.valid || state == StateRequesting) {
+	if ok && (state == StateSelecting && !c.lease.addr.IsValid() || state == StateRequesting) {
 		c.resend = true
 	}
 	return ok
@@ -234,7 +219,8 @@ func (c *Client) Protocol() uint64 { return uint64(lneto.IPProtoUDP) }
 // LocalPort returns [DefaultClientPort]. Implements [lneto.StackNode].
 func (c *Client) LocalPort() uint16 { return DefaultClientPort }
 
-// ConnectionID changes on starting an exchange, on receiving the ACK or NAK that ends it and on abort. Implements [lneto.StackNode].
+// ConnectionID changes on starting an exchange, on receiving the ACK or NAK that ends it, on writing the RELEASE
+// and on abort. Implements [lneto.StackNode].
 func (c *Client) ConnectionID() *atomic.Uint32 { return &c.connID }
 
 // setIP sets the addressing of the IP header for a message sent in the current state.
@@ -251,8 +237,8 @@ func (c *Client) setIP(carrierFrame []byte, offsetToIP int) {
 	if !c.state.HasIP() {
 		*ifrm.SourceAddr() = [4]byte{}
 	}
-	if c.state == StateRenewing {
-		*ifrm.DestinationAddr() = c.svip.addr
+	if c.state == StateRenewing || c.release {
+		*ifrm.DestinationAddr() = c.lease.server.addr
 	} else {
 		*ifrm.DestinationAddr() = ipv4.BroadcastAddr()
 	}
@@ -264,10 +250,12 @@ func (c *Client) setIP(carrierFrame []byte, offsetToIP int) {
 func (c *Client) Encapsulate(carrierData []byte, offsetToIP, offsetToFrame int) (int, error) {
 	if c.isClosed() {
 		return 0, net.ErrClosed
+	} else if c.release {
+		return c.encapsulateRelease(carrierData, offsetToIP, offsetToFrame)
 	}
 	state := c.state // State to send from. c.state itself changes only once the message is written.
 	switch {
-	case state == StateInit || state == StateSelecting && c.offer.valid:
+	case state == StateInit || state == StateSelecting && c.lease.addr.IsValid():
 		// Not sent yet.
 	case state == StateBound:
 		return 0, nil // Done!
@@ -316,9 +304,10 @@ func (c *Client) Encapsulate(carrierData []byte, offsetToIP, offsetToFrame int) 
 			numOpts += n
 		}
 	case StateSelecting:
-		n, _ = EncodeOption(opts[numOpts:], OptRequestedIPaddress, c.offer.addr[:]...)
+		offered := c.lease.addr.Addr()
+		n, _ = EncodeOption(opts[numOpts:], OptRequestedIPaddress, offered[:]...)
 		numOpts += n
-		n, _ = EncodeOption(opts[numOpts:], OptServerIdentification, c.svip.addr[:]...)
+		n, _ = EncodeOption(opts[numOpts:], OptServerIdentification, c.lease.server.addr[:]...)
 		numOpts += n
 	}
 	n, _ = EncodeOption(opts[numOpts:], OptClientIdentifier, c.clientID[:c.clientIDLen]...)
@@ -337,7 +326,33 @@ func (c *Client) Encapsulate(carrierData []byte, offsetToIP, offsetToFrame int) 
 	return OptionsOffset + numOpts, nil
 }
 
+// encapsulateRelease writes the RELEASE of the lease and closes Client. Options as in RFC 2131 table 5.
+func (c *Client) encapsulateRelease(carrierData []byte, offsetToIP, offsetToFrame int) (int, error) {
+	frm, err := NewFrame(carrierData[offsetToFrame:])
+	if err != nil {
+		return 0, err
+	}
+	opts := frm.OptionsPayload()
+	if len(opts) < 255 {
+		return 0, lneto.ErrShortBuffer
+	}
+	numOpts, _ := EncodeOption(opts, OptMessageType, byte(MsgRelease))
+	n, _ := EncodeOption(opts[numOpts:], OptServerIdentification, c.lease.server.addr[:]...)
+	numOpts += n
+	n, _ = EncodeOption(opts[numOpts:], OptClientIdentifier, c.clientID[:c.clientIDLen]...)
+	numOpts += n
+	opts[numOpts] = byte(OptEnd)
+	numOpts++
+
+	c.setHeader(frm)
+	frm.SetSecs(0)
+	c.setIP(carrierData, offsetToIP)
+	c.reset(c.currentXID)
+	return OptionsOffset + numOpts, nil
+}
+
 // Demux receives server replies. Returns [lneto.ErrPacketDrop] for messages of no use to the ongoing exchange.
+// An OFFER or ACK of the exchange without a usable address or subnet mask returns an error of its own instead.
 func (c *Client) Demux(carrierData []byte, frameOffset int) error {
 	if c.isClosed() {
 		return net.ErrClosed
@@ -345,8 +360,8 @@ func (c *Client) Demux(carrierData []byte, frameOffset int) error {
 	frm, err := NewFrame(carrierData[frameOffset:])
 	if err != nil {
 		return err
-	} else if frm.XID() != c.currentXID || frm.Op() != OpReply || *frm.CHAddrAs6() != c.clientMAC {
-		return lneto.ErrPacketDrop // Reply to other client or to past exchange.
+	} else if c.release || frm.XID() != c.currentXID || frm.Op() != OpReply || *frm.CHAddrAs6() != c.clientMAC {
+		return lneto.ErrPacketDrop // RELEASE is not answered, reply to other client or to past exchange.
 	} else if frm.MagicCookie() != MagicCookie {
 		return lneto.ErrInvalidField
 	}
@@ -357,22 +372,30 @@ func (c *Client) Demux(carrierData []byte, frameOffset int) error {
 
 	msgType := c.getMessageType(frm)
 	server := c.rx.svip
-	fromServer := server == c.svip
+	fromServer := server == c.lease.server
 	awaitingServer := c.state == StateRequesting || c.state == StateRenewing
 	yiaddr := *frm.YIAddr()
 	// Of a host other than the server: not of this network, loopback, multicast, reserved or broadcast. RFC 1122 section 3.2.1.3.
-	hasAddr := yiaddr[0] != 0 && yiaddr[0] != 127 && yiaddr[0] < 224 && yiaddr != server.addr && yiaddr != c.svip.addr
+	// Nor the network or broadcast address of its subnet, whose mask the reply must hold.
+	leased := ipv4.PrefixFrom(yiaddr, c.rx.bits)
+	hasAddr := isHostAddr(yiaddr) && yiaddr != server.addr && yiaddr != c.lease.server.addr &&
+		c.rx.bits != 0 && leased.ContainsHost(yiaddr)
+	offer := msgType == MsgOffer && c.state == StateSelecting && !c.lease.addr.IsValid() && server.valid
+	ack := msgType == MsgAck && (c.state == StateRebinding || awaitingServer && (fromServer || !server.valid))
 	switch {
-	case msgType == MsgOffer && c.state == StateSelecting && !c.offer.valid && server.valid && hasAddr:
-		// Lock in on this offer.
-		c.offer.set4(*frm.YIAddr())
-		c.svip = server
+	case (offer || ack) && !hasAddr:
+		return errUnusableLease // Can't use lease without address/subnet.
 
-	case msgType == MsgAck && hasAddr && (c.state == StateRebinding || awaitingServer && (fromServer || !server.valid)):
+	case offer:
+		// Lock in on this offer.
+		c.lease.addr = leased
+		c.lease.server = server
+
+	case ack:
 		if server.valid {
-			c.svip = server
+			c.lease.server = server
 		}
-		c.setLease(frm)
+		c.setLease(frm, leased)
 		c.state = StateBound
 		c.connID.Add(1)
 
@@ -398,26 +421,13 @@ func (c *Client) getMessageType(frm Frame) MessageType {
 	return c.rx.msgType
 }
 
-// setLease replaces assigned address and lease parameters with those of the ACK frm.
-func (c *Client) setLease(frm Frame) {
-	c.offer.set4(*frm.YIAddr())
-	c.lease = leaseParams{}
+// setLease replaces assigned address and lease parameters with those of the ACK frm, which leases addr. Keeps the server.
+func (c *Client) setLease(frm Frame, addr ipv4.Prefix) {
+	c.lease = Lease{addr: addr, server: c.lease.server}
 	if giaddr := *frm.GIAddr(); giaddr != [4]byte{} {
 		c.lease.gateway.set4(giaddr) // Zero without relay agent.
 	}
 	frm.ForEachOption(c.lease.parse)
-}
-
-// setAddrs sets dst to the addresses in data and returns how many were set. Those that do not fit are ignored.
-func setAddrs(dst [][4]byte, data []byte) (n uint8) {
-	if len(data)%4 != 0 {
-		return 0
-	}
-	for i := 0; i < len(dst) && 4*i < len(data); i++ {
-		dst[i] = [4]byte(data[4*i:])
-		n++
-	}
-	return n
 }
 
 func (c *Client) isClosed() bool { return c.state == StateClosed }
@@ -430,7 +440,7 @@ func (c *Client) setHeader(frm Frame) {
 	frm.SetHardware(1, 6, 0)
 	frm.SetSecs(1)
 	if c.state.HasIP() {
-		*frm.CIAddr() = c.offer.addr // Server replies to this address.
+		*frm.CIAddr() = c.lease.addr.Addr() // Server replies to this address.
 	} else if c.reqBcast {
 		frm.SetFlags(FlagBroadcast)
 	}
@@ -451,44 +461,21 @@ func (d *Client) State() ClientState { return d.state }
 // XID returns the identifier of the ongoing or last exchange, zero if there was none or it was aborted. See [Client.Peek].
 func (d *Client) XID() uint32 { return d.currentXID }
 
-// BroadcastAddr returns the broadcast address of the subnet. Returns false if omitted by server.
-func (d *Client) BroadcastAddr() ([4]byte, bool) { return d.lease.broadcast.unpack() }
-
-// AssignedAddr returns the leased address, or the offered address if [Client.State] is yet to have an IP.
-func (d *Client) AssignedAddr() ([4]byte, bool) { return d.offer.unpack() }
+// AssignedAddr returns the leased address with the prefix length of its subnet, or the offered address if
+// [Client.State] is yet to have an IP. Invalid if there is neither.
+func (d *Client) AssignedAddr() ipv4.Prefix { return d.lease.addr }
 
 // ServerAddr returns the identifier of the server whose offer was chosen or which last granted the lease.
-func (d *Client) ServerAddr() ([4]byte, bool) { return d.svip.unpack() }
+func (d *Client) ServerAddr() ([4]byte, bool) { return d.lease.server.unpack() }
 
-// RouterAddr returns the preferred router of the subnet. Returns false if omitted by server.
-func (d *Client) RouterAddr() ([4]byte, bool) { return d.lease.router.unpack() }
-
-// GatewayAddr returns the [Frame.GIAddr] field sent with the lease. Returns false if zero. See [Client.RouterAddr] for the default route.
-func (d *Client) GatewayAddr() ([4]byte, bool) { return d.lease.gateway.unpack() }
-
-// Subnet returns the subnet mask. Returns false if omitted by server.
-func (d *Client) Subnet() ([4]byte, bool) { return d.lease.subnet.unpack() }
-
-// RebindingSeconds returns time from request to start rebinding as sent by server, zero if omitted. See [LeaseTimes].
-func (d *Client) RebindingSeconds() uint32 { return d.lease.tRebind }
-
-// RenewalSeconds returns time from request to start renewing as sent by server, zero if omitted. See [LeaseTimes].
-func (d *Client) RenewalSeconds() uint32 { return d.lease.tRenew }
-
-// IPLeaseSeconds returns time from request to lease expiry. The maximum uint32 value means it never expires.
-func (d *Client) IPLeaseSeconds() uint32 { return d.lease.tIPLease }
-
-// LeaseTimes returns usable renewal (T1) and rebinding (T2) times of a lease from the values sent by a server,
-// all in seconds, such that renew <= rebind <= lease. Zero and out of order values are replaced with
-// the defaults of RFC 2131 section 4.4.5: lease/2 and lease*7/8.
-func LeaseTimes(t1, t2, lease uint32) (renew, rebind uint32) {
-	if t2 == 0 || t2 > lease {
-		t2 = lease - lease/8 // lease*7 may overflow.
+// Lease writes the lease to dst, kept while renewing, rebinding or releasing. Without one writes the zero Lease and returns false.
+func (d *Client) Lease(dst *Lease) bool {
+	if !d.state.HasIP() {
+		*dst = Lease{}
+		return false
 	}
-	if t1 == 0 || t1 > t2 {
-		t1 = min(max(lease/2, 1), t2) // Zero would have a 1 second lease renewed without pause.
-	}
-	return t1, t2
+	*dst = d.lease
+	return true
 }
 
 // LeaseNext returns the next step to keep the lease of a client in state and how long to wait before it, zero if due.
@@ -554,56 +541,6 @@ func RequestNext(state ClientState, elapsed, sinceSent time.Duration, random uin
 		return LeaseRestart, 0 // Only the server of the chosen offer can answer, see RFC 2131 section 3.1.
 	}
 	return LeaseAwait, min(wait, max(sinceSent, minAnswerPoll))
-}
-
-// AppendDNSServers appends lease DNS servers to dst.
-func (d *Client) AppendDNSServers(dst []netip.Addr) []netip.Addr {
-	return appendAddrs(dst, d.lease.dns[:d.lease.ndns])
-}
-
-// AppendNTPServers appends lease NTP servers to dst.
-func (d *Client) AppendNTPServers(dst []netip.Addr) []netip.Addr {
-	return appendAddrs(dst, d.lease.ntps[:d.lease.nntp])
-}
-
-func appendAddrs(dst []netip.Addr, addrs [][4]byte) []netip.Addr {
-	for i := range addrs {
-		dst = append(dst, netip.AddrFrom4(addrs[i]))
-	}
-	return dst
-}
-
-// NumDNSServers returns the number of servers appended by [Client.AppendDNSServers].
-func (d *Client) NumDNSServers() int { return int(d.lease.ndns) }
-
-// DNSServerFirst returns the preferred DNS server, invalid if there is none.
-func (d *Client) DNSServerFirst() netip.Addr {
-	if d.lease.ndns < 1 {
-		return netip.Addr{}
-	}
-	return netip.AddrFrom4(d.lease.dns[0])
-}
-
-// SubnetPrefix returns the assigned address with the prefix length of its subnet. Zero value if there is no [Client.AssignedAddr]
-// or if [Client.SubnetCIDRBits] is zero: a valid /0 would hold every host.
-func (d *Client) SubnetPrefix() ipv4.Prefix {
-	prefixLen := d.SubnetCIDRBits()
-	if !d.offer.valid || prefixLen == 0 {
-		return ipv4.Prefix{}
-	}
-	return ipv4.PrefixFrom(d.offer.addr, prefixLen)
-}
-
-// SubnetCIDRBits returns the prefix length of the subnet. Zero if omitted by server or if the bits set in [Client.Subnet] are not contiguous.
-func (d *Client) SubnetCIDRBits() uint8 {
-	if !d.lease.subnet.valid {
-		return 0
-	}
-	hostMask := ^binary.BigEndian.Uint32(d.lease.subnet.addr[:])
-	if hostMask&(hostMask+1) != 0 {
-		return 0
-	}
-	return uint8(bits.LeadingZeros32(hostMask))
 }
 
 // defaultParamReqList are the options asked of the server in every message.

@@ -104,6 +104,54 @@ func TestPrefixContains(t *testing.T) {
 	}
 }
 
+func TestPrefixContainsHost(t *testing.T) {
+	tests := []struct {
+		p    Prefix
+		addr [4]byte
+		want bool
+	}{
+		{PrefixFrom([4]byte{192, 168, 1, 7}, 24), [4]byte{192, 168, 1, 1}, true},
+		{PrefixFrom([4]byte{192, 168, 1, 7}, 24), [4]byte{192, 168, 1, 254}, true},
+		{PrefixFrom([4]byte{192, 168, 1, 7}, 24), [4]byte{192, 168, 1, 0}, false},   // Network.
+		{PrefixFrom([4]byte{192, 168, 1, 7}, 24), [4]byte{192, 168, 1, 255}, false}, // Broadcast.
+		{PrefixFrom([4]byte{192, 168, 1, 7}, 24), [4]byte{192, 168, 2, 1}, false},
+		{PrefixFrom([4]byte{10, 0, 0, 4}, 30), [4]byte{10, 0, 0, 5}, true},
+		{PrefixFrom([4]byte{10, 0, 0, 4}, 30), [4]byte{10, 0, 0, 7}, false},
+		{PrefixFrom([4]byte{10, 0, 0, 4}, 31), [4]byte{10, 0, 0, 4}, true}, // RFC 3021.
+		{PrefixFrom([4]byte{10, 0, 0, 4}, 31), [4]byte{10, 0, 0, 5}, true},
+		{PrefixFrom([4]byte{10, 0, 0, 4}, 31), [4]byte{10, 0, 0, 6}, false},
+		{PrefixFrom([4]byte{10, 0, 0, 4}, 32), [4]byte{10, 0, 0, 4}, true},
+		{PrefixFrom([4]byte{10, 0, 0, 4}, 32), [4]byte{10, 0, 0, 5}, false},
+		{PrefixFrom([4]byte{10, 0, 0, 4}, 0), [4]byte{8, 8, 8, 8}, true},
+		{PrefixFrom([4]byte{10, 0, 0, 4}, 0), [4]byte{}, false},
+		{PrefixFrom([4]byte{10, 0, 0, 4}, 0), BroadcastAddr(), false},
+		{Prefix{}, [4]byte{}, false},
+	}
+	for _, tc := range tests {
+		if got := tc.p.ContainsHost(tc.addr); got != tc.want {
+			t.Errorf("%v.ContainsHost(%v) = %v, want %v", tc.p.NetipPrefix(), tc.addr, got, tc.want)
+		}
+	}
+}
+
+func TestPrefixString(t *testing.T) {
+	for _, p := range []Prefix{
+		PrefixFrom([4]byte{192, 168, 1, 7}, 24),
+		PrefixFrom([4]byte{255, 255, 255, 255}, 32),
+		PrefixFrom([4]byte{10, 0, 0, 1}, 0),
+		PrefixFrom([4]byte{}, 8),
+		{},
+	} {
+		want := p.NetipPrefix().String()
+		if got := p.String(); got != want {
+			t.Errorf("String() = %q, want %q", got, want)
+		}
+		if got := string(p.AppendString([]byte("pfx="))); got != "pfx="+want {
+			t.Errorf("AppendString() = %q, want %q", got, "pfx="+want)
+		}
+	}
+}
+
 func TestPrefixMasked(t *testing.T) {
 	// Address with host bits set.
 	p := PrefixFrom([4]byte{192, 168, 1, 5}, 24)

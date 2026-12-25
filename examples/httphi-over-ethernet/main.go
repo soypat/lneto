@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/soypat/lneto"
+	"github.com/soypat/lneto/dhcp/dhcpv4"
 	"github.com/soypat/lneto/ethernet"
 	"github.com/soypat/lneto/http/httphi"
 	"github.com/soypat/lneto/internal"
@@ -215,25 +216,26 @@ func run() (err error) {
 		dhcpRetries = 2
 	)
 	timeDHCP := timer("DHCP request completed")
-	var results xnet.DHCPResults
-	err = rstack.DoDHCPv4(context.Background(), &results, xnet.DHCPv4Config{RequestedAddr: [4]byte{192, 168, 1, 96}}, dhcpTimeout, dhcpRetries)
+	var lease dhcpv4.Lease
+	err = rstack.DoDHCPv4(context.Background(), &lease, xnet.DHCPv4Config{RequestedAddr: [4]byte{192, 168, 1, 96}}, dhcpTimeout, dhcpRetries)
 	if err != nil {
 		return fmt.Errorf("DHCP failed: %w", err)
 	}
 	timeDHCP()
-	err = stack.AssimilateDHCPResults(&results)
+	err = stack.AssimilateDHCPv4(&lease)
 	if err != nil {
-		return fmt.Errorf("assimilating DHCP results: %w", err)
+		return fmt.Errorf("assimilating DHCP lease: %w", err)
 	}
-	slog.Info("dhcp-complete", slog.String("assignedIP", string(ipv4.AppendFormatAddr(nil, results.AssignedAddr4))), slog.String("routerIP", results.Router.String()))
+	routerIP, hasRouter := lease.RouterAddr()
+	slog.Info("dhcp-complete", slog.String("assigned", lease.Addr().String()), slog.String("routerIP", string(ipv4.AppendFormatAddr(nil, routerIP))))
 
 	const (
 		arpTimeout = 2 * time.Second
 		arpRetries = 2
 	)
-	if results.Router.IsValid() {
+	if hasRouter {
 		timeResolveRouterHW := timer("Router ARP resolution")
-		routerHw, err := rstack.DoResolveHardwareAddress6(results.Router, arpTimeout, arpRetries)
+		routerHw, err := rstack.DoResolveHardwareAddress6(netip.AddrFrom4(routerIP), arpTimeout, arpRetries)
 		if err != nil {
 			return fmt.Errorf("ARP resolution of router failed: %w", err)
 		}

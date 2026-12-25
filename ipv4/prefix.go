@@ -3,6 +3,7 @@ package ipv4
 import (
 	"encoding/binary"
 	"net/netip"
+	"strconv"
 )
 
 // Prefix is a [netip.Prefix] equivalent specifically designed for IPv4.
@@ -47,6 +48,22 @@ func (p Prefix) NetipPrefix() netip.Prefix {
 	return netip.PrefixFrom(netip.AddrFrom4(p.Addr()), int(p.Bits()))
 }
 
+// String returns p in CIDR notation, such as 192.168.1.7/24, or "invalid Prefix" like [netip.Prefix.String].
+func (p Prefix) String() string {
+	var buf [len("255.255.255.255/32")]byte
+	return string(p.AppendString(buf[:0]))
+}
+
+// AppendString appends p to b as [Prefix.String] formats it.
+func (p Prefix) AppendString(b []byte) []byte {
+	if !p.IsValid() {
+		return append(b, "invalid Prefix"...)
+	}
+	b = AppendFormatAddr(b, p.Addr())
+	b = append(b, '/')
+	return strconv.AppendUint(b, uint64(p.Bits()), 10)
+}
+
 func (p Prefix) addrBitmasked() uint32 { return p.addr & p.bitmask() }
 func (p Prefix) bitmask() uint32       { return ^uint32(0) << (32 - p.Bits()) }
 
@@ -66,6 +83,14 @@ func (p Prefix) Contains(addr [4]byte) bool {
 	}
 	mask := p.bitmask()
 	return p.addr&mask == addr2bits(addr)&mask
+}
+
+// ContainsHost reports whether p includes addr and addr is neither the network nor the broadcast address of p.
+// A /31 or /32 has neither, see RFC 3021.
+func (p Prefix) ContainsHost(addr [4]byte) bool {
+	hostMask := ^p.bitmask()
+	host := addr2bits(addr) & hostMask
+	return p.Contains(addr) && (p.Bits() > 30 || host != 0 && host != hostMask)
 }
 
 // Masked returns the Prefix with address bits outside of the prefix masked to zero.

@@ -868,7 +868,7 @@ var (
 
 // DHCPv4Start starts an exchange to obtain a new lease and returns the xid that identifies it.
 // Drops the current lease and any ongoing exchange. Replies are broadcast if the stack has an IPv4 address.
-// See [StackAsync.DHCPv4Peek] and [StackAsync.DHCPv4Results].
+// See [StackAsync.DHCPv4Peek] and [StackAsync.DHCPv4Lease].
 func (s *StackAsync) DHCPv4Start(cfg DHCPv4Config) (xid uint32, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -897,15 +897,9 @@ func (s *StackAsync) DHCPv4Start(cfg DHCPv4Config) (xid uint32, err error) {
 	return xid, nil
 }
 
-// DHCPv4Renew starts an exchange to extend the lease with the server that granted it, resolving its
+// dhcpv4Renew starts an exchange to extend the lease with the server that granted it, resolving its
 // hardware address over ARP. Returns [lneto.ErrBadState] without a lease or while rebinding, and
 // [lneto.ErrAlreadyRegistered] if another node took the DHCP client port.
-func (s *StackAsync) DHCPv4Renew() (xid uint32, err error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.dhcpv4Renew(s.mono.Nanotime())
-}
-
 func (s *StackAsync) dhcpv4Renew(now int64) (xid uint32, err error) {
 	leaseStart := s.dhcpv4StateStart()
 	xid = s.krand32()
@@ -914,22 +908,11 @@ func (s *StackAsync) dhcpv4Renew(now int64) (xid uint32, err error) {
 		return 0, err
 	}
 	s.dhcpReqAt, s.dhcpSentAt, s.dhcpLeaseAt = now, now, leaseStart
-	server, _ := s.dhcp.ServerAddr()
-	mac, err := s.arpt.hwDynamicResolve(server, &s.arp) // Nil for servers off subnet: sent to gateway.
-	if err != nil {
-		return 0, err
-	}
-	return s.registerDHCPv4(xid, mac)
+	return s.registerDHCPv4Server(xid)
 }
 
-// DHCPv4Rebind starts an exchange to extend the lease with any server. Returns [lneto.ErrBadState]
+// dhcpv4Rebind starts an exchange to extend the lease with any server. Returns [lneto.ErrBadState]
 // without a lease and [lneto.ErrAlreadyRegistered] if another node took the DHCP client port.
-func (s *StackAsync) DHCPv4Rebind() (xid uint32, err error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.dhcpv4Rebind(s.mono.Nanotime())
-}
-
 func (s *StackAsync) dhcpv4Rebind(now int64) (xid uint32, err error) {
 	leaseStart := s.dhcpv4StateStart()
 	xid = s.krand32()
@@ -946,11 +929,11 @@ func (s *StackAsync) dhcpv4Rebind(now int64) (xid uint32, err error) {
 // each time, see [dhcpv4.RequestNext]. Does not block: call again after wait or sooner. The returned step is one of:
 //   - [dhcpv4.LeaseRenew], [dhcpv4.LeaseRebind]: lease is kept. err is set if a request was due and could not be sent.
 //   - [dhcpv4.LeaseKeep]: lease does not expire. No need to call again.
-//   - [dhcpv4.LeaseAwait]: a new lease is being requested.
+//   - [dhcpv4.LeaseAwait]: a new lease is being requested, or the lease released, see [StackAsync.DHCPv4Close].
 //   - [dhcpv4.LeaseRestart]: no lease, i.e. expired, refused by server or server is gone since its offer.
 //     Stop using its address and request a new one.
 //
-// An extended lease may carry other parameters, see [StackAsync.DHCPv4Results].
+// An extended lease may carry other parameters, see [StackAsync.DHCPv4Lease].
 func (s *StackAsync) DHCPv4Maintain() (step dhcpv4.LeaseStep, wait time.Duration, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -985,7 +968,19 @@ func (s *StackAsync) dhcpv4Next(now int64) (step dhcpv4.LeaseStep, wait time.Dur
 	if !state.HasIP() {
 		return dhcpv4.RequestNext(state, elapsed, sinceSent, s.dhcp.XID())
 	}
-	return dhcpv4.LeaseNext(state, s.dhcp.RenewalSeconds(), s.dhcp.RebindingSeconds(), s.dhcp.IPLeaseSeconds(), elapsed, sinceSent)
+	var l dhcpv4.Lease
+	s.dhcp.Lease(&l)
+	lease := l.IPLeaseSeconds()
+	step, wait = dhcpv4.LeaseNext(state, l.RenewalSeconds(), l.RebindingSeconds(), lease, elapsed, sinceSent)
+	if s.dhcp.Releasing() && step != dhcpv4.LeaseRestart {
+		// RELEASE is written on egress: poll for it until the lease expires, after which the address is no longer ours.
+		wait = time.Second
+		if step != dhcpv4.LeaseKeep {
+			wait = min(wait, time.Duration(lease)*time.Second-elapsed)
+		}
+		return dhcpv4.LeaseAwait, wait
+	}
+	return step, wait
 }
 
 // dhcpv4StateStart returns when the lease was requested, from which its times count. See RFC 2131 section 4.4.1.
@@ -996,6 +991,36 @@ func (s *StackAsync) dhcpv4StateStart() int64 {
 		return s.dhcpReqAt // Requested, obtained or extended by the last exchange.
 	}
 	return s.dhcpLeaseAt
+}
+
+// DHCPv4Close releases the lease to the server that granted it, resolving its hardware address over ARP: the RELEASE
+// is sent on egress, see [dhcpv4.Client.Close]. The stack keeps its address, needed to send it: stop using the address
+// once [StackAsync.DHCPv4Peek] of xid returns [dhcpv4.StateClosed]. Without a lease ends any exchange and returns a zero
+// xid. On error the lease is dropped without notifying the server.
+func (s *StackAsync) DHCPv4Close() (xid uint32, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	leaseStart := s.dhcpv4StateStart()
+	s.dhcp.Close(s.krand32())
+	if s.dhcp.State() == dhcpv4.StateClosed {
+		return 0, nil // No lease to release.
+	}
+	s.dhcpReqAt = leaseStart // Close ends any extension: the lease counts from its own request again.
+	xid, err = s.registerDHCPv4Server(s.dhcp.XID())
+	if err != nil {
+		s.dhcp.Abort() // Would never be sent.
+	}
+	return xid, err
+}
+
+// registerDHCPv4Server registers the DHCP client for exchange xid with the server that granted the lease.
+func (s *StackAsync) registerDHCPv4Server(xid uint32) (uint32, error) {
+	server, _ := s.dhcp.ServerAddr()
+	mac, err := s.arpt.hwDynamicResolve(server, &s.arp) // Nil for servers off subnet: sent to gateway.
+	if err != nil {
+		return 0, err
+	}
+	return s.registerDHCPv4(xid, mac)
 }
 
 // registerDHCPv4 registers the DHCP client for exchange xid, which sends to mac and may receive broadcasts.
@@ -1018,9 +1043,9 @@ func (s *StackAsync) DHCPv4Peek(xid uint32) (state dhcpv4.ClientState, ok bool) 
 	return state, ok
 }
 
-// DHCPv4Retransmit sends the unanswered message of exchange xid again, for use after a timeout. No effect if there is none
+// dhcpv4RetransmitExchange sends the unanswered message of exchange xid again, for use after a timeout. No effect if there is none
 // or while renewing or rebinding. ok is false if aborted or superseded by another exchange.
-func (s *StackAsync) DHCPv4Retransmit(xid uint32) (ok bool) {
+func (s *StackAsync) dhcpv4RetransmitExchange(xid uint32) (ok bool) {
 	s.mu.Lock()
 	ok = s.dhcpv4Retransmit(xid, s.mono.Nanotime())
 	s.mu.Unlock()
@@ -1039,32 +1064,21 @@ func (s *StackAsync) dhcpv4Retransmit(xid uint32, now int64) (ok bool) {
 	return ok
 }
 
-// DHCPv4Results writes the lease to dst, reusing the capacity of its slices. Errors without a lease.
-func (s *StackAsync) DHCPv4Results(dst *DHCPResults) error {
+// DHCPv4Lease writes the DHCPv4 lease to dst, see [dhcpv4.Client.Lease], and returns when it was requested, from which
+// its times count, see RFC 2131 section 4.4.1. start changes each time the lease is extended and is in nanoseconds of the
+// stack clock, see [StackConfig.Nanotime]. Errors without a lease, writing the zero Lease. See [StackAsync.AssimilateDHCPv4]
+// to apply it, also after DHCPv4Maintain extends it: an extended lease may carry other parameters.
+// See [dhcpv4.LeaseNext] for when to extend it and [StackAsync.DHCPv4Maintain] to do so.
+func (s *StackAsync) DHCPv4Lease(dst *dhcpv4.Lease) (start int64, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.dhcp.State().HasIP() {
-		return errDHCPNoLease
+	if !s.dhcp.Lease(dst) {
+		return 0, errDHCPNoLease
 	}
-	assigned4, _ := s.dhcp.AssignedAddr()
-	renew, rebind := dhcpv4.LeaseTimes(s.dhcp.RenewalSeconds(), s.dhcp.RebindingSeconds(), s.dhcp.IPLeaseSeconds())
-	*dst = DHCPResults{
-		DNSServers:    s.dhcp.AppendDNSServers(dst.DNSServers[:0]), // reuse field capacity.
-		NTPServers:    s.dhcp.AppendNTPServers(dst.NTPServers[:0]),
-		Router:        addr4(s.dhcp.RouterAddr()),
-		Subnet:        s.dhcp.SubnetPrefix().NetipPrefix(),
-		AssignedAddr4: assigned4,
-		ServerAddr:    addr4(s.dhcp.ServerAddr()),
-		BroadcastAddr: addr4(s.dhcp.BroadcastAddr()),
-		Gateway:       addr4(s.dhcp.GatewayAddr()),
-		TRebind:       rebind,
-		TRenewal:      renew,
-		TLease:        s.dhcp.IPLeaseSeconds(),
-	}
-	return nil
+	return s.dhcpv4StateStart(), nil
 }
 
-// DHCPv4Abort ends any ongoing exchange and drops the lease without notifying the server.
+// DHCPv4Abort ends any ongoing exchange and drops the lease without notifying the server, see [StackAsync.DHCPv4Close].
 // The stack keeps its address.
 func (s *StackAsync) DHCPv4Abort() {
 	s.mu.Lock()
@@ -1151,22 +1165,6 @@ func (s *StackAsync) setAcceptMulticast4(enabled bool) {
 	s.ip4.SetAcceptMulticast4(enabled)
 }
 
-// DHCPResults is a DHCPv4 lease. Addresses not offered by the server are invalid, i.e. Router.
-// See [dhcpv4.LeaseNext] for when to extend it and [StackAsync.DHCPv4Maintain] to do so.
-type DHCPResults struct {
-	DNSServers    []netip.Addr
-	NTPServers    []netip.Addr
-	Router        netip.Addr
-	AssignedAddr4 [4]byte
-	ServerAddr    netip.Addr
-	BroadcastAddr netip.Addr
-	Gateway       netip.Addr
-	Subnet        netip.Prefix
-	TRebind       uint32 // [seconds]
-	TRenewal      uint32
-	TLease        uint32 // IP lease time [seconds].
-}
-
 type Statistics struct {
 	// Total amount of bytes sent over encapsulate.
 	TotalSent uint64
@@ -1180,34 +1178,26 @@ func (s *StackAsync) ReadStatistics(stats *Statistics) {
 	s.mu.Unlock()
 }
 
-// AssimilateDHCPResults sets the stack's following parameters:
+// AssimilateDHCPv4 sets the stack's following parameters from lease, see [StackAsync.DHCPv4Lease]:
 //   - IPv4 address.
-//   - DNS server.
-//   - Subnet.
-func (stack *StackAsync) AssimilateDHCPResults(results *DHCPResults) error {
+//   - DNS server, kept if lease has none: the last one set, initially that of [StackConfig.DNSServer].
+//   - Subnet: hosts outside it are reached through the gateway.
+//
+// The zero Lease clears address and subnet. The gateway hardware address is set apart, see [StackAsync.SetGatewayHardwareAddr].
+// See [dhcpv4.LeaseConfig] for a hard-coded lease.
+func (stack *StackAsync) AssimilateDHCPv4(lease *dhcpv4.Lease) error {
 	stack.mu.Lock()
 	defer stack.mu.Unlock()
-	stack.arpt.subnet4 = ipv4.PrefixFromNetip(results.Subnet) // Zero, routing via the gateway, if invalid or not IPv4.
-	if !internal.IsZeroed(results.AssignedAddr4) {
-		err := stack.setIPAddr4(results.AssignedAddr4)
-		if err != nil {
-			return err
-		}
+	addr := lease.Addr()
+	err := stack.setIPAddr4(addr.Addr())
+	if err != nil {
+		return err
 	}
-	if len(results.DNSServers) > 0 {
-		if !results.DNSServers[0].IsValid() || !results.DNSServers[0].Is4() {
-			return lneto.ErrInvalidAddr
-		}
-		stack.dnssv = results.DNSServers[0]
+	stack.arpt.subnet4 = addr
+	if lease.NumDNSServers() > 0 {
+		stack.dnssv = netip.AddrFrom4(lease.DNSServer(0))
 	}
 	return nil
-}
-
-func addr4(addr [4]byte, ok bool) netip.Addr {
-	if !ok {
-		return netip.Addr{}
-	}
-	return netip.AddrFrom4(addr)
 }
 
 // Debug prints debugging and heap information.

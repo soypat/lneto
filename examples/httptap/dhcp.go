@@ -63,9 +63,12 @@ func newDHCPInterceptor(iface ltesto.Interface, svIP [4]byte, svMAC [6]byte, sub
 	}
 	err := d.sv.Configure(dhcpv4.ServerConfig{
 		ServerAddr: svIP,
-		Gateway:    svIP,
-		DNS:        [4]byte{8, 8, 8, 8},
-		Subnet:     subnet,
+		LeaseConfig: dhcpv4.LeaseConfig{
+			Router:       svIP,
+			DNS:          [][4]byte{{8, 8, 8, 8}},
+			SubnetBits:   subnet.Bits(),
+			LeaseSeconds: 3600,
+		},
 	})
 	return d, err
 }

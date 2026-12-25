@@ -20,8 +20,8 @@ func TestInitialClientRequestAddressFields(t *testing.T) {
 	}
 	var server Server
 	if err := server.Configure(ServerConfig{
-		ServerAddr: serverAddr,
-		Subnet:     ipv4.PrefixFrom(serverAddr, 24),
+		ServerAddr:  serverAddr,
+		LeaseConfig: LeaseConfig{SubnetBits: 24, LeaseSeconds: 3600},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -108,7 +108,7 @@ func TestInitialClientRequestAddressFields(t *testing.T) {
 	if got := client.State(); got != StateBound {
 		t.Errorf("client state = %v, want %v", got, StateBound)
 	}
-	if got, ok := client.AssignedAddr(); !ok || got != clientAddr {
-		t.Errorf("assigned address = %v, valid=%v; want %v", got, ok, clientAddr)
+	if got := client.AssignedAddr(); got != ipv4.PrefixFrom(clientAddr, 24) {
+		t.Errorf("assigned address = %v; want %v/24", got.NetipPrefix(), clientAddr)
 	}
 }
