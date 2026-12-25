@@ -51,7 +51,7 @@ type Client struct {
 	state       ClientState
 	svIPtos     ipv4.ToS
 	resend      bool // Message sent from the current state is pending: set by Retransmit and on starting to renew or rebind.
-	reqBcast    bool // RequestConfig.Broadcast.
+	reqBcast    bool // RequestConfig.Broadcast, or set by Retransmit.
 	clientIDLen uint8
 	clientID    [maxClientID]byte
 	clientMAC   [6]byte
@@ -151,7 +151,8 @@ type RequestConfig struct {
 	// Empty uses the hardware type and ClientHardwareAddr, see RFC 2132 section 9.14.
 	ClientID []byte
 	// Broadcast asks server to broadcast replies until lease is obtained. Set if the stack
-	// cannot receive packets addressed to the offered address.
+	// cannot receive packets addressed to the offered address. [Client.Retransmit] sets it
+	// for the rest of the exchange.
 	Broadcast bool
 }
 
@@ -219,11 +220,13 @@ func (c *Client) Peek(xid uint32) (state ClientState, ok bool) {
 }
 
 // Retransmit makes the unanswered DISCOVER or REQUEST of exchange xid pending again. No effect if there is none or while
-// renewing or rebinding. ok is false if aborted or superseded by another exchange.
+// renewing or rebinding. ok is false if aborted or superseded by another exchange. The resent message and the rest of
+// the exchange ask for broadcast replies: a server that resolves the offered address before replying gets no answer.
 func (c *Client) Retransmit(xid uint32) (ok bool) {
 	state, ok := c.Peek(xid)
 	if ok && (state == StateSelecting && !c.offer.valid || state == StateRequesting) {
 		c.resend = true
+		c.reqBcast = true // Server may be unable to resolve the offered address: not answered until assigned.
 	}
 	return ok
 }

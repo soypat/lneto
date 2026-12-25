@@ -391,8 +391,40 @@ func TestClient_Send(t *testing.T) {
 				ct.send()
 				ct.retransmit()
 			},
-			want: clientMsg{msgType: MsgRequest, tos: testToS, ipSrc: anyAddr, ipDst: testBroadcast, clientID: defaultID,
+			want: clientMsg{msgType: MsgRequest, tos: testToS, ipSrc: anyAddr, ipDst: testBroadcast, flags: FlagBroadcast,
+				clientID: defaultID, reqAddr: testLeaseAddr[:], serverID: testServer1[:]},
+		},
+		{
+			name: "discover again asks for broadcast", // The server may be unable to reach the offered address.
+			start: func(ct *clientTester) {
+				begin(RequestConfig{})(ct)
+				ct.send()
+				ct.retransmit()
+			},
+			want: clientMsg{msgType: MsgDiscover, ipSrc: anyAddr, ipDst: testBroadcast, flags: FlagBroadcast, clientID: defaultID},
+		},
+		{
+			name: "request after discover again keeps broadcast",
+			start: func(ct *clientTester) {
+				begin(RequestConfig{})(ct)
+				ct.send()
+				ct.retransmit()
+				ct.send()
+				ct.mustReceive(offerFrom(testServer1))
+			},
+			want: clientMsg{msgType: MsgRequest, ipSrc: anyAddr, ipDst: testBroadcast, flags: FlagBroadcast, clientID: defaultID,
 				reqAddr: testLeaseAddr[:], serverID: testServer1[:]},
+		},
+		{
+			name: "next exchange starts without broadcast",
+			start: func(ct *clientTester) {
+				begin(RequestConfig{})(ct)
+				ct.send()
+				ct.retransmit()
+				ct.send()
+				begin(RequestConfig{})(ct)
+			},
+			want: clientMsg{msgType: MsgDiscover, ipSrc: anyAddr, ipDst: testBroadcast, clientID: defaultID},
 		},
 		{
 			name: "renew", start: extended(RequestConfig{}, (*clientTester).renew),

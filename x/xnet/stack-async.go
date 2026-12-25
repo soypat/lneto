@@ -867,7 +867,8 @@ var (
 )
 
 // DHCPv4Start starts an exchange to obtain a new lease and returns the xid that identifies it.
-// Drops the current lease and any ongoing exchange. Replies are broadcast if the stack has an IPv4 address.
+// Drops the current lease and any ongoing exchange. Replies are broadcast if the stack has an IPv4 address
+// or once a message is sent again.
 // See [StackAsync.DHCPv4Peek] and [StackAsync.DHCPv4Results].
 func (s *StackAsync) DHCPv4Start(cfg DHCPv4Config) (xid uint32, err error) {
 	s.mu.Lock()
