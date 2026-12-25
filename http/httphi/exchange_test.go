@@ -1756,7 +1756,8 @@ func TestHandleMissStatus(t *testing.T) {
 		{name: "wildcard under other method", register: reg("DELETE /items/{id}"), request: "GET /items/7", want: resp405("DELETE")},
 		{name: "bare path serves any method", register: reg("GET /health", "/health"), request: "POST /health", want: "HTTP/1.1 204 No Content\r\n\r\n"},
 		{name: "unregistered path", register: reg("GET /health"), request: "GET /nowhere", want: "HTTP/1.1 404 Not Found\r\n\r\n"},
-		{name: "extension method not named", register: reg("PROPFIND /dav"), request: "GET /dav", want: resp405("")},
+		{name: "extension method named", register: reg("PROPFIND /dav"), request: "GET /dav", want: resp405("PROPFIND")},
+		{name: "extension method after standard", register: reg("PROPFIND /dav", "GET /dav"), request: "POST /dav", want: resp405("GET, PROPFIND")},
 		{
 			name: "every standard method",
 			register: reg("GET /x", "HEAD /x", "POST /x", "PUT /x", "PATCH /x", "DELETE /x", "CONNECT /x", "OPTIONS /x", "TRACE /x",
@@ -1830,4 +1831,50 @@ func serveMiss(patterns []string, requestLine string) (string, error) {
 		return "", err
 	}
 	return conn.ViewWritten(), nil
+}
+
+// Handle answers a miss with whatever status a user implemented Mux gives. The
+// Allow field of a 405 comes from the Mux's optional WriteAllowed, whose byte
+// count is not trusted: a count dst cannot hold drops the response, not panic.
+func TestHandleCustomMuxMiss(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		mux  Mux
+		want string // Whole response, empty when dropped.
+	}{
+		{name: "zero status", mux: missMux{0}, want: "HTTP/1.1 404 Not Found\r\n\r\n"},
+		{name: "any status", mux: missMux{418}, want: "HTTP/1.1 418 I'm a teapot\r\n\r\n"},
+		{name: "allow not implemented", mux: missMux{405}, want: "HTTP/1.1 405 Method Not Allowed\r\n\r\n"},
+		{name: "allow listed", mux: allowMux{missMux: missMux{405}, allow: "GET"}, want: resp405("GET")},
+		{name: "allow count past dst", mux: allowMux{missMux: missMux{405}, allow: "GET", lie: 4096}, want: ""},
+		{name: "allow count negative", mux: allowMux{missMux: missMux{405}, allow: "GET", lie: -4}, want: ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			conn := serve(t, "POST /x HTTP/1.1\r\nHost: h\r\n\r\n", test.mux)
+			if got := conn.ViewWritten(); got != test.want {
+				t.Errorf("want %q, got %q", test.want, got)
+			}
+		})
+	}
+}
+
+// missMux misses every request with status.
+type missMux struct{ status int }
+
+func (m missMux) LookupHandler(Method, []byte, []PathValue) (string, HandlerFunc, int) {
+	return "", nil, m.status
+}
+
+func (m missMux) MaxPathValues() int { return 0 }
+
+// allowMux is a missMux listing allow as the methods a path is served under,
+// reporting lie more bytes written than it did.
+type allowMux struct {
+	missMux
+	allow string
+	lie   int
+}
+
+func (m allowMux) WriteAllowed(_, dst []byte) (int, error) {
+	return copy(dst, m.allow) + m.lie, nil
 }

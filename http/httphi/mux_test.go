@@ -177,11 +177,6 @@ func (m *pathValueMux) LookupHandler(method Method, path []byte, dst []PathValue
 	return "", nil, StatusNotFound
 }
 
-// WriteAllowed lists nothing: pathValueMux never answers 405.
-func (m *pathValueMux) WriteAllowed(path, dst []byte) (int, error) {
-	return 0, nil
-}
-
 // A wildcard bound by one request must not be readable by the next request the
 // same pooled exchange serves. A literal pattern binds nothing, so it never
 // overwrites the previous request's slots, and the values it would leak alias a
@@ -331,6 +326,7 @@ func TestMuxSliceHandlePanicsOnBadRegistration(t *testing.T) {
 		{name: "no leading slash", reg: "GET x"},
 		{name: "bare path no slash", reg: "x"},
 		{name: "empty path after method", reg: "GET "},
+		{name: "method token too long", reg: strings.Repeat("X", 255) + " /x"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var sm MuxSlice
@@ -523,8 +519,8 @@ func TestMuxSliceZeroValueWildcardStillMatches(t *testing.T) {
 
 // WriteAllowed lists, in Method order, the methods of every registration whose
 // pattern matches the path: the Allow field of a 405. A bare path serves every
-// method, an extension method has no name to list, and a list that does not
-// fit is refused whole.
+// method, extension methods follow by their registered token, each once, and a
+// list that does not fit is refused whole.
 func TestMuxSliceWriteAllowed(t *testing.T) {
 	const allStandard = "GET, HEAD, POST, PUT, PATCH, DELETE, CONNECT, OPTIONS, TRACE"
 	for _, test := range []struct {
@@ -539,9 +535,13 @@ func TestMuxSliceWriteAllowed(t *testing.T) {
 		{name: "other paths ignored", register: reg("GET /a", "POST /b"), path: "/a", dstLen: 64, want: "GET"},
 		{name: "no match", register: reg("GET /a"), path: "/b", dstLen: 64, want: ""},
 		{name: "bare path serves every method", register: reg("/echo"), path: "/echo", dstLen: 64, want: allStandard},
-		{name: "extension not named", register: reg("PROPFIND /dav", "GET /dav"), path: "/dav", dstLen: 64, want: "GET"},
+		{name: "extension after standard", register: reg("PROPFIND /dav", "GET /dav"), path: "/dav", dstLen: 64, want: "GET, PROPFIND"},
+		{name: "extensions in registration order", register: reg("MKCOL /dav/a", "PROPFIND /dav/{f}"), path: "/dav/a", dstLen: 64, want: "MKCOL, PROPFIND"},
+		{name: "extension listed once", register: reg("PROPFIND /dav/a", "PROPFIND /dav/{f}", "PROPFIND /dav/"), path: "/dav/a", dstLen: 64, want: "PROPFIND"},
+		{name: "extension prefix is another token", register: reg("PROPFINDX /dav/a", "PROPFIND /dav/{f}"), path: "/dav/a", dstLen: 64, want: "PROPFINDX, PROPFIND"},
 		{name: "exact fit", register: reg("GET /h", "POST /h"), path: "/h", dstLen: len("GET, POST"), want: "GET, POST"},
 		{name: "short buffer", register: reg("GET /h", "POST /h"), path: "/h", dstLen: len("GET, POST") - 1, wantErr: lneto.ErrShortBuffer},
+		{name: "short buffer for extension", register: reg("GET /h", "PROPFIND /h"), path: "/h", dstLen: len("GET, PROPFIND") - 1, wantErr: lneto.ErrShortBuffer},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var sm MuxSlice
