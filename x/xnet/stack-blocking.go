@@ -297,8 +297,8 @@ func (s StackBlocking) waitDialTCP(ctx context.Context, conn *tcp.Conn, timeout 
 		// Reversed, a dial could read CLOSED and then no pending SYN, and fail while healthy.
 		awaitingSyn := conn.AwaitingSynSend()
 		state := conn.State()
-		if state == tcp.StateEstablished {
-			return nil
+		if state == tcp.StateEstablished || state == tcp.StateCloseWait {
+			return nil // In CLOSE-WAIT the peer has closed already, but what it sent can be read.
 		} else if state != tcp.StateSynSent && state != tcp.StateSynRcvd && !awaitingSyn {
 			// Unexpected state, abort and terminate connection.
 			if err = conn.Err(); err != nil {
