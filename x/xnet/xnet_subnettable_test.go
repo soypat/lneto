@@ -144,6 +144,39 @@ func TestStackAsync_ListenerSynAckAddressedToClient(t *testing.T) {
 	}
 }
 
+// TestSubnetTable_PatchEgressMAC_NoGateway checks that a unicast to a learned peer
+// goes to its MAC if no gateway is set, which addresses all frames to the broadcast
+// MAC. Linux drops TCP in broadcast frames. IP broadcasts must stay broadcast.
+func TestSubnetTable_PatchEgressMAC_NoGateway(t *testing.T) {
+	clientIP := [4]byte{10, 0, 0, 1}
+	clientMAC := [6]byte{0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x01}
+	serverIP := [4]byte{10, 0, 0, 2}
+	serverMAC := [6]byte{0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x02}
+	broadcast := ethernet.BroadcastAddr()
+
+	var st subnetTable
+	st.reset(4, 2) // One slot stays empty.
+	st.subnet4 = ipv4.PrefixFrom(serverIP, 24)
+	st.learnFromIngressEthernet(makeMinimalIPv4Frame(serverMAC, clientMAC, clientIP, serverIP))
+	for _, tc := range []struct {
+		name string
+		dst  [4]byte
+		want [6]byte
+	}{
+		{"learned peer", clientIP, clientMAC},
+		{"unknown peer", [4]byte{10, 0, 0, 3}, broadcast},
+		{"limited broadcast", [4]byte{255, 255, 255, 255}, broadcast},
+		{"subnet broadcast", [4]byte{10, 0, 0, 255}, broadcast},
+		{"unspecified", [4]byte{}, broadcast},
+	} {
+		frame := makeMinimalIPv4Frame(broadcast, serverMAC, serverIP, tc.dst)
+		st.patchEgressMAC(frame)
+		if got := [6]byte(frame[0:6]); got != tc.want {
+			t.Errorf("%s: got Ethernet dst %x, want %x", tc.name, got, tc.want)
+		}
+	}
+}
+
 // makeMinimalIPv4Frame builds a 35-byte Ethernet+IPv4 frame (no payload, 1 padding byte).
 // This is the minimum size that passes both learnFromIngressEthernet (>34) and patchEgressMAC (>=34) checks.
 func makeMinimalIPv4Frame(dstMAC, srcMAC [6]byte, srcIP, dstIP [4]byte) []byte {
