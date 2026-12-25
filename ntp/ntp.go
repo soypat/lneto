@@ -309,8 +309,34 @@ func CalculateSystemPrecision(nowNano func() int64, iters []int64) int8 {
 			iters[i] = nowNano()
 		}
 	}
-	const seconds = 1_000_000_000 // nanoseconds
-	avg := (iters[maxIter-1] - iters[0]) / int64(maxIter)
-	avgSeconds := float64(avg) / seconds
-	return int8(math.Log2(avgSeconds))
+	diff := iters[maxIter-1] - iters[0]
+	if diff <= 0 {
+		return 0 // The clock did not advance, report a coarse precision of one second.
+	}
+	return precisionLog2(diff / int64(maxIter))
+}
+
+// precisionLog2 returns int8(math.Log2(avg/1e9)), the base-2 logarithm of a
+// duration of avg nanoseconds in seconds truncated toward zero, using integer
+// bit math so that no floating point logarithm is linked into small binaries.
+// avg must not be negative. Zero, an average below a nanosecond, gives -30.
+func precisionLog2(avg int64) int8 {
+	const second = uint64(time.Second)
+	v := uint64(avg)
+	if v < second {
+		// Truncating a negative logarithm rounds it up: find the largest n
+		// for which v<<n does not exceed a second; the result is -n.
+		n := bits.LeadingZeros64(v) - bits.LeadingZeros64(second)
+		if v<<n > second {
+			n--
+		}
+		return int8(-n)
+	}
+	// Truncating a non-negative logarithm rounds it down: find the largest
+	// n for which second<<n does not exceed v.
+	n := bits.Len64(v) - bits.Len64(second)
+	if second<<n > v {
+		n--
+	}
+	return int8(n)
 }
