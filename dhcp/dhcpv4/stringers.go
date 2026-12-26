@@ -168,16 +168,17 @@ func _() {
 	// An "invalid array index" compiler error signifies that the constant values have changed.
 	// Re-run the stringer command to generate them again.
 	var x [1]struct{}
-	_ = x[LeaseKeep-0]
-	_ = x[LeaseRenew-1]
-	_ = x[LeaseRebind-2]
-	_ = x[LeaseRestart-3]
-	_ = x[LeaseAwait-4]
+	_ = x[leaseUndefined-0]
+	_ = x[LeaseKeep-1]
+	_ = x[LeaseRenew-2]
+	_ = x[LeaseRebind-3]
+	_ = x[LeaseRestart-4]
+	_ = x[LeaseAwait-5]
 }
 
-const _LeaseStep_name = "keeprenewrebindrestartawait"
+const _LeaseStep_name = "undefinedkeeprenewrebindrestartawait"
 
-var _LeaseStep_index = [...]uint8{0, 4, 9, 15, 22, 27}
+var _LeaseStep_index = [...]uint8{0, 9, 13, 18, 24, 31, 36}
 
 func (i LeaseStep) String() string {
 	idx := int(i) - 0

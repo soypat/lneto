@@ -13,6 +13,10 @@ import (
 // Not returned by [Client], which enters [StateClosed] instead. For use by callers of [Client.Peek].
 var ErrNAK = errors.New("dhcpv4: server sent NAK")
 
+// errUnusableLease is returned by [Client.Demux] for an OFFER or ACK of the ongoing exchange whose address
+// or subnet mask is missing or unusable, so a misbehaving server is told apart from unrelated traffic.
+var errUnusableLease = errors.New("dhcpv4: reply holds no usable address or subnet mask")
+
 // ClientState transition table during request:
 //
 //	StateInit      -> | Send out Discover  | -> StateSelecting
@@ -53,8 +57,9 @@ func (state ClientState) HasIP() bool {
 type LeaseStep uint8
 
 const (
+	leaseUndefined LeaseStep = iota // undefined
 	// Lease does not expire: nothing to do.
-	LeaseKeep LeaseStep = iota // keep
+	LeaseKeep // keep
 	// Extend lease with the server that granted it. See [Client.BeginRenew].
 	LeaseRenew // renew
 	// Extend lease with any server. See [Client.BeginRebind].
@@ -62,6 +67,7 @@ const (
 	// Lease expired: stop using the address and obtain a new one. See [Client.BeginRequest].
 	LeaseRestart // restart
 	// A new lease is being requested: wait for a reply. See [Client.Retransmit].
+	// Also suits a lease being released, see [Client.Releasing].
 	LeaseAwait // await
 )
 

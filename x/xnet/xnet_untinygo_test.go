@@ -56,7 +56,7 @@ func TestStackAsyncNoIPv6(t *testing.T) {
 	// If this exported method is missing the binary was likely stripped
 	// (e.g. -ldflags="-s -w") and the IPv6 absence check below would be
 	// meaningless since every symbol would be gone.
-	const wantSym = "(*StackAsync).AssimilateDHCPResults"
+	const wantSym = "(*StackAsync).AssimilateDHCPv4"
 	if !elfContainsSymbol(t, syms, wantSym) {
 		t.Fatalf("expected symbol %q in %s; symbol table may be stripped", wantSym, name)
 	}

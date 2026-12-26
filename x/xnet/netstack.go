@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/soypat/lneto"
+	"github.com/soypat/lneto/dhcp/dhcpv4"
 	"github.com/soypat/lneto/tcp"
 	"github.com/soypat/lneto/udp"
 	"github.com/soypat/lneto/x/netdev"
@@ -129,7 +130,7 @@ func (netstack *Netstack) EnableICMP(enabled bool) error {
 }
 
 // EnableDHCP performs a DHCPv4 request, writes the assigned address into the
-// stack, and resolves the gateway hardware address via ARP. subnetBits is -1 if the server omitted the subnet mask.
+// stack, and resolves the gateway hardware address via ARP. subnetBits is the prefix length of the assigned address.
 func (netstack *Netstack) EnableDHCP(ctx context.Context, enabled bool, requestAddr netip.Addr) (assigned netip.Addr, routerGW netip.Addr, subnetBits int, err error) {
 	var addr [4]byte
 	if !enabled {
@@ -145,24 +146,29 @@ func (netstack *Netstack) EnableDHCP(ctx context.Context, enabled bool, requestA
 	if ok {
 		timeout = time.Until(deadline)
 	}
-	var results DHCPResults
-	err = netstack.gstack.blk.DoDHCPv4(ctx, &results, DHCPv4Config{RequestedAddr: addr}, timeout)
+	var lease dhcpv4.Lease
+	err = netstack.gstack.blk.DoDHCPv4(ctx, &lease, DHCPv4Config{RequestedAddr: addr}, timeout)
 	if err != nil {
 		return netip.Addr{}, netip.Addr{}, 0, err
 	}
+	assigned = netip.AddrFrom4(lease.Addr().Addr())
+	subnetBits = int(lease.Addr().Bits())
+	if router, ok := lease.RouterAddr(); ok {
+		routerGW = netip.AddrFrom4(router)
+	}
 	// Write IP, subnet and DNS into the stack.
-	if err = netstack.stack.AssimilateDHCPResults(&results); err != nil {
-		return netip.AddrFrom4(results.AssignedAddr4), results.Router, results.Subnet.Bits(), err
+	if err = netstack.stack.AssimilateDHCPv4(&lease); err != nil {
+		return assigned, routerGW, subnetBits, err
 	}
 	// Resolve gateway hardware address so egress packets are unicasted to the
 	// router rather than broadcast. Failure is non-fatal.
-	if results.Router.IsValid() {
-		gwHW, gwErr := netstack.gstack.blk.DoResolveHardwareAddress6(results.Router, 2*time.Second)
+	if routerGW.IsValid() {
+		gwHW, gwErr := netstack.gstack.blk.DoResolveHardwareAddress6(routerGW, 2*time.Second)
 		if gwErr == nil {
 			netstack.stack.SetGatewayHardwareAddr(gwHW)
 		}
 	}
-	return netip.AddrFrom4(results.AssignedAddr4), results.Router, results.Subnet.Bits(), nil
+	return assigned, routerGW, subnetBits, nil
 }
 
 // Socket is a berkeley socket abstraction. Returns an [net.Listener] or [net.Conn] depending on laddr/raddr combination.

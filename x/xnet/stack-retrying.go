@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/soypat/lneto"
+	"github.com/soypat/lneto/dhcp/dhcpv4"
 	"github.com/soypat/lneto/dns"
 	"github.com/soypat/lneto/tcp"
 )
@@ -34,7 +35,7 @@ type StackRetrying struct {
 // DoDHCPv4 is [StackBlocking.DoDHCPv4] retried with a new exchange on failure, a NAK's included.
 // Returns early if ctx is done or the exchange is aborted or superseded.
 // timeout must cover a whole exchange: replies to earlier tries are dropped.
-func (s StackRetrying) DoDHCPv4(ctx context.Context, dst *DHCPResults, cfg DHCPv4Config, timeout time.Duration, retries int) (err error) {
+func (s StackRetrying) DoDHCPv4(ctx context.Context, dst *dhcpv4.Lease, cfg DHCPv4Config, timeout time.Duration, retries int) (err error) {
 	expectEnd := time.Now().Add(timeout * time.Duration(retries))
 	for range retries {
 		err = s.block.DoDHCPv4(ctx, dst, cfg, timeout)

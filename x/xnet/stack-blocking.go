@@ -54,8 +54,8 @@ func (s StackBlocking) deadlineTO(timeout time.Duration) int64 {
 // Unanswered messages are sent again after about 1 second, doubling each time.
 // Returns [dhcpv4.ErrNAK] if refused by server and [net.ErrClosed] if aborted or superseded by another request.
 // Other failures, ctx's included, abort the exchange. A done ctx returns before dropping the current lease.
-// The lease is not applied to the stack, see [StackAsync.AssimilateDHCPResults].
-func (s StackBlocking) DoDHCPv4(ctx context.Context, dst *DHCPResults, cfg DHCPv4Config, timeout time.Duration) error {
+// The lease is not applied to the stack, see [StackAsync.AssimilateDHCPv4].
+func (s StackBlocking) DoDHCPv4(ctx context.Context, dst *dhcpv4.Lease, cfg DHCPv4Config, timeout time.Duration) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -71,37 +71,42 @@ func (s StackBlocking) DoDHCPv4(ctx context.Context, dst *DHCPResults, cfg DHCPv
 	return err
 }
 
-// DoDHCPv4Renew extends the lease with the server that granted it and writes it to dst, see [StackAsync.DHCPv4Renew].
-// Errors as [StackBlocking.DoDHCPv4] but the lease is only dropped by [dhcpv4.ErrNAK]: retry on other failures.
-func (s StackBlocking) DoDHCPv4Renew(ctx context.Context, dst *DHCPResults, timeout time.Duration) error {
-	return s.doDHCPv4Extend(ctx, dst, timeout, false)
-}
-
-// DoDHCPv4Rebind is [StackBlocking.DoDHCPv4Renew] with any server, see [StackAsync.DHCPv4Rebind].
-func (s StackBlocking) DoDHCPv4Rebind(ctx context.Context, dst *DHCPResults, timeout time.Duration) error {
-	return s.doDHCPv4Extend(ctx, dst, timeout, true)
-}
-
-func (s StackBlocking) doDHCPv4Extend(ctx context.Context, dst *DHCPResults, timeout time.Duration, rebind bool) (err error) {
-	if err = ctx.Err(); err != nil {
+// DoDHCPv4Close releases the lease, see [StackAsync.DHCPv4Close], returning once the RELEASE is sent: stop using its
+// address then. Other failures, ctx's included, drop the lease without notifying the server. Returns [net.ErrClosed]
+// if superseded by another exchange.
+func (s StackBlocking) DoDHCPv4Close(ctx context.Context, timeout time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		s.async.DHCPv4Abort() // Too late to notify the server.
 		return err
 	}
 	deadline := s.deadlineTO(timeout)
-	var xid uint32
-	if rebind {
-		xid, err = s.async.DHCPv4Rebind()
-	} else {
-		xid, err = s.async.DHCPv4Renew()
+	xid, err := s.async.DHCPv4Close()
+	if err != nil || xid == 0 {
+		return err // No lease to release if nil.
 	}
-	if err != nil {
-		return err
+	var backoffs uint
+	for expired := false; ; expired = s.checkDeadline(deadline) != nil {
+		ctxErr := ctx.Err()
+		state, active := s.async.DHCPv4Peek(xid)
+		if !active {
+			return net.ErrClosed // Superseded by another exchange.
+		} else if state == dhcpv4.StateClosed {
+			return nil // RELEASE sent.
+		} else if ctxErr != nil || expired {
+			s.async.dhcpv4AbortExchange(xid)
+			if ctxErr != nil {
+				return ctxErr
+			}
+			return errDeadlineExceed
+		}
+		s.backoff(backoffs)
+		backoffs++
 	}
-	return s.waitDHCPv4(ctx, xid, deadline, dst)
 }
 
 // waitDHCPv4 polls exchange xid until it ends, writing the lease to dst on success, or until ctx is done or the deadline passes.
-// Has unanswered messages sent again, see [StackAsync.DHCPv4Retransmit].
-func (s StackBlocking) waitDHCPv4(ctx context.Context, xid uint32, deadline int64, dst *DHCPResults) error {
+// Has unanswered messages sent again, see [dhcpv4.RequestNext].
+func (s StackBlocking) waitDHCPv4(ctx context.Context, xid uint32, deadline int64, dst *dhcpv4.Lease) error {
 	var backoffs uint
 	var stateAt, sentAt int64       // Of lastState and of its message, which may have been sent again.
 	lastState := dhcpv4.StateClosed // First poll sets the above.
@@ -115,7 +120,8 @@ func (s StackBlocking) waitDHCPv4(ctx context.Context, xid uint32, deadline int6
 		} else if state == dhcpv4.StateClosed {
 			return dhcpv4.ErrNAK
 		} else if state == dhcpv4.StateBound {
-			return s.async.DHCPv4Results(dst) // DHCP done succesfully.
+			_, err := s.async.DHCPv4Lease(dst) // DHCP done succesfully.
+			return err
 		} else if ctxErr != nil {
 			return ctxErr
 		} else if expired {
@@ -127,7 +133,7 @@ func (s StackBlocking) waitDHCPv4(ctx context.Context, xid uint32, deadline int6
 			stateAt, sentAt = now, now
 		} else if _, wait := dhcpv4.RequestNext(state, time.Duration(now-stateAt), time.Duration(now-sentAt), xid); wait == 0 {
 			// Done until the deadline, also if the server seems gone.
-			s.async.DHCPv4Retransmit(xid)
+			s.async.dhcpv4RetransmitExchange(xid)
 			backoffs = 0
 			sentAt = now
 		}
