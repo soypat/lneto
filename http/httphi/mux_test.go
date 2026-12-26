@@ -3,6 +3,8 @@ package httphi
 import (
 	"strings"
 	"testing"
+
+	"github.com/soypat/lneto"
 )
 
 // SetPathValues must agree with net/http.ServeMux on which patterns match which
@@ -168,11 +170,11 @@ func (m *pathValueMux) MaxPathValues() int {
 	return -1
 }
 
-func (m *pathValueMux) LookupHandler(method Method, path []byte, dst []PathValue) (string, HandlerFunc) {
+func (m *pathValueMux) LookupHandler(method Method, path []byte, dst []PathValue) (string, HandlerFunc, int) {
 	if ok, _ := SetPathValues(dst, m.pattern, path); ok {
-		return m.pattern, m.handler
+		return m.pattern, m.handler, 0
 	}
-	return "", nil
+	return "", nil, StatusNotFound
 }
 
 // A wildcard bound by one request must not be readable by the next request the
@@ -324,6 +326,7 @@ func TestMuxSliceHandlePanicsOnBadRegistration(t *testing.T) {
 		{name: "no leading slash", reg: "GET x"},
 		{name: "bare path no slash", reg: "x"},
 		{name: "empty path after method", reg: "GET "},
+		{name: "method token too long", reg: strings.Repeat("X", 255) + " /x"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var sm MuxSlice
@@ -431,7 +434,7 @@ func TestMuxSliceSpecificPatternBeatsEarlierCatchAll(t *testing.T) {
 				sm.Handle(pattern, func(ex *Exchange) { ex.WriteHeader(200) })
 			}
 			pathVals := make([]PathValue, max(sm.MaxPathValues(), 0))
-			got, handler := sm.LookupHandler(MethGet, []byte(test.path), pathVals)
+			got, handler, _ := sm.LookupHandler(MethGet, []byte(test.path), pathVals)
 			if handler == nil {
 				t.Fatalf("%s matched no handler, want %q", test.path, test.want)
 			}
@@ -509,6 +512,48 @@ func TestMuxSliceZeroValueWildcardStillMatches(t *testing.T) {
 			}
 			if served != test.want {
 				t.Errorf("want served=%v, got %v", test.want, served)
+			}
+		})
+	}
+}
+
+// WriteAllowed lists, in Method order, the methods of every registration whose
+// pattern matches the path: the Allow field of a 405. A bare path serves every
+// method, extension methods follow by their registered token, each once, and a
+// list that does not fit is refused whole.
+func TestMuxSliceWriteAllowed(t *testing.T) {
+	const allStandard = "GET, HEAD, POST, PUT, PATCH, DELETE, CONNECT, OPTIONS, TRACE"
+	for _, test := range []struct {
+		name     string
+		register []string
+		path     string
+		dstLen   int
+		want     string
+		wantErr  error
+	}{
+		{name: "union over patterns", register: reg("DELETE /users/me", "PATCH /users/{id}", "GET /users/{id}"), path: "/users/me", dstLen: 64, want: "GET, PATCH, DELETE"},
+		{name: "other paths ignored", register: reg("GET /a", "POST /b"), path: "/a", dstLen: 64, want: "GET"},
+		{name: "no match", register: reg("GET /a"), path: "/b", dstLen: 64, want: ""},
+		{name: "bare path serves every method", register: reg("/echo"), path: "/echo", dstLen: 64, want: allStandard},
+		{name: "extension after standard", register: reg("PROPFIND /dav", "GET /dav"), path: "/dav", dstLen: 64, want: "GET, PROPFIND"},
+		{name: "extensions in registration order", register: reg("MKCOL /dav/a", "PROPFIND /dav/{f}"), path: "/dav/a", dstLen: 64, want: "MKCOL, PROPFIND"},
+		{name: "extension listed once", register: reg("PROPFIND /dav/a", "PROPFIND /dav/{f}", "PROPFIND /dav/"), path: "/dav/a", dstLen: 64, want: "PROPFIND"},
+		{name: "extension prefix is another token", register: reg("PROPFINDX /dav/a", "PROPFIND /dav/{f}"), path: "/dav/a", dstLen: 64, want: "PROPFINDX, PROPFIND"},
+		{name: "exact fit", register: reg("GET /h", "POST /h"), path: "/h", dstLen: len("GET, POST"), want: "GET, POST"},
+		{name: "short buffer", register: reg("GET /h", "POST /h"), path: "/h", dstLen: len("GET, POST") - 1, wantErr: lneto.ErrShortBuffer},
+		{name: "short buffer for extension", register: reg("GET /h", "PROPFIND /h"), path: "/h", dstLen: len("GET, PROPFIND") - 1, wantErr: lneto.ErrShortBuffer},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var sm MuxSlice
+			for _, pattern := range test.register {
+				sm.Handle(pattern, func(*Exchange) {})
+			}
+			dst := make([]byte, test.dstLen)
+			n, err := sm.WriteAllowed([]byte(test.path), dst)
+			if err != test.wantErr {
+				t.Fatalf("want error %v, got %v", test.wantErr, err)
+			} else if err == nil && string(dst[:n]) != test.want {
+				t.Errorf("want %q, got %q", test.want, dst[:n])
 			}
 		})
 	}

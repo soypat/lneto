@@ -218,12 +218,13 @@ fuzz_multipart() {
 
 # methods sends a method per registration and a few the server never names.
 # "/echo" is registered without one, so any method reaches it; "/login" is
-# POST only and everything else must 404 there.
+# POST only and everything else must 405 there, extension methods 501 since
+# the server registers none.
 fuzz_methods() {
 	case_header methods "registered, unregistered and extension methods"
 	printf 'GET\nPOST\nPUT\nDELETE\nPATCH\nHEAD\nOPTIONS\nTRACE\nPROPFIND\nBREW\n' >"$WORDDIR/methods.txt"
 	ffuf -u "$URL/echo" -w "$WORDDIR/methods.txt" -X FUZZ -t "$THREADS" -s -timeout 5 -mc all
-	ffuf -u "$URL/login" -w "$WORDDIR/methods.txt" -X FUZZ -t "$THREADS" -s -timeout 5 -mc all -fc 404
+	ffuf -u "$URL/login" -w "$WORDDIR/methods.txt" -X FUZZ -t "$THREADS" -s -timeout 5 -mc all -fc 405,501
 	alive
 }
 

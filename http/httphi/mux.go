@@ -3,6 +3,7 @@ package httphi
 import (
 	"bytes"
 	"io"
+	"math"
 	"strings"
 	"unsafe"
 
@@ -63,7 +64,7 @@ func Handle(exch *Exchange, mux Mux, backoff lneto.BackoffStrategy) error {
 	path := reqhdr.RequestPath()
 	meth := reqhdr.Method()
 	clear(exch.pathValues)
-	matchedPattern, handler := mux.LookupHandler(MethodFromBytes(meth), path, exch.pathValues)
+	matchedPattern, handler, status := mux.LookupHandler(MethodFromBytes(meth), path, exch.pathValues)
 	if handler != nil {
 		exch.matchedPattern = matchedPattern
 		handler(exch)
@@ -71,7 +72,15 @@ func Handle(exch *Exchange, mux Mux, backoff lneto.BackoffStrategy) error {
 			exch.FlushHeader()
 		}
 	} else {
-		exch.WriteHeader(404)
+		switch status {
+		case 0:
+			status = StatusNotFound // Mux did not say why it missed.
+		case StatusMethodNotAllowed:
+			if aw, ok := mux.(AllowedWriter); ok {
+				exch.stageAllow(aw, path) // A 405 lists what is allowed, RFC 9110 15.5.6.
+			}
+		}
+		exch.WriteHeader(status)
 	}
 	return nil
 }
@@ -105,16 +114,30 @@ type HandlerFunc func(ex *Exchange)
 
 // Mux resolves a request to the handler that serves it. [Handle] calls
 // LookupHandler with the request-target's path, not the whole target, and
-// replies 404 when it returns nil.
+// replies with the status it returns when the handler is nil. A Mux only
+// answers lookups on its routing table: Handle writes every response.
 type Mux interface {
 	// LookupHandler matches the requestPath and method to a handler and returns it and the
 	// pattern it matched. dstPathVals are set to non-zero values by Mux and can later be accessed by [Exchange.PathValue]
 	// requestPath is a buffer owned by the [Exchange] usually and should not be held after LookupHandler returns.
-	LookupHandler(get Method, requestPath []byte, dstPathVals []PathValue) (matchedPattern string, handler HandlerFunc)
+	// On a miss handler is nil and status says why: [StatusNotFound], [StatusMethodNotAllowed]
+	// (Handle then stages Allow if the Mux is an [AllowedWriter]) or [StatusNotImplemented]. Zero is answered 404.
+	LookupHandler(get Method, requestPath []byte, dstPathVals []PathValue) (matchedPattern string, handler HandlerFunc, status int)
 	// MaxPathValues specifies the required size of dstPathVals in a call to [Mux.LookupHandler].
 	// MaxPathValues should return -1 if no paths have been configured to catch situation
 	// where the Mux has been passed to a [Router.Configuration] before registering paths.
 	MaxPathValues() int
+}
+
+// AllowedWriter is implemented by a [Mux] that lists the methods serving a path,
+// which [Handle] stages as the Allow field of a 405. A Mux that is not one gets
+// its 405 answered without Allow.
+type AllowedWriter interface {
+	// WriteAllowed writes into dst the methods registrations serve requestPath under, as an
+	// Allow field value, i.e: "GET, POST". dst is the [Exchange]'s response buffer and
+	// requestPath its request buffer: neither may be held after WriteAllowed returns.
+	// Returns [lneto.ErrShortBuffer] if the list does not fit in dst.
+	WriteAllowed(requestPath, dst []byte) (n int, err error)
 }
 
 // PathValue used to implement [Mux] interface. Stores http.Request.PathValue-like values.
@@ -140,16 +163,27 @@ var pathSeparator = []byte{'/'}
 // SetPathValues clears what it bound. A [Mux] may then try patterns in turn
 // without a matching one inheriting values from one that failed.
 func SetPathValues(dstPathVals []PathValue, pattern string, requestPath []byte) (matched, pathValSliceTooShort bool) {
-	n, matched, pathValSliceTooShort := setPathValues(dstPathVals, pattern, requestPath)
+	n, matched, pathValSliceTooShort := setPathValues(dstPathVals, pattern, requestPath, true)
 	if !matched {
 		clear(dstPathVals[:n])
 	}
 	return matched, pathValSliceTooShort
 }
 
+// matchPattern reports whether requestPath matches pattern, binding nothing:
+// for scans asking only whether a registration serves a path.
+func matchPattern(pattern string, requestPath []byte) bool {
+	if !isWildcardPattern(pattern) {
+		return b2s(requestPath) == pattern
+	}
+	_, matched, _ := setPathValues(nil, pattern, requestPath, false)
+	return matched
+}
+
 // setPathValues is [SetPathValues] reporting how many values it bound, so its
-// caller can discard them when the pattern turns out not to match.
-func setPathValues(dstPathVals []PathValue, pattern string, requestPath []byte) (n int, matched, pathValSliceTooShort bool) {
+// caller can discard them when the pattern turns out not to match. With bind
+// false it only matches, leaving dstPathVals untouched.
+func setPathValues(dstPathVals []PathValue, pattern string, requestPath []byte, bind bool) (n int, matched, pathValSliceTooShort bool) {
 	if len(pattern) == 0 || pattern[0] != '/' || len(requestPath) == 0 || requestPath[0] != '/' {
 		return n, false, false
 	}
@@ -171,7 +205,7 @@ func setPathValues(dstPathVals []PathValue, pattern string, requestPath []byte) 
 
 		case isWildcard && isMulti:
 			// Takes the remainder including slashes, possibly empty.
-			if name != "" {
+			if name != "" && bind {
 				if n >= len(dstPathVals) {
 					return n, false, true
 				}
@@ -183,6 +217,8 @@ func setPathValues(dstPathVals []PathValue, pattern string, requestPath []byte) 
 		case isWildcard:
 			if len(reqSeg) == 0 {
 				return n, false, false // One segment means a non-empty one.
+			} else if !bind {
+				break // Matching only: the segment is not bound.
 			}
 			if n >= len(dstPathVals) {
 				return n, false, true
@@ -225,8 +261,11 @@ func pathWildcard(segment string) (name string, isMulti, ok bool) {
 type MuxSlice struct {
 	// TODO: binary search worth it?
 	_handlers []struct {
-		method   Method
-		path     string
+		method Method
+		// pathOff is where the path starts in reg, past the method token and its
+		// space. Sits in method's padding, so keeping the token costs no memory.
+		pathOff  uint8
+		reg      string // Registration as given to [MuxSlice.Handle], i.e: "GET /health".
 		handler  HandlerFunc
 		pathVals int
 		spec     int
@@ -245,11 +284,14 @@ func (sm *MuxSlice) Reset(capacity int) {
 // shadowing them, as in http.ServeMux, see [patternSpecificity]. Registrations
 // of equal specificity are resolved in registration order.
 //
+// A miss reports status 501 for an extension method no registration names, 405
+// when other methods serve path, listed by [MuxSlice.WriteAllowed], and 404 otherwise.
+//
 // Every method this package does not name is [MethUnknown], so a request with an
 // extension method matches a bare-path registration and any registration naming
 // an extension method, whichever it names. Tell PROPFIND from MKCOL inside the
 // handler with [Exchange.RequestMethodBytes].
-func (sm *MuxSlice) LookupHandler(method Method, path []byte, dstPathVals []PathValue) (matched string, _ HandlerFunc) {
+func (sm *MuxSlice) LookupHandler(method Method, path []byte, dstPathVals []PathValue) (matched string, _ HandlerFunc, status int) {
 	best := -1
 	bestSpec := 0
 	for i, endpoint := range sm._handlers {
@@ -261,28 +303,118 @@ func (sm *MuxSlice) LookupHandler(method Method, path []byte, dstPathVals []Path
 		// Method matches. A pattern ending in '/' is a wildcard despite binding no
 		// values: the trailing slash is an anonymous "{...}", so it must go
 		// through the matcher and not a literal compare, see [SetPathValues].
+		pattern := endpoint.reg[endpoint.pathOff:]
 		var ok bool
-		if isWildcardPattern(endpoint.path) {
+		if isWildcardPattern(pattern) {
 			// dstPathVals is scratch during the scan: a candidate that matches and
 			// is then beaten, or one that is beaten and clears on failure, would
 			// leave the winner's values wrong, so the winner is bound below.
-			ok, _ = SetPathValues(dstPathVals, endpoint.path, path)
+			ok, _ = SetPathValues(dstPathVals, pattern, path)
 		} else {
-			ok = b2s(path) == endpoint.path
+			ok = b2s(path) == pattern
 		}
 		if ok {
 			best, bestSpec = i, endpoint.spec
 		}
 	}
 	if best < 0 {
-		return "", nil
+		return "", nil, sm.missStatus(method, path)
 	}
 	winner := sm._handlers[best]
-	if isWildcardPattern(winner.path) {
+	pattern := winner.reg[winner.pathOff:]
+	if isWildcardPattern(pattern) {
 		clear(dstPathVals) // The scan may have bound more values than the winner does.
-		SetPathValues(dstPathVals, winner.path, path)
+		SetPathValues(dstPathVals, pattern, path)
 	}
-	return winner.path, winner.handler
+	return pattern, winner.handler, 0
+}
+
+// missStatus says why no registration serves method on path, scanned only on a
+// miss so a hit pays nothing for it: 501 for an extension method no registration
+// names, RFC 9110 9.1, 405 if other methods serve path, RFC 9110 15.5.6, else 404.
+func (sm *MuxSlice) missStatus(method Method, path []byte) int {
+	status := StatusNotFound
+	extension := false
+	for _, endpoint := range sm._handlers {
+		extension = extension || endpoint.method == MethUnknown
+		if status == StatusNotFound && matchPattern(endpoint.reg[endpoint.pathOff:], path) {
+			status = StatusMethodNotAllowed
+		}
+	}
+	if method == MethUnknown && !extension {
+		return StatusNotImplemented
+	}
+	return status
+}
+
+// WriteAllowed writes into dst, in [Method] order, the methods of every
+// registration whose pattern matches requestPath as an Allow field value, i.e:
+// "GET, POST". A bare-path registration serves every standard method. Extension
+// methods follow by their registered token, each once, in registration order.
+// Returns [lneto.ErrShortBuffer] and writes nothing if the list does not fit in dst.
+func (sm *MuxSlice) WriteAllowed(requestPath, dst []byte) (n int, err error) {
+	var allowed uint16 // Bit m set: Method(m) serves requestPath.
+	for _, endpoint := range sm._handlers {
+		bit := uint16(1) << endpoint.method
+		if allowed&bit == 0 && matchPattern(endpoint.reg[endpoint.pathOff:], requestPath) {
+			allowed |= bit // Each method is matched until one serves the path.
+		}
+	}
+	if allowed&(1<<MethUndefined) != 0 {
+		allowed = ^uint16(0) // Bare path: every method is served.
+	}
+	var ok bool
+	for m := MethGet; m <= MethTrace; m++ {
+		if allowed&(1<<m) == 0 {
+			continue
+		} else if n, ok = putAllowed(dst, n, m.String()); !ok {
+			return 0, lneto.ErrShortBuffer
+		}
+	}
+	if allowed&(1<<MethUnknown) == 0 {
+		return n, nil // No extension method serves requestPath.
+	}
+	for _, endpoint := range sm._handlers {
+		if endpoint.method != MethUnknown {
+			continue
+		}
+		token := endpoint.reg[:endpoint.pathOff-1]
+		if allowedHas(dst[:n], token) || !matchPattern(endpoint.reg[endpoint.pathOff:], requestPath) {
+			continue
+		} else if n, ok = putAllowed(dst, n, token); !ok {
+			return 0, lneto.ErrShortBuffer
+		}
+	}
+	return n, nil
+}
+
+// allowedSep separates the methods of an Allow field value.
+var allowedSep = []byte(", ")
+
+// putAllowed appends method to the Allow list in dst[:n], reporting false if it does not fit.
+func putAllowed(dst []byte, n int, method string) (_ int, ok bool) {
+	sep := allowedSep
+	if n == 0 {
+		sep = nil // First in the list.
+	}
+	if len(sep)+len(method) > len(dst)-n {
+		return n, false
+	}
+	n += copy(dst[n:], sep)
+	n += copy(dst[n:], method)
+	return n, true
+}
+
+// allowedHas reports whether the Allow list holds method as a whole element.
+func allowedHas(list []byte, method string) bool {
+	for len(list) > 0 {
+		elem, rest, _ := bytes.Cut(list, allowedSep)
+		if b2s(elem) == method {
+			return true
+		}
+		list = rest
+	}
+	return false
 }
 
 // MaxPathValues returns the maximum number of path values any endpoint could have.
@@ -304,7 +436,8 @@ func (sm *MuxSlice) MaxPathValues() (maxPathValues int) {
 // 9.1, so "Get" matches no GET request), a path not rooted at '/', or an exact
 // duplicate of an earlier registration, which the first one always shadows.
 // Registration is program startup, so a fault belongs there and not in a
-// permanent silent 404.
+// permanent silent 404. It also panics on a method token past 254 bytes, which
+// the token kept for [MuxSlice.WriteAllowed] has no room for.
 func (sm *MuxSlice) Handle(optMethodAndPath string, handler HandlerFunc) {
 	method := MethUndefined
 	methodOrURL, url, methodFound := strings.Cut(optMethodAndPath, " ")
@@ -319,8 +452,12 @@ func (sm *MuxSlice) Handle(optMethodAndPath string, handler HandlerFunc) {
 	if len(url) == 0 || url[0] != '/' {
 		panic("httphi: path must begin with '/' in registration " + optMethodAndPath)
 	}
+	pathOff := len(optMethodAndPath) - len(url)
+	if pathOff > math.MaxUint8 {
+		panic("httphi: method token too long in registration " + optMethodAndPath)
+	}
 	for _, endpoint := range sm._handlers {
-		if endpoint.method == method && endpoint.path == url {
+		if endpoint.method == method && endpoint.reg[endpoint.pathOff:] == url {
 			if method == MethUnknown {
 				// Two extension methods are both MethUnknown, so the second is
 				// unreachable. Register one and branch in the handler, see
@@ -334,7 +471,8 @@ func (sm *MuxSlice) Handle(optMethodAndPath string, handler HandlerFunc) {
 	v.pathVals = countPathValues(url)
 	v.spec = patternSpecificity(url)
 	v.method = method
-	v.path = url
+	v.pathOff = uint8(pathOff)
+	v.reg = optMethodAndPath
 	v.handler = handler
 }
 

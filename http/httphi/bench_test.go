@@ -38,7 +38,7 @@ func (c *benchConn) Close() error { return nil }
 // handler would allocate on every request and hide the router's own cost.
 var benchBody = []byte("hello world")
 
-func benchExchange(b *testing.B, conn conn) *Exchange {
+func benchExchange(b testing.TB, conn conn) *Exchange {
 	b.Helper()
 	const bufferSize = 1024
 	const numHeaderCap = 2
@@ -80,6 +80,16 @@ func BenchmarkHandle(b *testing.B) {
 			name:    "NotFound",
 			request: "GET /nowhere HTTP/1.1\r\nHost: tinygo.org\r\n\r\n",
 			handler: nil, // Unregistered: exercises the 404 path.
+		},
+		{
+			name:    "MethodNotAllowed",
+			request: "POST /nowhere HTTP/1.1\r\nHost: tinygo.org\r\n\r\n",
+			handler: func(*Exchange) { panic("handler must not run") }, // "GET /" catches the path: 405.
+		},
+		{
+			name:    "NotImplemented",
+			request: "BREW / HTTP/1.1\r\nHost: tinygo.org\r\n\r\n",
+			handler: func(*Exchange) { panic("handler must not run") }, // No extension registered: 501.
 		},
 	} {
 		b.Run(bb.name, func(b *testing.B) {
