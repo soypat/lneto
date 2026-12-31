@@ -40,6 +40,8 @@ const (
 	FlagNoHTTP11
 	// set by [HeaderV1.ConfigParseReadOnly].
 	flagParseReadOnly
+	// set when [HeaderV1.Set] or [HeaderV1.Add] drops a field holding CR, LF or NUL.
+	flagInvalidField
 )
 
 // persistentFlags hold configuration and outlive Reset.
@@ -250,6 +252,9 @@ func (h *HeaderV1) ForEach(cb func(key, value []byte) bool) {
 
 // Add adds a new key-value pair to the HTTP header. Calling Add mangles the buffer.
 func (h *HeaderV1) Add(key, value string) {
+	if !h.validField(key, value) {
+		return
+	}
 	h.hbuf.kv.appendPair(key, value)
 }
 
@@ -270,9 +275,34 @@ func (h *HeaderV1) SetInt(key string, value int64, base int) {
 }
 
 // Set sets a key-value pair in the HTTP header.
-// Calling Set mangles the buffer.
+// Calling Set mangles the buffer. Returns false and drops the pair if there is no space for it,
+// or if key or value hold CR, LF or NUL (RFC 9110 5.5), after which AppendRequest and AppendResponse fail.
 func (h *HeaderV1) Set(key, value string) (enoughSpace bool) {
+	if !h.validField(key, value) {
+		return false
+	}
 	return h.hbuf.kv.Set(key, value)
+}
+
+// validField reports whether key and value can be written without starting a new field line.
+// On false it records the dropped field so the header is not written incomplete.
+func (h *HeaderV1) validField(key, value string) bool {
+	if ValidFieldString(key) && ValidFieldString(value) {
+		return true
+	}
+	h.hbuf.kv.flags |= flagInvalidField
+	return false
+}
+
+// ValidFieldString reports whether s holds none of CR, LF and NUL, which a field
+// name or value must not contain (RFC 9110 5.5).
+func ValidFieldString(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; c == '\r' || c == '\n' || c == 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // Get gets the first exact-match value of a key found in the headers. Use [HeaderV1.ForEach] to find multiple values corresponding to same key.
@@ -403,6 +433,8 @@ func (h *HeaderV1) AppendRequest(dst []byte) ([]byte, error) {
 	proto := h.Protocol()
 	if h.hbuf.kv.flags.HasAny(flagOOMReached) {
 		return dst, ErrBufferExhausted
+	} else if h.hbuf.kv.flags.HasAny(flagInvalidField) {
+		return dst, errInvalidValue
 	} else if h.requestTarget.len == 0 || h.method.len == 0 {
 		return dst, errNeedMethodURI
 	} else if len(proto) == 0 {
@@ -443,6 +475,8 @@ func (h *HeaderV1) AppendResponseNoHeaders(dst []byte) ([]byte, error) {
 	proto := h.Protocol()
 	if h.hbuf.kv.flags.HasAny(flagOOMReached) {
 		return dst, ErrBufferExhausted
+	} else if h.hbuf.kv.flags.HasAny(flagInvalidField) {
+		return dst, errInvalidValue
 	} else if h.statusCode.len == 0 {
 		return dst, errBadStatusCodeTxt // reason-phrase may be empty, RFC 9112 4.
 	} else if len(proto) == 0 {

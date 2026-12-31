@@ -177,6 +177,29 @@ func TestExchangeSetHeaderOOM(t *testing.T) {
 	}
 }
 
+// StageHeader must drop a field holding CR, LF or NUL and fail the response,
+// so a value taken from a request cannot start a new header line.
+func TestExchangeStageHeaderRejectsLineBreaks(t *testing.T) {
+	for _, field := range [][2]string{
+		{"X-Test", "a\r\nInjected: yes"},
+		{"X-Test", "a\nInjected: yes"},
+		{"X-Test", "a\x00b"},
+		{"X-Test\r\nInjected", "yes"},
+	} {
+		conn := newConn("")
+		exch := newExchange(t, conn, ExchangeConfig{RawBuf: make([]byte, 512), RequestBufferLim: 256})
+		if exch.StageHeader(field[0], field[1]) {
+			t.Errorf("StageHeader(%q, %q) = true, want false", field[0], field[1])
+		}
+		if _, err := exch.WriteHeader(200); err != lneto.ErrInvalidField {
+			t.Errorf("%q: WriteHeader error %v, want %v", field, err, lneto.ErrInvalidField)
+		}
+		if got := conn.ViewWritten(); strings.Contains(got, "Injected") {
+			t.Errorf("%q: injected field in response %q", field, got)
+		}
+	}
+}
+
 // Request line and fields the handler observes, over a spread of well formed
 // and awkward but legal request headers.
 func TestHandleRequestFields(t *testing.T) {

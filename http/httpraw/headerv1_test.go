@@ -928,3 +928,46 @@ func TestEqualDecodedPercentURLNoAlloc(t *testing.T) {
 		t.Fatalf("EqualDecodedPercentURL allocated %v times, want 0", allocs)
 	}
 }
+
+// A field holding CR, LF or NUL would start a new header line, so Set and Add drop it
+// and marshalling fails instead of writing the header without it.
+func TestHeader_SetRejectsLineBreaks(t *testing.T) {
+	for _, field := range [][2]string{
+		{"X-Test", "a\r\nInjected: yes"},
+		{"X-Test", "a\nInjected: yes"},
+		{"X-Test", "a\rb"},
+		{"X-Test", "a\x00b"},
+		{"X-Test\r\nInjected", "yes"},
+	} {
+		for _, add := range []bool{false, true} {
+			var h HeaderV1
+			h.Reset(make([]byte, 0, 256), 8)
+			h.SetMethod("GET")
+			h.SetRequestTarget("/")
+			h.SetProtocol("HTTP/1.1")
+			if add {
+				h.Add(field[0], field[1])
+			} else if h.Set(field[0], field[1]) {
+				t.Errorf("Set(%q, %q) = true, want false", field[0], field[1])
+			}
+			if v := h.Get(field[0]); v != nil {
+				t.Errorf("add=%v %q stored as %q", add, field, v)
+			}
+			if req, err := h.AppendRequest(nil); err == nil {
+				t.Errorf("add=%v %q: AppendRequest wrote %q, want error", add, field, req)
+			}
+			h.SetStatus("200", "OK")
+			if resp, err := h.AppendResponse(nil); err == nil {
+				t.Errorf("add=%v %q: AppendResponse wrote %q, want error", add, field, resp)
+			}
+			// Reset clears the dropped field.
+			h.Reset(nil, 8)
+			h.SetMethod("GET")
+			h.SetRequestTarget("/")
+			h.SetProtocol("HTTP/1.1")
+			if _, err := h.AppendRequest(nil); err != nil {
+				t.Errorf("add=%v %q: AppendRequest after Reset: %v", add, field, err)
+			}
+		}
+	}
+}
