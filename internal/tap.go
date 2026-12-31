@@ -70,14 +70,7 @@ func (tap *Tap) Read(b []byte) (int, error) {
 // Poll waits up to timeout for the tap device to have data available for reading.
 // Returns true if data is available, false if timeout was reached.
 func (tap *Tap) Poll(timeout time.Duration) (bool, error) {
-	var readfds syscall.FdSet
-	fdsetSet(&readfds, tap.fd)
-	tv := syscall.NsecToTimeval(int64(timeout))
-	n, err := syscall.Select(tap.fd+1, &readfds, nil, nil, &tv)
-	if err != nil {
-		return false, err
-	}
-	return n > 0, nil
+	return pollRead(tap.fd, timeout)
 }
 
 func (tap *Tap) Write(b []byte) (int, error) {
@@ -272,21 +265,7 @@ func (br *Bridge) SetReadTimeout(timeout time.Duration) error {
 // Poll waits up to timeout for the bridge socket to have data available for reading.
 // Returns true if data is available, false if timeout was reached.
 func (br *Bridge) Poll(timeout time.Duration) (bool, error) {
-	var readfds syscall.FdSet
-	fdsetSet(&readfds, br.fd)
-	tv := syscall.NsecToTimeval(int64(timeout))
-	retry := 0
-again:
-	n, err := syscall.Select(br.fd+1, &readfds, nil, nil, &tv)
-	retry++
-	if err != nil {
-		if err == syscall.EINTR && retry <= 10 {
-			// under linux, select updates tv with the remaining time
-			goto again
-		}
-		return false, err
-	}
-	return n > 0, nil
+	return pollRead(br.fd, timeout)
 }
 
 func (br *Bridge) Addr() (netip.Addr, error) {
@@ -299,6 +278,25 @@ func (br *Bridge) Addr() (netip.Addr, error) {
 
 func (br *Bridge) MTU() (int, error) {
 	return getSocketMTU(br.fd, br.name)
+}
+
+// pollRead waits up to timeout for fd to have data available for reading. Retries when interrupted by signals.
+func pollRead(fd int, timeout time.Duration) (bool, error) {
+	var readfds syscall.FdSet
+	fdsetSet(&readfds, fd)
+	tv := syscall.NsecToTimeval(int64(timeout))
+	retry := 0
+again:
+	n, err := syscall.Select(fd+1, &readfds, nil, nil, &tv)
+	retry++
+	if err != nil {
+		if err == syscall.EINTR && retry <= 10 {
+			// under linux, select updates tv with the remaining time
+			goto again
+		}
+		return false, err
+	}
+	return n > 0, nil
 }
 
 // fdsetSet adds fd to set. FdSet.Bits element width is architecture dependent.

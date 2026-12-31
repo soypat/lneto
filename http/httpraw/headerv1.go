@@ -40,10 +40,12 @@ const (
 	FlagNoHTTP11
 	// set by [HeaderV1.ConfigParseReadOnly].
 	flagParseReadOnly
+	// set by [HeaderV1.ConfigNoFirstLine].
+	flagNoFirstLine
 )
 
 // persistentFlags hold configuration and outlive Reset.
-const persistentFlags = flagNoBufferGrow | flagParseReadOnly
+const persistentFlags = flagNoBufferGrow | flagParseReadOnly | flagNoFirstLine
 
 // HasAny returns true if any of the argument flags are set.
 func (f Flags) HasAny(checkThese Flags) bool { return f&checkThese != 0 }
@@ -92,6 +94,16 @@ func (h *HeaderV1) ConfigParseReadOnly(readOnly bool) {
 		h.hbuf.kv.flags |= flagParseReadOnly
 	} else {
 		h.hbuf.kv.flags &^= flagParseReadOnly
+	}
+}
+
+// ConfigNoFirstLine has parsing start at the first field, the request or status line being the caller's to parse.
+// Serves protocols that share HTTP's fields but not its first line, i.e: RTSP. Setting outlives [HeaderV1.Reset].
+func (h *HeaderV1) ConfigNoFirstLine(noFirstLine bool) {
+	if noFirstLine {
+		h.hbuf.kv.flags |= flagNoFirstLine
+	} else {
+		h.hbuf.kv.flags &^= flagNoFirstLine
 	}
 }
 
@@ -220,7 +232,8 @@ func (h *HeaderV1) BufferCapacity() int {
 func (h *HeaderV1) Reset(buf []byte, numHeaderCapacity int) {
 	debuglog("http:reset:hbuf")
 	h.hbuf.reset(buf, numHeaderCapacity)
-	if h.Flags().HasAny(flagNoBufferGrow) && h.BufferCapacity() < MinimumHeaderV1BufferLength {
+	flags := h.Flags()
+	if flags.HasAny(flagNoBufferGrow) && !flags.HasAny(flagNoFirstLine) && h.BufferCapacity() < MinimumHeaderV1BufferLength {
 		panic("small buffer and flagNoBufferGrow set")
 	}
 	*h = HeaderV1{hbuf: h.hbuf}

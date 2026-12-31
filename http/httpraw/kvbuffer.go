@@ -478,9 +478,9 @@ func (pair pairKV) isValid() bool {
 	return pair.key.len > 0 || pair.value.len > 0
 }
 
-// isValidHeader is for the append-built [HeaderV1] store, where mustAppendSlice
-// burns byte 0 so a zero offset means absent. Drops offset-0 pairs otherwise.
-func (pair pairKV) isValidHeader() bool { return pair.key.start > 0 }
+// isValidHeader is for the [HeaderV1] store, where every pair holds a value, if empty, past its key or past
+// the byte 0 mustAppendSlice burns. A key may start at 0, see [HeaderV1.ConfigNoFirstLine].
+func (pair pairKV) isValidHeader() bool { return pair.value.start > 0 }
 
 func (pair *pairKV) invalidate() {
 	*pair = pairKV{}

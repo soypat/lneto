@@ -38,3 +38,19 @@ func IntLen(value int64, base int) int {
 	}
 	return n
 }
+
+// ParseDecimal parses b, digits only, as a number up to limit. Unlike [strconv.ParseUint]
+// it takes bytes and allocates no error, so it suits remote data.
+func ParseDecimal(b []byte, limit uint32) (v uint32, ok bool) {
+	var u uint64
+	for _, c := range b {
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		u = u*10 + uint64(c-'0')
+		if u > uint64(limit) {
+			return 0, false
+		}
+	}
+	return uint32(u), len(b) > 0
+}
