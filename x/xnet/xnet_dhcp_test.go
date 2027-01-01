@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1838,4 +1839,37 @@ func resolveMAC(t *testing.T, querier, target *StackAsync, addr [4]byte) [6]byte
 		t.Fatal("ARP resolution failed:", err)
 	}
 	return hw
+}
+
+// DoLookupIP reads the DNS server while another goroutine applies leases. Run with -race.
+func TestDoLookupIPDuringAssimilateDHCPv4(t *testing.T) {
+	var s StackAsync
+	err := s.Reset(StackConfig{Hostname: "race", RandSeed: 1, HardwareAddress: dhcpClientMAC, MTU: dhcpTestMTU, MaxActiveUDPPorts: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	backoff := lneto.BackoffStrategy(func(uint) time.Duration { return time.Microsecond })
+	rstack := s.StackBlocking(backoff).StackRetrying()
+	lc := dhcpv4.LeaseConfig{SubnetBits: 24, DNS: [][4]byte{{10, 0, 0, 1}}, LeaseSeconds: 3600}
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := range 50 {
+			var lease dhcpv4.Lease
+			if err := lc.Lease(&lease, [4]byte{10, 0, 0, byte(i + 2)}); err != nil {
+				t.Error(err)
+				return
+			}
+			if err := s.AssimilateDHCPv4(&lease); err != nil {
+				t.Error(err)
+				return
+			}
+		}
+	}()
+	var dst [2]netip.Addr
+	for range 20 {
+		rstack.DoLookupIP(dst[:], dns.MustNewName("example.com"), time.Millisecond, 1)
+	}
+	wg.Wait()
 }

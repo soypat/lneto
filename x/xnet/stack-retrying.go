@@ -65,7 +65,7 @@ func (s StackRetrying) DoNTP(ntpHost netip.Addr, timeout time.Duration, retries 
 
 // DoLookupIP resolves host's IPv4 addresses, retrying on failure. See [StackBlocking.DoLookupIPType].
 func (s StackRetrying) DoLookupIP(dst []netip.Addr, host dns.Name, timeout time.Duration, retries int) (naddr int, err error) {
-	if !s.block.async.dnssv.IsValid() {
+	if !s.block.async.dnsServer().IsValid() {
 		return 0, errNoDNSServer
 	}
 	expectEnd := time.Now().Add(timeout * time.Duration(retries))

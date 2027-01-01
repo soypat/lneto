@@ -749,6 +749,14 @@ func (s *StackAsync) LookupIPStart(host dns.Name, qtype dns.Type, nAns uint16) (
 	return txid, err
 }
 
+// dnsServer returns the DNS server address, written under s.mu by [StackAsync.AssimilateDHCPv4].
+func (s *StackAsync) dnsServer() netip.Addr {
+	s.mu.Lock()
+	addr := s.dnssv
+	s.mu.Unlock()
+	return addr
+}
+
 func (s *StackAsync) lookupIPStart(host dns.Name, qtype dns.Type, nans uint16) (txid uint16, err error) {
 	if !s.dnssv.IsValid() {
 		return 0, errNoDNSServer
