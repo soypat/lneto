@@ -21,10 +21,26 @@ func sum16(sum uint32) uint16 {
 }
 
 func sumWriteEven(sum uint32, buff []byte) uint32 {
-	for i := 0; i < len(buff); i += 2 {
-		sum += uint32(binary.BigEndian.Uint16(buff[i:]))
+	// Sum 32-bit big-endian words into a 64-bit accumulator, which cannot
+	// overflow, then fold. This is congruent to the 16-bit sum (RFC 1071).
+	var acc uint64
+	for len(buff) >= 16 {
+		v0, v1 := binary.BigEndian.Uint64(buff), binary.BigEndian.Uint64(buff[8:])
+		acc += v0>>32 + v0&0xffffffff + v1>>32 + v1&0xffffffff
+		buff = buff[16:]
 	}
-	return sum
+	for len(buff) >= 2 {
+		acc += uint64(binary.BigEndian.Uint16(buff))
+		buff = buff[2:]
+	}
+	if len(buff) != 0 {
+		_ = buff[1] // Odd lengths panic, as before.
+	}
+	acc = acc>>32 + acc&0xffffffff
+	acc = acc>>32 + acc&0xffffffff
+	acc = acc>>16 + acc&0xffff
+	acc = acc>>16 + acc&0xffff
+	return sum + uint32(acc)
 }
 
 // Write adds the bytes in p to the running checksum. The buffer size must be even or the function will panic.
