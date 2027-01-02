@@ -81,6 +81,10 @@ func (s *StackBerkeley) Bind(sockfd int, ip netip.AddrPort) error {
 	s.mu.Lock()
 	for i := range s.pendingFDs {
 		if s.pendingFDs[i].sockfd == sockfd {
+			if !ip.Addr().IsValid() && ip.Port() > 0 {
+				// A port without an address means any address, as in net.Listen("tcp", ":80").
+				ip = netip.AddrPortFrom(netip.IPv4Unspecified(), ip.Port())
+			}
 			s.pendingFDs[i].sock.boundAddr = ip
 			s.mu.Unlock()
 			return nil
